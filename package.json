@@ -1,0 +1,36 @@
+{
+	"name": "pi-agent-models",
+	"version": "0.1.0",
+	"private": true,
+	"license": "Apache-2.0",
+	"type": "module",
+	"exports": "./dist/startup/index.js",
+	"types": "./dist/startup/index.d.ts",
+	"bin": {
+		"pi-agent-models": "./dist/startup/bin.js"
+	},
+	"files": [
+		"dist",
+		"README.ru.md",
+		"CHANGELOG.md"
+	],
+	"scripts": {
+		"build": "tsc -p tsconfig.build.json",
+		"typecheck": "tsc --noEmit",
+		"boundaries": "node scripts/check-boundaries.mjs",
+		"lint": "biome check src tests scripts package.json tsconfig*.json vitest.config.ts",
+		"test": "npm run build && vitest run",
+		"test:launch": "npm run build && vitest run tests/launch.test.ts",
+		"coverage": "npm run build && vitest run --coverage && node scripts/coverage.mjs",
+		"check": "npm run lint && npm run typecheck && npm run boundaries && npm run coverage"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "2.6.11",
+		"@earendil-works/pi-coding-agent": "1.10.0",
+		"@earendil-works/pi-tui": "1.10.0",
+		"@types/node": "24.10.1",
+		"@vitest/coverage-v8": "4.1.12",
+		"typescript": "5.9.3",
+		"vitest": "4.1.12"
+	}
+}

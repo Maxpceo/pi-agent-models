@@ -1,0 +1,15 @@
+export default {
+	title: "Agents · Next launch",
+	card: "Agent",
+	model: "Model",
+	role: "Role",
+	session: "Session",
+	personal: "Personal",
+	project: "Project",
+	unset: "Pi · No assignment",
+	unknown: "Unknown",
+	back: "Esc Back",
+	close: "Enter Details · Esc Close",
+	unverified: "Launch not verified",
+	invalid: "Invalid request",
+};

@@ -1,0 +1,15 @@
+{
+	"protocolVersion": 1,
+	"project": "example",
+	"cwd": "/example",
+	"user": "demo",
+	"session": "sample",
+	"catalog": { "architect": "strong" },
+	"role": "architect",
+	"assignments": {
+		"project": {
+			"groups": { "strong": { "model": "demo/alpha", "thinking": "low" } },
+			"roles": { "architect": { "thinking": "high" } }
+		}
+	}
+}
