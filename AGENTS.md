@@ -7,6 +7,13 @@ In particular, do not assume users start Pi at the project root. When
 checking project discovery, test launches from both the root and a
 subdirectory. A local workaround is not a reason to narrow support.
 
+## Subagents in BMad workflows
+
+When the user requests a BMad workflow, you are authorized to use
+subagents as directed by that workflow without asking for separate
+permission. Stay within the approved task. All other approval requirements
+still apply.
+
 <!-- bmad:context -->
 <!-- Verified 2026-12-13 against the initial working tree (no commits yet).
 Managed by bmad-project-context. Refresh replaces this block. -->
