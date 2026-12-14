@@ -15,14 +15,14 @@ export type Selection = {
 };
 export function select(
 	assignments: Assignments<unknown>,
-	role: string,
+	role: string | null,
 	group: string | null,
 ) {
 	function field(key: Field): Selection {
 		for (const scope of ["session", "personal", "project"] as const) {
 			const entry = assignments[scope];
 			const candidates = [
-				["role", entry?.roles?.[role]],
+				["role", role === null ? undefined : entry?.roles?.[role]],
 				["group", group === null ? undefined : entry?.groups?.[group]],
 			] as const;
 			for (const [source, pair] of candidates) {
@@ -41,4 +41,16 @@ export function select(
 		return { value: null, scope: null, source: "unset", preset: null };
 	}
 	return { model: field("model"), thinking: field("thinking") };
+}
+
+export type CatalogEntry = { name: string; group: string | null };
+export function buildCatalog(entries: readonly CatalogEntry[]) {
+	const members = new Map<string, string | null>();
+	const conflicts = new Set<string>();
+	for (const { name, group } of entries) {
+		if (members.has(name)) conflicts.add(name);
+		else members.set(name, group);
+	}
+	for (const name of conflicts) members.delete(name);
+	return { members, conflicts };
 }

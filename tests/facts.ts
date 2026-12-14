@@ -1,10 +1,14 @@
 import type { Facts } from "../src/application/index.js";
 // Only the two synthetic profiles created by the launch test have known facts.
-export function fixtureFacts(projectDir: string, scoped: boolean): Facts {
+export function fixtureFacts(
+	projectDir: string,
+	scoped: boolean,
+	expectedProject: string,
+): Facts {
 	return async ({ model, thinking }, context) => {
 		if (
 			context.cwd !== projectDir ||
-			context.project !== "example" ||
+			context.project !== expectedProject ||
 			context.user !== "demo" ||
 			context.session !== "sample" ||
 			context.role !== "architect"

@@ -1,4 +1,5 @@
 """Exercise the visible narrow Pi terminal and two live sessions, never a prompt."""
+import copy
 import fcntl
 import json
 import os
@@ -96,7 +97,7 @@ def verify_menu():
         role_source = project + ' · ' + role
         for assignments, owner, value in [
             ({'project': assigned}, role_source, 'demo/alpha'),
-            ({'project': shared}, project + ' · strong', 'demo/alpha'),
+            ({'project': shared}, project + (' · Группа: strong' if ru else ' · Group: strong'), 'demo/alpha'),
             ({'project': assigned, 'personal': {'roles': {'architect': model}}}, personal+' · '+role, 'demo/alpha'),
             ({'project': assigned}, role_source, 'demo/alpha'),
             ({'project': shared, 'personal': {'roles': {'architect': {'model':'pi'}}}},
@@ -114,6 +115,75 @@ def verify_menu():
             os.write(master, b'\x1b')
             wait_for(lambda: title not in screen(terminal), 'closed menu')
     assert starts() == before
+
+
+def verify_catalog():
+    before = starts()
+    root = Path.cwd()
+    marker = root / '.pi' / 'agent-models.json'
+    marker.parent.mkdir(exist_ok=True)
+    marker.write_text('{}')
+    directory = root / '.pi' / 'agents'
+    directory.mkdir()
+    base = {k: copy.deepcopy(v) for k, v in request.items() if k not in ('catalog', 'project', 'role', 'cwd')}
+    base['discovery'] = True
+    base['assignments']['project']['roles']['code-review'] = {'model': 'demo/beta', 'thinking': 'low'}
+    def key(seq):
+        os.write(master, seq)
+    def close():
+        key(b'\x1b')
+        wait_for(lambda: title not in screen(terminal), 'closed list')
+    for language in ('ru', 'en'):
+        ru = language == 'ru'
+        title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
+        label = 'Модель' if ru else 'Model'
+        scope = 'Проект' if ru else 'Project'
+        group = scope + (' · Группа: strong' if ru else ' · Group: strong')
+        warning = 'Запуск не подтверждён' if ru else 'Launch not verified'
+        dismiss = 'Esc Закрыть' if ru else 'Esc Close'
+        role = scope + ' · ' + ('Роль' if ru else 'Role')
+        (home / 'view.json').write_text(json.dumps({'request':base,'language':language}))
+        command('agent-models')
+        visible(['Агенты не найдены' if ru else 'No agents found'])
+        visible([dismiss])
+        close()
+        for file, name in [('helper', 'architect'), ('second', 'code-review')]:
+            (directory / (file+'.md')).write_text('---\nname: '+name+'\ndescription: test\ngroup: strong\n---')
+        (directory / 'broken.md').write_text('no frontmatter')
+        expected = {p:p.read_bytes() for p in directory.iterdir()}
+        command('agent-models')
+        visible(['Ошибка описания: broken.md' if ru else 'Invalid description: broken.md'])
+        header = [label+': demo/alpha', group, 'Thinking: low', group, warning]
+        visible(['strong · 2', *header, '› architect', label+': demo/alpha', group, 'Thinking: high ◆', role, warning])
+        key(b'zzz')
+        visible(['Нет совпадений' if ru else 'No matches', dismiss])
+        key(b'\x15')
+        visible(['strong · 2', *header])
+        key(b'rev co')
+        filtered = ['strong · 1 / 2', *header, '› code-review', label+': demo/beta ◆', role, 'Thinking: low', role, warning]
+        visible(filtered)
+        assert not any('architect' in line for line in screen(terminal))
+        key(b'\r')
+        visible([('Агент' if ru else 'Agent') + ': code-review', label+': demo/beta', role, 'Thinking: low', role, warning,
+                 'Esc Назад' if ru else 'Esc Back'])
+        key(b'\x1b')
+        visible(filtered)
+        key(b'\x15')
+        visible(['strong · 2', *header])
+        close()
+        assert {p:p.read_bytes() for p in directory.iterdir()} == expected
+        for path in expected: path.unlink()
+        directory.rmdir()
+        directory.write_text('unreadable as directory')
+        command('agent-models')
+        visible(['Ошибка чтения каталога' if ru else 'Catalog read failed', dismiss])
+        key(b'\x1b')
+        wait_for(lambda: not any('каталога' in line or 'Catalog read failed' in line for line in screen(terminal)), 'closed error')
+        directory.unlink()
+        directory.mkdir()
+        assert marker.read_text() == '{}'
+    assert starts() == before
+    assert not (home / 'profile' / 'agent-models').exists()
 
 
 def state_timeout(_signum, _frame):
@@ -177,10 +247,11 @@ try:
     children.append(agent)
     unchanged()
     verify_menu()
+    verify_catalog()
     attempt(True)
     attempt(False)
     assert (home / 'checks').read_text() == 'verify\nverify\n'
-    print('38 columns: RU/EN sources, back, close, main, agent and unrelated argv unchanged')
+    print('38 columns: RU/EN sources, catalog, filter, reset, details, errors, back, close; main, agent and unrelated argv unchanged')
 finally:
     for child in children:
         child.terminate()

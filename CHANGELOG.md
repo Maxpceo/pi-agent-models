@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Reject copied worktree records outside Git's registry. A dangling default
+  home link no longer blocks a supplied catalog outside Git with a separate
+  profile. Preserve conflict, search and notice information on short panels.
+  Backspace removes one displayed character, including joined emoji.
+
+- Check linked worktree back-pointers and profile directories. Ignore an
+  unused home link for explicit Git catalogs. Keep inherited Pi sources,
+  filters, conflict indicators and notice counts visible on compact panels;
+  replace control characters in displayed filenames.
+
+- Added opt-in protocol 1 project discovery, verified Git worktree identity
+  and a read-only searchable agent list with group previews in English and
+  Russian. Duplicate launch names are refused. Existing explicit project and
+  catalog requests and response shapes are unchanged.
+
+- Refuse unregistered task worktrees, respect Git's filesystem boundary and
+  keep supplied catalogs independent of unused personal directories. Correct
+  marker error reporting and profile URL validation. Preserve active search,
+  count hidden notices and shorten long labels in narrow agent lists.
+
 - Added a read-only English and Russian next-launch example with independent
   model and Thinking sources, including explicit Pi inheritance and `off`.
 - Added protocol 1 TypeScript and JSON CLI previews and launch decisions.

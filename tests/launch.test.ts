@@ -1,17 +1,20 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import type { Input } from "../src/startup/index.js";
 import { wire } from "../src/startup/wire.js";
 import { fixtureFacts } from "./facts.js";
@@ -20,6 +23,16 @@ import sample from "./fixtures/architect.json" with { type: "json" };
 const python = execFileSync(
 	"python3",
 	["-I", "-S", "-c", "import sys; print(sys.executable)"],
+	{ encoding: "utf8", env: { PATH: process.env.PATH } },
+).trim();
+const gitBin = execFileSync(
+	python,
+	[
+		"-I",
+		"-S",
+		"-c",
+		"import os, shutil; print(os.path.abspath(shutil.which('git')))",
+	],
 	{ encoding: "utf8", env: { PATH: process.env.PATH } },
 ).trim();
 const pi = resolve("node_modules/@earendil-works/pi-coding-agent");
@@ -46,6 +59,7 @@ const lab = () => {
 	const tools = join(home, "bin");
 	mkdirSync(tools);
 	symlinkSync(python, join(tools, "python3"));
+	symlinkSync(gitBin, join(tools, "git"));
 	const read = (name: string) => readFileSync(join(home, name), "utf8");
 	const write = (name: string, value: string) =>
 		writeFileSync(join(home, name), value);
@@ -67,7 +81,7 @@ const lab = () => {
 		}),
 	);
 	const env = {
-		PATH: `${dirname(process.execPath)}:${tools}:/usr/bin:/bin`,
+		PATH: `${tools}:${dirname(process.execPath)}:/usr/bin:/bin`,
 		HOME: home,
 		TMPDIR: home,
 		PI_CODING_AGENT_DIR: agent,
@@ -75,6 +89,7 @@ const lab = () => {
 		PI_BIN: bin,
 		MODEL_CLI: resolve("tests/cli.mjs"),
 		PROFILE: "normal",
+		EXPECTED_PROJECT: "example",
 		GIT_CONFIG_NOSYSTEM: "1",
 		GIT_ALLOW_PROTOCOL: "file",
 		NODE_OPTIONS: `--import=${pathToFileURL(resolve("tests/offline.mjs"))}`,
@@ -102,9 +117,9 @@ const lab = () => {
 			.split("\n")
 			.filter(Boolean)
 			.map((s) => JSON.parse(s));
-	function run(command: string, args: string[], input: string) {
+	function run(command: string, args: string[], input: string, workdir = cwd) {
 		const result = spawnSync(command, args, {
-			cwd,
+			cwd: workdir,
 			env,
 			input,
 			encoding: "utf8",
@@ -113,14 +128,15 @@ const lab = () => {
 		expect(result.error).toBeUndefined();
 		return result;
 	}
-	const bash = (input: unknown) =>
+	const bash = (input: unknown, workdir = cwd) =>
 		run(
 			"/bin/bash",
 			[resolve("tests/launch.sh"), ...service],
 			JSON.stringify(input),
+			workdir,
 		);
-	const direct = (args: string[]) =>
-		run(process.execPath, [bin, ...service, ...args], rpc);
+	const direct = (args: string[], workdir = cwd) =>
+		run(process.execPath, [bin, ...service, ...args], rpc, workdir);
 	const data: Input = { ...sample, cwd, protocolVersion: 1 };
 	function cleanup() {
 		try {
@@ -162,8 +178,8 @@ const alpha = "demo/alpha",
 const send = (value: string) => ({ action: "send", value }),
 	omit = { action: "omit" };
 const labels = {
-	group: "Project · strong",
-	personalGroup: "Personal · strong",
+	group: "Project · Group: strong",
+	personalGroup: "Personal · Group: strong",
 	role: "Project · Role",
 	"role-pi": "Project · Role · Pi",
 	unset: "Pi · No assignment",
@@ -286,7 +302,7 @@ test.each(cases)(
 		try {
 			t.profile(scoped);
 			const before = t.settings();
-			const facts = fixtureFacts(t.cwd, scoped);
+			const facts = fixtureFacts(t.cwd, scoped, "example");
 			let calls = 0;
 			const { api, menu } = wire(async (...args) => {
 				calls++;
@@ -389,7 +405,7 @@ test.each(cases)(
 test("refused attempts neither substitute flags nor start Pi", async () => {
 	const t = lab();
 	try {
-		const api = wire(fixtureFacts(t.cwd, false)).api;
+		const api = wire(fixtureFacts(t.cwd, false, "example")).api;
 		const invalid = (pair: object) => ({
 			...t.data,
 			assignments: {
@@ -497,7 +513,7 @@ test("narrow Pi menu, keyboard, and live process isolation", () => {
 test("baseline: identical in-memory previews and fresh decisions without a model request", async () => {
 	const t = lab();
 	try {
-		const { menu, api } = wire(fixtureFacts(t.cwd, false));
+		const { menu, api } = wire(fixtureFacts(t.cwd, false, "example"));
 		const samples = [];
 		for (let i = 0; i < 5; i++) {
 			const start = performance.now();
@@ -518,3 +534,259 @@ test("baseline: identical in-memory previews and fresh decisions without a model
 		t.cleanup();
 	}
 });
+
+test("custom catalog without project markers: root and subdirectory launch the same declared role", async () => {
+	const t = lab();
+	try {
+		vi.stubEnv("HOME", t.home);
+		vi.stubEnv("PI_CODING_AGENT_DIR", t.env.PI_CODING_AGENT_DIR);
+		const catalogDir = join(t.cwd, "orchestra/agents");
+		const sub = join(t.cwd, "scripts");
+		mkdirSync(catalogDir, { recursive: true });
+		mkdirSync(sub);
+		writeFileSync(
+			join(catalogDir, "helper.md"),
+			"---\nname: architect\ndescription: custom only\ngroup: strong\n---",
+		);
+		const id = createHash("sha256")
+			.update(realpathSync(t.cwd), "utf8")
+			.digest("hex");
+		t.env.EXPECTED_PROJECT = id;
+		const before = t.settings();
+		for (const cwd of [t.cwd, sub]) {
+			const { api, menu } = wire(fixtureFacts(cwd, false, id));
+			const list = {
+				protocolVersion: 1,
+				discovery: true,
+				projectRoot: t.cwd,
+				catalogDir,
+				cwd,
+				session: "sample",
+				user: "demo",
+				assignments: sample.assignments,
+			} as const;
+			const request = { ...list, role: "architect" };
+			const current = {
+				model: {
+					value: alpha,
+					source: "group",
+					scope: "project",
+					preset: null,
+				},
+				thinking: {
+					value: "high",
+					source: "role",
+					scope: "project",
+					preset: null,
+				},
+			};
+			expect((await menu(list, "en")).response).toMatchObject({
+				kind: "list",
+				groups: [{ name: "strong", roles: [{ role: "architect", current }] }],
+			});
+			expect(await api.preview(request)).toMatchObject({
+				kind: "preview",
+				role: "architect",
+				current,
+			});
+			const answer = await api.resolveLaunch(request);
+			expect(answer).toMatchObject({
+				kind: "allowed",
+				role: "architect",
+				...current,
+				actions: { model: send(alpha), thinking: send("high") },
+			});
+			expect(observed(t.bash(request, cwd))).toEqual([alpha, "high"]);
+			expect(JSON.parse(t.read("reply"))).toEqual(answer);
+		}
+		expect(t.starts()).toHaveLength(2);
+		for (const argv of t.starts())
+			matchArgs(argv, ["--model", alpha, "--thinking", "high"]);
+		expect(t.settings()).toEqual(before);
+	} finally {
+		vi.unstubAllEnvs();
+		t.cleanup();
+	}
+}, 30000);
+
+test("linked task discovery: reverse duplicate order, no verification or child until unique; compare actual launches", async () => {
+	const t = lab();
+	try {
+		vi.stubEnv("HOME", t.home);
+		vi.stubEnv("PI_CODING_AGENT_DIR", t.env.PI_CODING_AGENT_DIR);
+		const git = (...args: string[]) =>
+			execFileSync("git", args, { cwd: t.cwd, env: t.env, encoding: "utf8" });
+		git("init", "-q", "-b", "primary");
+		git(
+			"-c",
+			"user.name=Synthetic",
+			"-c",
+			"user.email=test@example.com",
+			"commit",
+			"-qm",
+			"Initial",
+			"--allow-empty",
+		);
+		const linked = join(t.home, "task");
+		git("worktree", "add", "-q", "--detach", linked);
+		const cwd = join(linked, "sub");
+		mkdirSync(cwd);
+		const roles = join(linked, ".pi/agents");
+		mkdirSync(roles, { recursive: true });
+		const main = join(t.cwd, ".pi/agents");
+		mkdirSync(main, { recursive: true });
+		writeFileSync(
+			join(main, "main.md"),
+			"---\nname: main\ndescription: main only\n---",
+		);
+		const write = (name: string, group: string) =>
+			writeFileSync(
+				join(roles, name),
+				`---\nname: architect\ndescription: ${name}\ngroup: ${group}\n---`,
+			);
+		const id = createHash("sha256")
+			.update(realpathSync(join(t.cwd, ".git")), "utf8")
+			.digest("hex");
+		const facts = vi.fn(fixtureFacts(cwd, false, id));
+		t.env.EXPECTED_PROJECT = id;
+		const { api, menu } = wire(facts);
+		const list = {
+			discovery: true,
+			cwd,
+			protocolVersion: 1,
+			session: "sample",
+			user: "demo",
+			assignments: sample.assignments,
+		} as const;
+		const request = { ...list, role: "architect" };
+		const before = t.settings();
+		const status = () =>
+			[t.cwd, linked].map((tree) => {
+				const piDir = join(tree, ".pi");
+				return {
+					status: git("-C", tree, "status", "--porcelain"),
+					contents: readdirSync(piDir, { recursive: true, encoding: "utf8" })
+						.sort()
+						.map((path) => {
+							const file = join(piDir, path);
+							return [
+								path,
+								statSync(file).isFile() ? readFileSync(file) : null,
+							];
+						}),
+				};
+			});
+		for (const [a, b] of [
+			["strong", "other"],
+			["other", "strong"],
+			["strong", "strong"],
+		] as const) {
+			write("helper.md", a);
+			write("other.md", b);
+			const beforeAttempt = status();
+			const answer = await api.resolveLaunch(request);
+			expect(answer).toMatchObject({
+				kind: "denied",
+				reason: "Ambiguous launch name",
+				role: "architect",
+			});
+			expect(answer).not.toHaveProperty("actions");
+			expect(await api.preview(request)).toEqual(answer);
+			const view = await menu(list, "en");
+			expect(view.response).toMatchObject({
+				kind: "list",
+				groups: [],
+				conflicts: ["architect"],
+			});
+			expect(view.component(vi.fn(), vi.fn()).render(38)).toContain(
+				"Name conflict: architect",
+			);
+			expect(t.bash(request, cwd).status).toBe(1);
+			expect(JSON.parse(t.read("reply"))).toEqual(answer);
+			expect(t.read("checks")).toBe("");
+			expect(facts).not.toHaveBeenCalled();
+			expect(t.starts()).toEqual([]);
+			expect(t.read("attempts")).toBe("");
+			expect(status()).toEqual(beforeAttempt);
+		}
+		rmSync(join(roles, "other.md"));
+		write("helper.md", "strong");
+		const original = status();
+		for (const workdir of [linked, cwd]) {
+			const bound = wire(fixtureFacts(workdir, false, id));
+			for (const [role, model, thinking, source, origin, flags] of [
+				[
+					{ thinking: "high" },
+					alpha,
+					"high",
+					"group",
+					"role",
+					["--model", alpha, "--thinking", "high"],
+				],
+				[
+					{ model: "pi", thinking: "off" },
+					alpha,
+					"off",
+					"role-pi",
+					"role",
+					["--thinking", "off"],
+				],
+				[
+					{ model: "pi", thinking: "pi" },
+					alpha,
+					"low",
+					"role-pi",
+					"role-pi",
+					[],
+				],
+			] as const) {
+				const assignments = {
+					project: {
+						...sample.assignments.project,
+						roles: { architect: role },
+					},
+				};
+				const raw = { ...request, cwd: workdir, assignments };
+				const fields = {
+					model: { scope: "project", source, value: model, preset: null },
+					thinking: {
+						scope: "project",
+						source: origin,
+						value: thinking,
+						preset: null,
+					},
+				};
+				const view = await bound.menu(
+					{ ...list, cwd: workdir, assignments },
+					"en",
+				);
+				expect(view.response).toMatchObject({
+					groups: [
+						{ name: "strong", roles: [{ role: "architect", current: fields }] },
+					],
+				});
+				expect(await bound.api.preview(raw)).toMatchObject({
+					kind: "preview",
+					current: fields,
+				});
+				const answer = await bound.api.resolveLaunch(raw);
+				expect(answer).toMatchObject({ kind: "allowed", ...fields });
+				if (answer.kind !== "allowed") throw Error("Missing authorization");
+				const args = Object.entries(answer.actions).flatMap(([key, value]) =>
+					value.action === "send" ? [`--${key}`, value.value] : [],
+				);
+				expect(observed(t.direct(args, workdir))).toEqual([model, thinking]);
+				expect(observed(t.bash(raw, workdir))).toEqual([model, thinking]);
+				expect(JSON.parse(t.read("reply"))).toEqual(answer);
+				for (const argv of t.starts().slice(-2)) matchArgs(argv, flags);
+			}
+		}
+		expect(t.read("checks")).toBe("verify\n".repeat(6));
+		expect(t.starts()).toHaveLength(12);
+		expect(status()).toEqual(original);
+		expect(t.settings()).toEqual(before);
+	} finally {
+		vi.unstubAllEnvs();
+		t.cleanup();
+	}
+}, 30000);

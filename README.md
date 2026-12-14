@@ -9,7 +9,7 @@ read-only `/agent-models` example shows where each choice came from:
 Agents · Next launch
 › architect
 Model: demo/alpha
-  Project · strong
+  Project · Group: strong
 Thinking: high
   Project · Role
 ```
@@ -17,7 +17,7 @@ Thinking: high
 This is a development example, not an installer or a real launcher integration.
 Only the isolated test harness registers the menu and supplies verified child
 settings. It doesn't intercept launches, change the main chat or running agents,
-write assignments or discover projects. No consumer checkout or credentials
+or write assignments. Project discovery is opt-in. No consumer checkout or credentials
 are needed.
 
 ## Try it
@@ -39,6 +39,61 @@ synthetic profiles. It runs Pi 1.10.0, checks the entire argument list and reads
 details, Esc to return and Esc again to close. These versions describe the test
 setup, not a support matrix.
 
+## Find project agents
+
+Protocol 1 still accepts the original `project` and `catalog` together. To
+look up roles from the child’s working directory, replace `project` with
+`"discovery": true` and omit `catalog`. For example, with this frontmatter in
+`.pi/agents/helper.md`:
+
+```yaml
+---
+name: architect
+description: Review a design
+group: strong
+---
+```
+
+Send this JSON to `preview` (replace `cwd` with an absolute project or
+subdirectory path):
+
+```json
+{"protocolVersion":1,"discovery":true,"cwd":"/example/src","user":"demo","session":"sample","role":"architect","assignments":{}}
+```
+
+- The launch name is `architect`, not `helper`. Each `.md` needs a name and a
+  description. `group` is optional. Assignments never add agents. An explicit
+  `catalog` map replaces all discovered roles, even when empty.
+- Discovery requires Git on PATH even outside a repository. Git must support
+  `rev-parse --path-format=absolute` and `worktree list --porcelain -z` for
+  worktrees. Missing or incompatible Git stops discovery; it does not switch
+  to a non-Git project.
+- Git worktrees share one project ID: SHA-256 of the canonical absolute Git
+  common directory path in UTF-8. Roles come from the task worktree; the
+  shared root must be the verified main worktree. Git errors or an uncertain
+  main worktree stop discovery. The child keeps its original `cwd`.
+  The task worktree must appear exactly once in Git's worktree list. A folder
+  copied from a linked worktree is not a registered checkout.
+  A linked checkout must point to its own record in Git's shared `worktrees`
+  directory, not a copy of that record elsewhere.
+- Only outside Git, the nearest `.pi/agents/` directory or `.pi/agent-models.json`
+  file marks a project. Personal Pi directories do not count. If Git stops
+  at a filesystem boundary, discovery stays on the searched side. Without markers,
+  pass both `projectRoot` and `catalogDir` as absolute paths instead of a map.
+  The root must contain the working directory and catalog. The canonical root
+  is hashed instead of the Git directory. Discovery computes the profile path
+  `agent-models/projects/<id>.json` but does not read or write settings.
+- In the read-only list, type to filter names, Ctrl+U to clear, ↑/↓ to select,
+  Enter for details and Esc to return or close. Group counts retain the total;
+  ◆ marks a difference only when both values are known, regardless of source.
+  A group and an agent can have separate verification warnings. Ungrouped
+  agents come last. No matches, no agents and a catalog read error are distinct.
+  Fix malformed descriptions listed in the menu; valid ones remain available.
+  On short panels the menu counts hidden notices and shortens long labels
+  with an ellipsis without changing the selected launch name.
+  Duplicate names are reported, never resolved by file order. Unknown or
+  ambiguous names and discovery errors return `denied` without actions.
+
 ## Protocol 1
 
 The ESM package exports asynchronous `preview(input)` and `resolveLaunch(input)`.
@@ -47,7 +102,7 @@ commands read one JSON document from stdin. The commands above run the local
 binary without installing it. See the [complete input](tests/fixtures/architect.json),
 [TypeScript example](tests/launch.test.ts) and [Bash adapter](tests/launch.sh).
 
-- Supply `protocolVersion: 1`, string identifiers `project`, `user`, `session`,
+- For the original explicit input, supply `protocolVersion: 1`, string identifiers `project`, `user`, `session`,
   the child `cwd`, one `role`, a `catalog` mapping launch names to group names
   or `null`, and `assignments`. No secrets. Only preview accepts `draft`, a
   complete proposed replacement for `assignments`.

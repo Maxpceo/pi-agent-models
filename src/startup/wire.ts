@@ -2,11 +2,15 @@ import manifest from "../../package.json" with { type: "json" };
 import { bindApi } from "../api/index.js";
 import { createOperations, type Facts } from "../application/index.js";
 import { bindCli } from "../cli/index.js";
+import { findProject, readCatalog } from "../infrastructure/index.js";
 import { bindMenu, registerMenu } from "../menu/index.js";
 
 export { registerMenu };
 export function wire(facts?: Facts) {
-	const operations = createOperations(manifest.version, facts);
+	const operations = createOperations(manifest.version, facts, {
+		findProject,
+		readCatalog,
+	});
 	return {
 		api: bindApi(operations),
 		cli: bindCli(operations),

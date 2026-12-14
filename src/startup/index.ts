@@ -1,6 +1,7 @@
 import { wire } from "./wire.js";
 
 export type {
+	DiscoveryInput,
 	Input,
 	Launch,
 	Preview,
