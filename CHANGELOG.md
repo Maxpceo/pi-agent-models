@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Recheck the child target, trust, model availability and Thinking support
+  before each launch. Read optional `.pi/agent-models.rules.json` only from
+  the verified shared root, including for supplied catalogs. Refuse uncertain
+  or blocked launches without fallback and show recovery steps in English and
+  Russian. Protocol 1 is unchanged; only the offline harness supplies proof.
+
 - Reject copied worktree records outside Git's registry. A dangling default
   home link no longer blocks a supplied catalog outside Git with a separate
   profile. Preserve conflict, search and notice information on short panels.

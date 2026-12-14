@@ -114,6 +114,23 @@ def verify_menu():
             visible(expected)
             os.write(master, b'\x1b')
             wait_for(lambda: title not in screen(terminal), 'closed menu')
+        rules = Path.cwd() / '.pi' / 'agent-models.rules.json'
+        policy = json.dumps({'version': 1, 'deniedModels': ['demo/alpha'], 'deniedProviders': []})
+        rules.write_text(policy)
+        (home / 'view.json').write_text(json.dumps({'request':request, 'language':language}))
+        command('agent-models')
+        blocked = [label+': demo/alpha', project + (' · Группа: strong' if ru else ' · Group: strong'),
+                   'Thinking: high', role_source, 'Модель запрещена' if ru else 'Model denied',
+                   '.pi/agent-models.rules.json', 'Выберите разрешённую модель.' if ru else 'Choose an allowed model.']
+        visible([title, '› architect', *blocked])
+        os.write(master, b'\r')
+        visible([('Агент' if ru else 'Agent') + ': architect', *blocked, 'Esc Назад' if ru else 'Esc Back'])
+        os.write(master, b'\x1b')
+        visible([title, '› architect', *blocked])
+        os.write(master, b'\x1b')
+        wait_for(lambda: title not in screen(terminal), 'closed refusal')
+        assert rules.read_text() == policy
+        rules.unlink()
     assert starts() == before
 
 
@@ -165,6 +182,7 @@ def verify_catalog():
         assert not any('architect' in line for line in screen(terminal))
         key(b'\r')
         visible([('Агент' if ru else 'Agent') + ': code-review', label+': demo/beta', role, 'Thinking: low', role, warning,
+                 'Проверьте модель и Thinking агента.' if ru else 'Verify the child model and Thinking.',
                  'Esc Назад' if ru else 'Esc Back'])
         key(b'\x1b')
         visible(filtered)
@@ -248,8 +266,11 @@ try:
     unchanged()
     verify_menu()
     verify_catalog()
+    unchanged()
     attempt(True)
     attempt(False)
+    assert (home / 'requests').read_text() == ''
+    assert json.loads((home / 'request.json').read_text()) == request
     assert (home / 'checks').read_text() == 'verify\nverify\n'
     print('38 columns: RU/EN sources, catalog, filter, reset, details, errors, back, close; main, agent and unrelated argv unchanged')
 finally:

@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test, vi } from "vitest";
-import type { Input } from "../src/startup/index.js";
+import type { DiscoveryInput, Input } from "../src/startup/index.js";
 import { wire } from "../src/startup/wire.js";
 import { fixtureFacts } from "./facts.js";
 import sample from "./fixtures/architect.json" with { type: "json" };
@@ -50,7 +50,7 @@ const service = [
 	"--approve",
 ];
 const rpc = '{"type":"get_state"}\n';
-const lab = () => {
+const lab = (marked = true) => {
 	expect(manifest.version).toBe("1.10.0");
 	const home = realpathSync(mkdtempSync(join(tmpdir(), "example-")));
 	const cwd = join(home, "project"),
@@ -63,7 +63,14 @@ const lab = () => {
 	const read = (name: string) => readFileSync(join(home, name), "utf8");
 	const write = (name: string, value: string) =>
 		writeFileSync(join(home, name), value);
-	for (const name of ["checks", "argv", "attempts"]) write(name, "");
+	vi.stubEnv("HOME", home);
+	vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+	if (marked) {
+		mkdirSync(join(cwd, ".pi"));
+		write("project/.pi/agent-models.json", "{}");
+	}
+	for (const name of ["checks", "argv", "attempts", "requests"])
+		write(name, "");
 	write(
 		"profile/models.json",
 		JSON.stringify({
@@ -75,6 +82,8 @@ const lab = () => {
 					models: [
 						{ id: "alpha", reasoning: true },
 						{ id: "beta", reasoning: true },
+						{ id: "beta-plus", reasoning: true },
+						{ id: "plain", reasoning: false },
 					],
 				},
 			},
@@ -88,14 +97,16 @@ const lab = () => {
 		PI_OFFLINE: "1",
 		PI_BIN: bin,
 		MODEL_CLI: resolve("tests/cli.mjs"),
-		PROFILE: "normal",
+		CHILD_TRUST: "confirmed",
+		WRONG_FACT: "",
+		OFFLINE_MODEL: "",
+		FIRST_REQUEST: "",
 		EXPECTED_PROJECT: "example",
 		GIT_CONFIG_NOSYSTEM: "1",
 		GIT_ALLOW_PROTOCOL: "file",
 		NODE_OPTIONS: `--import=${pathToFileURL(resolve("tests/offline.mjs"))}`,
 	};
 	function profile(scoped = false) {
-		env.PROFILE = scoped ? "scoped" : "normal";
 		write(
 			"profile/settings.json",
 			JSON.stringify({
@@ -108,10 +119,10 @@ const lab = () => {
 		);
 	}
 	profile();
-	const settings = () => [
-		read("profile/settings.json"),
-		read("profile/models.json"),
-	];
+	const settings = () =>
+		["settings.json", "models.json"].map((file) =>
+			readFileSync(join(env.PI_CODING_AGENT_DIR, file), "utf8"),
+		);
 	const starts = () =>
 		read("argv")
 			.split("\n")
@@ -135,13 +146,42 @@ const lab = () => {
 			JSON.stringify(input),
 			workdir,
 		);
+	const preview = (request: Input | DiscoveryInput) =>
+		run(
+			process.execPath,
+			[env.MODEL_CLI, "preview"],
+			JSON.stringify(request),
+			request.cwd,
+		);
 	const direct = (args: string[], workdir = cwd) =>
-		run(process.execPath, [bin, ...service, ...args], rpc, workdir);
+		run(process.execPath, [env.PI_BIN, ...service, ...args], rpc, workdir);
+	async function launch(
+		api: ReturnType<typeof wire>["api"],
+		request: Input | DiscoveryInput,
+	) {
+		const answer = await api.resolveLaunch(request);
+		if (answer.kind === "denied") return { answer, child: null };
+		const args = Object.entries(answer.actions).flatMap(([name, a]) =>
+			a.action === "send" ? [`--${name}`, a.value] : [],
+		);
+		const state = direct(args, request.cwd);
+		const child =
+			state.status === 0 && env.FIRST_REQUEST === "fail"
+				? run(
+						process.execPath,
+						[env.MODEL_CLI, "first-request"],
+						state.stdout,
+						request.cwd,
+					)
+				: state;
+		return { answer, child };
+	}
 	const data: Input = { ...sample, cwd, protocolVersion: 1 };
 	function cleanup() {
 		try {
 			expect(read("attempts")).toBe("");
 		} finally {
+			vi.unstubAllEnvs();
 			rmSync(home, { recursive: true, force: true });
 		}
 	}
@@ -154,6 +194,8 @@ const lab = () => {
 		profile,
 		settings,
 		starts,
+		launch,
+		preview,
 		bash,
 		direct,
 		data,
@@ -302,7 +344,7 @@ test.each(cases)(
 		try {
 			t.profile(scoped);
 			const before = t.settings();
-			const facts = fixtureFacts(t.cwd, scoped, "example");
+			const facts = fixtureFacts(t.cwd, t.env);
 			let calls = 0;
 			const { api, menu } = wire(async (...args) => {
 				calls++;
@@ -405,7 +447,7 @@ test.each(cases)(
 test("refused attempts neither substitute flags nor start Pi", async () => {
 	const t = lab();
 	try {
-		const api = wire(fixtureFacts(t.cwd, false, "example")).api;
+		const api = wire(fixtureFacts(t.cwd, t.env)).api;
 		const invalid = (pair: object) => ({
 			...t.data,
 			assignments: {
@@ -466,6 +508,8 @@ test("Bash rejects malformed, ambiguous or unsuccessful responses before executi
 			raw.replace('"demo/alpha"', '"demo/beta"'),
 			unset,
 			unset.replace('"send","value":"high"', '"omit","value":"high"'),
+			raw.replaceAll("demo/alpha", "demo//alpha"),
+			raw.replaceAll("demo/alpha", "demo/alpha/"),
 			omitted.replace('"high"', "null"),
 			raw,
 		];
@@ -510,10 +554,10 @@ test("narrow Pi menu, keyboard, and live process isolation", () => {
 	}
 }, 70000);
 
-test("baseline: identical in-memory previews and fresh decisions without a model request", async () => {
+test("baseline: identical previews and fresh decisions without a model request", async () => {
 	const t = lab();
 	try {
-		const { menu, api } = wire(fixtureFacts(t.cwd, false, "example"));
+		const { menu, api } = wire(fixtureFacts(t.cwd, t.env));
 		const samples = [];
 		for (let i = 0; i < 5; i++) {
 			const start = performance.now();
@@ -536,7 +580,7 @@ test("baseline: identical in-memory previews and fresh decisions without a model
 });
 
 test("custom catalog without project markers: root and subdirectory launch the same declared role", async () => {
-	const t = lab();
+	const t = lab(false);
 	try {
 		vi.stubEnv("HOME", t.home);
 		vi.stubEnv("PI_CODING_AGENT_DIR", t.env.PI_CODING_AGENT_DIR);
@@ -554,7 +598,7 @@ test("custom catalog without project markers: root and subdirectory launch the s
 		t.env.EXPECTED_PROJECT = id;
 		const before = t.settings();
 		for (const cwd of [t.cwd, sub]) {
-			const { api, menu } = wire(fixtureFacts(cwd, false, id));
+			const { api, menu } = wire(fixtureFacts(cwd, t.env));
 			const list = {
 				protocolVersion: 1,
 				discovery: true,
@@ -647,7 +691,7 @@ test("linked task discovery: reverse duplicate order, no verification or child u
 		const id = createHash("sha256")
 			.update(realpathSync(join(t.cwd, ".git")), "utf8")
 			.digest("hex");
-		const facts = vi.fn(fixtureFacts(cwd, false, id));
+		const facts = vi.fn(fixtureFacts(cwd, t.env));
 		t.env.EXPECTED_PROJECT = id;
 		const { api, menu } = wire(facts);
 		const list = {
@@ -713,7 +757,7 @@ test("linked task discovery: reverse duplicate order, no verification or child u
 		write("helper.md", "strong");
 		const original = status();
 		for (const workdir of [linked, cwd]) {
-			const bound = wire(fixtureFacts(workdir, false, id));
+			const bound = wire(fixtureFacts(workdir, t.env));
 			for (const [role, model, thinking, source, origin, flags] of [
 				[
 					{ thinking: "high" },
@@ -785,8 +829,549 @@ test("linked task discovery: reverse duplicate order, no verification or child u
 		expect(t.starts()).toHaveLength(12);
 		expect(status()).toEqual(original);
 		expect(t.settings()).toEqual(before);
+		for (const workdir of [linked, cwd]) {
+			const check = attempts(t, workdir);
+			const discovered = {
+				...request,
+				cwd: workdir,
+				assignments: assignment(t, { model: "pi", thinking: "off" })
+					.assignments,
+			};
+			for (const denyMain of [true, false]) {
+				for (const tree of [linked, t.cwd]) {
+					const deniedModels = (tree === t.cwd) === denyMain ? [alpha] : [beta];
+					writeFileSync(
+						join(tree, ".pi/agent-models.rules.json"),
+						JSON.stringify({ version: 1, deniedModels, deniedProviders: [] }),
+					);
+				}
+				const snapshot = status();
+				await check(
+					discovered,
+					[alpha, "off"],
+					denyMain ? "Model denied" : undefined,
+				);
+				expect(status()).toEqual(snapshot);
+			}
+		}
+		rmSync(join(linked, ".pi/agent-models.rules.json"));
+		// The explicit project ID is opaque. It must not bypass main-worktree rules.
+		t.env.EXPECTED_PROJECT = t.data.project;
+		const check = attempts(t, cwd);
+		const requestFromTask = {
+			...assignment(t, { model: "pi", thinking: "off" }),
+			cwd,
+		};
+		const mainRules = join(t.cwd, ".pi/agent-models.rules.json");
+		const taskRules = join(linked, ".pi/agent-models.rules.json");
+		const policy = (deniedModels: string[]) =>
+			JSON.stringify({ version: 1, deniedModels, deniedProviders: [] });
+		writeFileSync(mainRules, policy([alpha]));
+		await check(requestFromTask, [alpha, "off"], "Model denied");
+		writeFileSync(taskRules, policy([]));
+		await check(requestFromTask, [alpha, "off"], "Model denied");
+		writeFileSync(mainRules, policy([]));
+		writeFileSync(taskRules, policy([alpha]));
+		await check(requestFromTask, [alpha, "off"]);
+		rmSync(mainRules);
+		await check(requestFromTask, [alpha, "off"]);
+		writeFileSync(mainRules, "{");
+		await check(requestFromTask, [alpha, "off"], "Invalid project rules");
 	} finally {
 		vi.unstubAllEnvs();
 		t.cleanup();
 	}
+}, 60000);
+
+type Lab = ReturnType<typeof lab>;
+const assignment = (
+	t: Lab,
+	pair: { model?: string; thinking?: string },
+): Input => ({
+	...t.data,
+	assignments: { project: { roles: { architect: pair } } },
+});
+const counts = (t: Lab) => ({
+	starts: t.starts().length,
+	requests: t.read("requests").split("\n").filter(Boolean).length,
+	network: t.read("attempts"),
+});
+function attempts(t: Lab, cwd = t.cwd) {
+	const { api, menu } = wire(fixtureFacts(cwd, t.env));
+	return async (
+		input: Input | DiscoveryInput,
+		pair: [string | null, string | null],
+		reason?: string,
+		control?: [string, string],
+	) => {
+		const before = structuredClone(input);
+		const settings = t.settings();
+		const assigned = input.assignments.project?.roles?.architect;
+		const flags = Object.entries(assigned ?? {}).flatMap(([name, value]) =>
+			value === "pi" ? [] : [`--${name}`, value],
+		);
+		const field = (selected: string | undefined, value: string | null) => ({
+			source: selected === "pi" ? "role-pi" : selected ? "role" : "unset",
+			scope: selected ? "project" : null,
+			preset: null,
+			value,
+		});
+		const fields = {
+			model: field(assigned?.model, pair[0]),
+			thinking: field(assigned?.thinking, pair[1]),
+		};
+		// Control processes never contribute to the integration deltas or to its prediction.
+		if (control || !reason)
+			expect(observed(t.direct(flags, cwd))).toEqual(control ?? pair);
+		const baseline = counts(t);
+		const { answer, child } = await t.launch(api, input);
+		expect(answer).toMatchObject({ role: "architect", ...fields });
+		if (reason) {
+			expect(answer).toMatchObject({
+				kind: "denied",
+				reason: expect.stringContaining(reason),
+				fix: expect.stringMatching(/\S/),
+			});
+			expect(answer).not.toHaveProperty("actions");
+			expect(child).toBeNull();
+			expect(counts(t)).toEqual(baseline);
+		} else {
+			if (!child) throw Error("No child");
+			expect(observed(child)).toEqual(pair);
+			matchArgs(t.starts().at(-1), flags);
+			expect(counts(t)).toEqual({ ...baseline, starts: baseline.starts + 1 });
+		}
+		const prior = counts(t);
+		const bash = t.bash(input, cwd);
+		expect(t.read("reply")).toBe(`${JSON.stringify(answer)}\n`);
+		if (reason) {
+			expect(bash.status).toBe(1);
+			expect(bash.stderr).toContain(reason);
+			expect(bash.stderr).toContain(
+				`architect: Model=${pair[0] ?? "?"}, Thinking=${pair[1] ?? "?"}`,
+			);
+			expect(bash.stdout).toBe("");
+			expect(counts(t)).toEqual(prior);
+		} else {
+			expect(observed(bash)).toEqual(pair);
+			matchArgs(t.starts().at(-1), flags);
+			expect(counts(t)).toEqual({ ...prior, starts: prior.starts + 1 });
+		}
+		const after = counts(t);
+		const summary = await api.preview(input);
+		expect(summary).toMatchObject({ kind: "preview", current: fields });
+		if (summary.kind !== "preview") throw Error();
+		expect(answer).toMatchObject(summary.current);
+		if (reason) expect(summary.current.reason).toContain(reason);
+		else expect(summary.current).toEqual(fields);
+		expect((await menu(input, "en")).response).toEqual(summary);
+		if ("discovery" in input) {
+			const { role, ...list } = input;
+			expect((await menu(list, "en")).response).toMatchObject({
+				kind: "list",
+				groups: [
+					{ name: "strong", roles: [{ role, current: summary.current }] },
+				],
+			});
+		}
+		const cli = t.preview(input);
+		expect(cli.status, cli.stderr).toBe(0);
+		expect(cli.stdout).toBe(`${JSON.stringify(summary)}\n`);
+		expect(counts(t)).toEqual(after);
+		expect(input).toEqual(before);
+		expect(t.settings()).toEqual(settings);
+		return answer;
+	};
+}
+test("profile and project Thinking levels merge by model for the actual Pi cwd", async () => {
+	const t = lab();
+	try {
+		const check = attempts(t);
+		t.write(
+			"profile/settings.json",
+			JSON.stringify({
+				defaultProvider: "demo",
+				defaultModel: "alpha",
+				defaultThinkingLevel: "low",
+				modelThinkingLevels: { [alpha]: "high", [beta]: "low" },
+			}),
+		);
+		t.write(
+			"project/.pi/settings.json",
+			JSON.stringify({ modelThinkingLevels: { [beta]: "medium" } }),
+		);
+		await check(assignment(t, {}), [alpha, "high"]);
+		await check(assignment(t, { model: beta }), [beta, "medium"]);
+	} finally {
+		t.cleanup();
+	}
+}, 15000);
+
+test("a custom capability map is outside the lab's proof even with reasoning enabled", async () => {
+	const t = lab();
+	try {
+		const config = JSON.parse(t.read("profile/models.json"));
+		config.providers.demo.models[0].thinkingLevelMap = { high: null };
+		t.write("profile/models.json", JSON.stringify(config));
+		await attempts(t)(
+			assignment(t, { model: alpha, thinking: "high" }),
+			[alpha, "high"],
+			"Unverified",
+			[alpha, "medium"],
+		);
+	} finally {
+		t.cleanup();
+	}
+}, 15000);
+
+test.each([
+	"demo/beta:high:extra",
+	"demo/beta:",
+	"demo/beta:invalid",
+	"demo/*",
+])(
+	"an inexact enabledModels entry cannot prove the pair: %s",
+	async (entry) => {
+		const t = lab();
+		try {
+			t.write(
+				"profile/settings.json",
+				JSON.stringify({ enabledModels: [entry] }),
+			);
+			await attempts(t)(
+				assignment(t, { model: alpha, thinking: "high" }),
+				[alpha, "high"],
+				"Unverified",
+			);
+		} finally {
+			t.cleanup();
+		}
+	},
+);
+
+test("same role uses current profile, scoped entry, project cwd and trust, never a previous preview", async () => {
+	const t = lab();
+	try {
+		const check = attempts(t);
+		const old = assignment(t, { model: "pi", thinking: "pi" });
+		const settings = (overrides: object) =>
+			t.write(
+				"profile/settings.json",
+				JSON.stringify({
+					defaultProvider: "demo",
+					defaultModel: "alpha",
+					defaultThinkingLevel: "low",
+					...overrides,
+				}),
+			);
+		await check(old, [alpha, "low"]);
+		settings({ enabledModels: ["demo/beta:high", "demo/alpha:medium"] });
+		await check(old, [alpha, "medium"]);
+		settings({ modelThinkingLevels: { "demo/beta": "high" } });
+		t.write(
+			"project/.pi/settings.json",
+			JSON.stringify({ defaultModel: "beta", defaultThinkingLevel: "minimal" }),
+		);
+		await check(old, [beta, "high"]);
+		settings({});
+		await check(old, [beta, "minimal"]);
+		const sub = join(t.cwd, "sub");
+		mkdirSync(sub);
+		await attempts(t, sub)({ ...old, cwd: sub }, [alpha, "low"]);
+		t.env.CHILD_TRUST = "";
+		await check(old, [null, null], "trust");
+		t.env.CHILD_TRUST = "confirmed";
+		rmSync(join(t.cwd, ".pi/settings.json"));
+		const agent = join(t.home, "other-profile");
+		mkdirSync(agent);
+		t.write("other-profile/models.json", t.read("profile/models.json"));
+		t.write(
+			"other-profile/settings.json",
+			JSON.stringify({
+				defaultProvider: "demo",
+				defaultModel: "beta",
+				defaultThinkingLevel: "medium",
+			}),
+		);
+		t.env.PI_CODING_AGENT_DIR = agent;
+		vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+		await check(old, [beta, "medium"]);
+	} finally {
+		t.cleanup();
+	}
+}, 60000);
+
+test("same pair does not make foreign facts valid for either adapter", async () => {
+	const t = lab();
+	try {
+		const check = attempts(t);
+		const request = assignment(t, { model: alpha, thinking: "high" });
+		await check(request, [alpha, "high"]);
+		for (const field of ["version", "cwd", "profile", "model", "thinking"]) {
+			t.env.WRONG_FACT = field;
+			await check(request, [alpha, "high"], "Unverified");
+		}
+		t.env.WRONG_FACT = "";
+		t.env.CHILD_TRUST = "";
+		await check(request, [alpha, "high"], "trust");
+		t.env.CHILD_TRUST = "confirmed";
+		rmSync(join(t.cwd, ".pi/agent-models.json"));
+		await check(request, [alpha, "high"], "Project root not verified");
+	} finally {
+		t.cleanup();
+	}
 }, 30000);
+
+test("verified automatic selection differs from missing defaults, missing access and custom RPC IDs", async () => {
+	const t = lab();
+	try {
+		const check = attempts(t);
+		const request = assignment(t, {});
+		await check(
+			assignment(t, { model: "demo/gone" }),
+			["demo/gone", "low"],
+			"unavailable",
+			["demo/gone", "low"],
+		);
+		t.write(
+			"profile/settings.json",
+			JSON.stringify({
+				defaultProvider: "demo",
+				defaultModel: "gone",
+				defaultThinkingLevel: "low",
+			}),
+		);
+		await check(request, ["demo/gone", "low"], "unavailable", [alpha, "low"]);
+		t.write(
+			"profile/settings.json",
+			JSON.stringify({
+				defaultProvider: "demo",
+				defaultModel: "gone",
+				defaultThinkingLevel: "low",
+				enabledModels: ["demo/beta:high"],
+			}),
+		);
+		await check(request, ["demo/gone", "low"], "unavailable", [beta, "high"]);
+		t.write("profile/settings.json", "{}");
+		await check(request, [alpha, "medium"]);
+		const { providers } = JSON.parse(t.read("profile/models.json"));
+		providers.other = {
+			...providers.demo,
+			models: [{ id: "beta", reasoning: true }],
+		};
+		delete providers.other.apiKey;
+		t.write("profile/models.json", JSON.stringify({ providers }));
+		t.write(
+			"profile/settings.json",
+			JSON.stringify({ defaultProvider: "other", defaultModel: "beta" }),
+		);
+		await check(request, ["other/beta", "medium"], "unavailable", [
+			alpha,
+			"medium",
+		]);
+		t.write("profile/settings.json", "{}");
+		t.write("profile/models.json", JSON.stringify({ providers: {} }));
+		await check(request, [null, null], "unavailable", [
+			"unknown/unknown",
+			"off",
+		]);
+		await check(
+			assignment(t, { thinking: "max" }),
+			[null, "max"],
+			"unavailable",
+			["unknown/unknown", "off"],
+		);
+	} finally {
+		t.cleanup();
+	}
+}, 30000);
+
+test("Pi clamps unsupported levels; both adapters refuse until explicit correction", async () => {
+	const t = lab();
+	try {
+		const check = attempts(t);
+		const max = await check(
+			assignment(t, { thinking: "max" }),
+			[alpha, "max"],
+			"Incompatible",
+			[alpha, "high"],
+		);
+		expect(max).toMatchObject({
+			fix: "Choose a supported level: off, minimal, low, medium, high",
+		});
+		await check(assignment(t, { thinking: "high" }), [alpha, "high"]);
+		const model = "demo/plain";
+		const plain = await check(
+			assignment(t, { model, thinking: "high" }),
+			[model, "high"],
+			"Incompatible",
+			[model, "off"],
+		);
+		expect(plain).toMatchObject({ fix: "Choose a supported level: off" });
+		t.write(
+			"project/.pi/settings.json",
+			JSON.stringify({ defaultThinkingLevel: "high" }),
+		);
+		await check(
+			assignment(t, { model, thinking: "pi" }),
+			[model, "high"],
+			"Incompatible",
+			[model, "off"],
+		);
+		await check(assignment(t, { model, thinking: "off" }), [model, "off"]);
+	} finally {
+		t.cleanup();
+	}
+}, 30000);
+
+test("local model access: restore the original or explicitly select another model", async () => {
+	const t = lab();
+	try {
+		const { providers } = JSON.parse(t.read("profile/models.json"));
+		providers.ollama = {
+			...providers.demo,
+			models: [{ id: "qwen", reasoning: true }],
+		};
+		t.write("profile/models.json", JSON.stringify({ providers }));
+		const check = attempts(t);
+		const model = "ollama/qwen";
+		const request = assignment(t, { model, thinking: "high" });
+		t.env.OFFLINE_MODEL = model;
+		const unavailable = await check(request, [model, "high"], "unavailable");
+		expect(unavailable).toMatchObject({
+			reason: "Model unavailable: provider offline",
+			role: "architect",
+			model: { value: model },
+			fix: expect.stringMatching(/Restore access.*retry.*choose another model/),
+		});
+		t.env.OFFLINE_MODEL = "";
+		await check(request, [model, "high"]);
+		t.env.OFFLINE_MODEL = model;
+		await check(request, [model, "high"], "unavailable");
+		await check(assignment(t, { model: beta, thinking: "high" }), [
+			beta,
+			"high",
+		]);
+		expect(request).toEqual(assignment(t, { model, thinking: "high" }));
+	} finally {
+		t.cleanup();
+	}
+}, 30000);
+
+test("rules after preview: exact bans, read failure, recovery and no cached permission", async () => {
+	const t = lab();
+	try {
+		const { providers } = JSON.parse(t.read("profile/models.json"));
+		providers.other = {
+			...providers.demo,
+			models: [{ id: "beta", reasoning: true }],
+		};
+		t.write("profile/models.json", JSON.stringify({ providers }));
+		const check = attempts(t);
+		const request = assignment(t, { model: "pi", thinking: "pi" });
+		const file = "project/.pi/agent-models.rules.json";
+		const rules = (deniedModels: string[], deniedProviders: string[] = []) =>
+			t.write(
+				file,
+				JSON.stringify({ version: 1, deniedModels, deniedProviders }),
+			);
+		t.profile(true);
+		await check(request, [beta, "high"]);
+		await check(assignment(t, { model: beta }), [beta, "low"]);
+		rules([beta]);
+		await check(
+			request,
+			[beta, "high"],
+			"Model denied by .pi/agent-models.rules.json",
+		);
+		await check(assignment(t, { model: beta }), [beta, "low"], "Model denied");
+		for (const model of ["other/beta", "demo/beta-plus"])
+			await check(assignment(t, { model }), [model, "low"]);
+		rules([], ["demo"]);
+		await check(request, [beta, "high"], "Provider denied");
+		rules([]);
+		await check(request, [beta, "high"]);
+		t.write(file, "{");
+		await check(
+			request,
+			[beta, "high"],
+			"Invalid project rules: .pi/agent-models.rules.json",
+		);
+		rmSync(join(t.home, file));
+		symlinkSync("gone", join(t.home, file));
+		await check(
+			request,
+			[beta, "high"],
+			"Cannot read project rules: .pi/agent-models.rules.json",
+		);
+		rmSync(join(t.home, file));
+		t.write(
+			file,
+			'{"version":1,"deniedProviders":[],"deniedModels":["demo/beta"],"deniedModels":[]}',
+		);
+		await check(request, [beta, "high"], "Invalid project rules");
+		rmSync(join(t.home, file));
+		t.write(
+			"outside",
+			JSON.stringify({ version: 1, deniedModels: [], deniedProviders: [] }),
+		);
+		symlinkSync(join(t.home, "outside"), join(t.home, file));
+		await check(request, [beta, "high"], "Cannot read project rules");
+		rmSync(join(t.home, file));
+		rules([]);
+		await check(request, [beta, "high"]);
+	} finally {
+		t.cleanup();
+	}
+}, 45000);
+
+test("a failed Pi exit after get_state never reaches the request simulator", async () => {
+	const t = lab();
+	try {
+		t.env.FIRST_REQUEST = "fail";
+		mkdirSync(join(t.home, "fake/dist/bin"), { recursive: true });
+		t.write("fake/package.json", JSON.stringify({ version: manifest.version }));
+		t.env.PI_BIN = join(t.home, "fake/dist/bin/pi.mjs");
+		t.write(
+			"fake/dist/bin/pi.mjs",
+			`console.log(JSON.stringify({command: "get_state", success: true, data: {model: {provider: "demo", id: "alpha"}, thinkingLevel: "high"}})); process.exitCode = 9;`,
+		);
+		const { api } = wire(fixtureFacts(t.cwd, t.env));
+		for (const entry of ["ts", "bash"]) {
+			const before = counts(t);
+			const result =
+				entry === "ts" ? (await t.launch(api, t.data)).child : t.bash(t.data);
+			expect(result?.status, entry).toBe(9);
+			expect(counts(t)).toEqual({ ...before, starts: before.starts + 1 });
+		}
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("a synthetic first request failure surfaces after a single start, without fallback", async () => {
+	const t = lab();
+	try {
+		t.env.FIRST_REQUEST = "fail";
+		const request = assignment(t, { model: beta, thinking: "high" });
+		const { api } = wire(fixtureFacts(t.cwd, t.env));
+		const control = observed(t.direct(["--model", beta, "--thinking", "high"]));
+		expect(control).toEqual([beta, "high"]);
+		for (const entry of ["ts", "bash"]) {
+			const before = counts(t);
+			const result =
+				entry === "ts" ? (await t.launch(api, request)).child : t.bash(request);
+			expect(result?.stderr).toContain("Synthetic request failed: demo/beta");
+			expect(result?.status).toBe(2);
+			expect(counts(t)).toEqual({
+				starts: before.starts + 1,
+				requests: before.requests + 1,
+				network: "",
+			});
+			expect(t.read("requests").trim().split("\n").at(-1)).toBe(beta);
+			matchArgs(t.starts().at(-1), ["--model", beta, "--thinking", "high"]);
+		}
+	} finally {
+		t.cleanup();
+	}
+}, 15000);

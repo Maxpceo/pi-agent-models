@@ -14,7 +14,7 @@ import type {
 	ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
 import { type Component, visibleWidth } from "@earendil-works/pi-tui";
-import { expect, test, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, expect, test, vi } from "vitest";
 import manifest from "../package.json" with { type: "json" };
 import {
 	type DiscoveryInput,
@@ -23,9 +23,19 @@ import {
 	resolveLaunch,
 } from "../src/startup/index.js";
 import { registerMenu, wire } from "../src/startup/wire.js";
+import { mockFacts } from "./facts.js";
 import sample from "./fixtures/architect.json" with { type: "json" };
 
-const input: Input = { ...sample, protocolVersion: 1 };
+const sandbox = realpathSync(mkdtempSync(join(tmpdir(), "contract-")));
+const cwd = join(sandbox, "root");
+mkdirSync(join(cwd, ".pi/agents"), { recursive: true });
+beforeEach(() => {
+	vi.stubEnv("HOME", sandbox);
+	vi.stubEnv("PI_CODING_AGENT_DIR", join(sandbox, "profile"));
+});
+afterEach(() => vi.unstubAllEnvs());
+afterAll(() => rmSync(sandbox, { recursive: true, force: true }));
+const input: Input = { ...sample, cwd, protocolVersion: 1 };
 const pair = { model: "demo/alpha", thinking: "high" };
 const version = {
 	packageVersion: manifest.version,
@@ -36,7 +46,7 @@ const fields = {
 	model: { scope: "project", source: "group", value: pair.model, preset: null },
 	thinking: { scope: "project", source: "role", value: "high", preset: null },
 };
-const example = wire(async () => pair);
+const example = wire(mockFacts(pair));
 async function cli(args: string[], raw: string | Readable) {
 	let stdout = "",
 		stderr = "";
@@ -160,7 +170,7 @@ test("invalid inputs never authorize or fall back", async () => {
 		},
 		{ ...input, extra: true },
 	];
-	const facts = vi.fn(async () => pair);
+	const facts = vi.fn(mockFacts(pair));
 	const { api } = wire(facts);
 	for (const data of invalid) {
 		const answer = await api.resolveLaunch(data as Input);
@@ -686,7 +696,7 @@ test("discovery via menu, package and executable uses declared membership and re
 				kind: "denied",
 				reason: "Unknown launch name",
 			});
-		const facts = vi.fn(async () => sample.assignments.project.groups.strong);
+		const facts = vi.fn(mockFacts(sample.assignments.project.groups.strong));
 		const bound = wire(facts);
 		for (const [a, b] of [
 			["strong", "other"],
@@ -865,7 +875,7 @@ test("a broken directory is not an empty catalog, and an explicit map replaces i
 			session: "sample",
 			assignments: {},
 		} as const;
-		const facts = vi.fn(async () => pair);
+		const facts = vi.fn(mockFacts(pair));
 		const { menu, api } = wire(facts);
 		for (const lang of ["ru", "en"] as const) {
 			const view = await menu(list, lang);
@@ -898,7 +908,9 @@ test.each(["ru", "en"] as const)(
 		const ru = lang === "ru";
 		const name = ru ? "Роль" : "Role";
 		const warning = ru ? "Запуск не подтверждён" : "Launch not verified";
-		const { menu } = wire(async (_, context) => (context.role ? pair : null));
+		const { menu } = wire(async (actions, context) =>
+			context.role ? mockFacts(pair)(actions, context) : null,
+		);
 		const view = await menu(
 			{
 				...base,
@@ -1219,3 +1231,236 @@ test("height-limited navigation keeps the selected launch ID and group header vi
 	screen.handleInput("\x1b");
 	expect(screen.render(38)).toContain("› third");
 });
+
+test.each(["ru", "en"] as const)(
+	"%s launch diagnosis keeps scope, reason and a recovery action on narrow cards",
+	async (lang) => {
+		const ru = lang === "ru";
+		const rules = join(input.cwd, ".pi/agent-models.rules.json");
+		const show = async (
+			reason: string,
+			fix: string | string[],
+			state: "available" | "offline" | "untrusted" = "available",
+			supported = ["off", "high"],
+		) => {
+			const { menu, api } = wire(async (actions, target) => ({
+				actions,
+				target,
+				piVersion: "1.10.0",
+				trusted: state !== "untrusted",
+				...pair,
+				availability: state === "offline" ? "offline" : "available",
+				supported,
+			}));
+			const view = await menu(input, lang);
+			expect(view.response).toEqual(await api.preview(input));
+			const close = vi.fn();
+			const card = view.component(vi.fn(), close, () => 15);
+			for (const key of ["", "\r", "\x1b"]) {
+				if (key) card.handleInput(key);
+				const lines = card.render(38);
+				const text = lines.join("");
+				for (const expected of [
+					"architect",
+					"demo/alpha",
+					ru ? "Проект · Группа: strong" : "Project · Group: strong",
+					"Thinking: high",
+					reason,
+					...(Array.isArray(fix) ? fix : [fix]),
+				])
+					expect(text).toContain(expected);
+				expect(lines.at(-1)).toContain("Esc");
+				for (const line of lines)
+					expect(visibleWidth(line)).toBeLessThanOrEqual(38);
+			}
+			card.handleInput("\x1b");
+			expect(close).toHaveBeenCalledOnce();
+		};
+		try {
+			await show(
+				ru
+					? "Модель недоступна: нет связи"
+					: "Model unavailable: provider offline",
+				ru
+					? ["Восстановите доступ и повторите запуск", "выберите другую модель"]
+					: ["Restore access and retry", "choose another model"],
+				"offline",
+			);
+			await show(
+				ru
+					? "Доверие к проекту не подтверждено"
+					: "Child project trust not verified",
+				ru
+					? "Подтвердите доверие для дочернего Pi."
+					: "Confirm trust for the child project.",
+				"untrusted",
+			);
+			await show(
+				ru ? "Несовместимый Thinking" : "Incompatible Thinking",
+				"off, low",
+				"available",
+				["off", "low"],
+			);
+			writeFileSync(rules, "{");
+			await show(
+				ru ? "Ошибка в правилах проекта" : "Invalid project rules",
+				".pi/agent-models.rules.json",
+			);
+			writeFileSync(
+				rules,
+				JSON.stringify({
+					version: 1,
+					deniedModels: [],
+					deniedProviders: ["demo"],
+				}),
+			);
+			await show(
+				ru ? "Провайдер запрещён" : "Provider denied",
+				ru ? "Выберите другого провайдера" : "Choose an allowed provider",
+			);
+		} finally {
+			rmSync(rules, { force: true });
+		}
+	},
+);
+
+test("a very short refusal card keeps its navigation hint", async () => {
+	const { component } = await wire().menu(input, "en");
+	const screen = component(vi.fn(), vi.fn(), () => 7);
+	expect(screen.render(38)).toHaveLength(7);
+	expect(screen.render(38).at(-1)).toContain("Esc Close");
+	screen.handleInput("\r");
+	expect(screen.render(38).at(-1)).toBe("Esc Back");
+});
+
+test.each(["ru", "en"] as const)(
+	"%s: 38×7 rule details keep the path and repair advice",
+	async (lang) => {
+		const rules = join(input.cwd, ".pi/agent-models.rules.json");
+		try {
+			writeFileSync(rules, "{");
+			const view = await example.menu(input, lang);
+			const card = view.component(vi.fn(), vi.fn(), () => 7);
+			const reason =
+				lang === "ru" ? "Ошибка в правилах проекта" : "Invalid project rules";
+			expect(card.render(38)).toContain(reason);
+			card.handleInput("\r");
+			const lines = card.render(38);
+			expect(lines).toContain(reason);
+			expect(lines).toContain(".pi/agent-models.rules.json");
+			expect(lines).toContain(
+				lang === "ru"
+					? "Исправьте правила в основной копии."
+					: "Repair the main worktree rules.",
+			);
+			expect(lines.at(-1)).toContain("Esc");
+			expect(lines.length).toBeLessThanOrEqual(7);
+		} finally {
+			rmSync(rules, { force: true });
+		}
+	},
+);
+
+test.each(["ru", "en"] as const)(
+	"%s: 38×7 keeps the refusal and exposes recovery in details",
+	async (lang) => {
+		const ru = lang === "ru";
+		const { menu } = wire(async (actions, target) => ({
+			actions,
+			target,
+			piVersion: "1.10.0",
+			trusted: true,
+			...pair,
+			availability: "offline",
+			supported: ["high"],
+		}));
+		const { role, ...list } = input;
+		for (const request of [input, list]) {
+			const close = vi.fn();
+			let height = 7;
+			const screen = (await menu(request, lang)).component(
+				vi.fn(),
+				close,
+				() => height,
+			);
+			for (const key of ["", "\r", "\x1b"]) {
+				if (key) screen.handleInput(key);
+				const lines = screen.render(38);
+				expect(lines.length).toBeLessThanOrEqual(height);
+				for (const line of lines)
+					expect(visibleWidth(line)).toBeLessThanOrEqual(38);
+				const text = lines.join("");
+				expect(text).toContain(role);
+				expect(text).toContain(pair.model);
+				expect(text).toContain("Thinking: high");
+				expect(text).toContain(ru ? "нет связи" : "provider offline");
+				expect(lines.at(-1)).toContain("Esc");
+				if (key === "\r") {
+					expect(text).toContain(ru ? "Восстановите доступ" : "Restore access");
+					expect(text).toContain(
+						ru ? "выберите другую модель" : "choose another model",
+					);
+				} else expect(text).toContain("Enter");
+			}
+			for (height of [8, 9, 10, 11, 12]) {
+				const lines = screen.render(38);
+				expect(lines.length).toBeLessThanOrEqual(height);
+				expect(lines.join("")).toContain(ru ? "нет связи" : "provider offline");
+				expect(lines.at(-1)).toContain("Esc");
+			}
+			for (const [width, rows] of [
+				[24, 7],
+				[38, 4],
+				[38, 2],
+			] as const) {
+				height = rows;
+				for (const key of ["", "\r", "\x1b"]) {
+					if (key) screen.handleInput(key);
+					const lines = screen.render(width);
+					expect(lines.length).toBeLessThanOrEqual(rows);
+					for (const line of lines)
+						expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+					expect(lines.join("")).toContain(
+						ru ? "нет связи" : "provider offline",
+					);
+					expect(lines.at(-1)).toContain("Esc");
+				}
+			}
+			height = 0;
+			expect(screen.render(38)).toEqual([]);
+			screen.handleInput("\x1b");
+			expect(close).toHaveBeenCalledOnce();
+		}
+	},
+);
+
+test.each(["ru", "en"] as const)(
+	"%s: a root refusal includes a remedy before Esc",
+	async (lang) => {
+		const view = await example.menu(
+			{
+				protocolVersion: 1,
+				discovery: true,
+				cwd: sandbox,
+				user: "demo",
+				session: "sample",
+				assignments: {},
+			},
+			lang,
+		);
+		const close = vi.fn();
+		const screen = view.component(vi.fn(), close, () => 7);
+		const lines = screen.render(38);
+		expect(lines).toContain(
+			lang === "ru"
+				? "Не подтверждён корень проекта"
+				: "Project root not verified",
+		);
+		expect(lines.join("")).toContain(
+			lang === "ru" ? "Проверьте Git" : "Check Git",
+		);
+		expect(lines.at(-1)).toContain("Esc");
+		screen.handleInput("\x1b");
+		expect(close).toHaveBeenCalledOnce();
+	},
+);

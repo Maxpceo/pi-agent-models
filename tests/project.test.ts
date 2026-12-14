@@ -8,16 +8,24 @@ import {
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	statSync,
 	symlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { findProject, gitRead } from "../src/infrastructure/index.js";
+import {
+	findProject,
+	gitRead,
+	readRules,
+} from "../src/infrastructure/index.js";
+
+import { mockFacts } from "./facts.js";
 
 let home: string, root: string, sub: string;
 function dir(path: string) {
@@ -89,6 +97,7 @@ test("Git identity is independent of task root and cwd but local to a clone", as
 	] as const) {
 		expect(await findProject({ cwd })).toEqual({
 			project: id,
+			profile: join(home, "profile"),
 			sharedRoot: root,
 			taskRoot,
 			catalogDir: join(taskRoot, ".pi/agents"),
@@ -291,10 +300,12 @@ test("a failed file read refuses the entire catalog before authorization", async
 		});
 	try {
 		await expect(readCatalog(folder)).rejects.toMatchObject({ code: "EACCES" });
-		const facts = vi.fn(async () => ({
-			model: "demo/alpha",
-			thinking: "high",
-		}));
+		const facts = vi.fn(
+			mockFacts({
+				model: "demo/alpha",
+				thinking: "high",
+			}),
+		);
 		const result = await wire(facts).api.resolveLaunch({
 			protocolVersion: 1,
 			discovery: true,
@@ -511,7 +522,8 @@ test.each(["agents", "settings", "custom", "git"] as const)(
 			findProject(request),
 		);
 		const pair = { model: "demo/alpha", thinking: "low" };
-		const ops = createOperations("0.1.0", async () => pair, {
+		const ops = createOperations("0.1.0", mockFacts(pair), {
+			readRules,
 			findProject: found,
 			readCatalog,
 		});
@@ -640,6 +652,7 @@ test("missing or malformed main worktree information refuses both menu and launc
 	const facts = vi.fn(),
 		readCatalog = vi.fn();
 	const ops = createOperations("0.1.0", facts, {
+		readRules,
 		readCatalog,
 		findProject: (request) =>
 			findProject(request, async (cwd, args) =>
@@ -675,4 +688,273 @@ test("personal Pi cannot supply a custom role directory, even through a home ali
 	expect(await findProject(request)).toEqual({ error: "project" });
 	vi.stubEnv("HOME", alias);
 	expect(await findProject({ cwd: sub })).toEqual({ error: "project" });
+});
+
+const rulesFile = ".pi/agent-models.rules.json";
+const clear = { deniedProviders: [], deniedModels: [] };
+const blocked = {
+	deniedProviders: ["demo"],
+	deniedModels: ["other/family/beta"],
+};
+const unreadable = { error: "unreadableRules" };
+const rulesJSON = (rules: object) => JSON.stringify({ version: 1, ...rules });
+
+test.each(["root", "parent"])(
+	"readRules cannot confirm absence in a replaced %s",
+	async (kind) => {
+		const directory = kind === "root" ? root : dir(join(root, ".pi"));
+		const missing = kind === "root" ? join(root, ".pi") : join(root, rulesFile);
+		const fs = await import("node:fs/promises");
+		const original = fs.lstat;
+		const swap = vi
+			.spyOn(fs, "lstat")
+			.mockImplementation(async (path, ...args) => {
+				if (path === missing && !existsSync(join(home, "previous"))) {
+					renameSync(directory, join(home, "previous"));
+					dir(directory);
+				}
+				return original(path, ...args);
+			});
+		try {
+			expect(await readRules(root)).toEqual(unreadable);
+			expect(existsSync(join(home, "previous"))).toBe(true);
+		} finally {
+			swap.mockRestore();
+		}
+	},
+);
+
+test("readRules refuses a file created on the first ENOENT and reads it on retry", async () => {
+	dir(join(root, ".pi"));
+	const file = join(root, rulesFile);
+	const fs = await import("node:fs/promises");
+	const original = fs.lstat;
+	const check = vi
+		.spyOn(fs, "lstat")
+		.mockImplementation(async (path, ...args) => {
+			try {
+				return await original(path, ...args);
+			} catch (error) {
+				if (path === file && (error as NodeJS.ErrnoException).code === "ENOENT")
+					writeFileSync(file, rulesJSON(blocked));
+				throw error;
+			}
+		});
+	try {
+		expect(await readRules(root)).toEqual(unreadable);
+		expect(await readRules(root)).toEqual(blocked);
+	} finally {
+		check.mockRestore();
+	}
+});
+
+test("readRules refuses a parent redirected after resolving the rules path", async () => {
+	const pi = dir(join(root, ".pi"));
+	const file = join(root, rulesFile);
+	const outside = dir(join(home, "outside"));
+	writeFileSync(file, rulesJSON(blocked));
+	writeFileSync(join(outside, basename(file)), rulesJSON(clear));
+	const fs = await import("node:fs/promises");
+	const original = fs.realpath;
+	const swap = vi
+		.spyOn(fs, "realpath")
+		.mockImplementation(async (path, ...args) => {
+			const resolved = await original(path, ...args);
+			if (path === file && !existsSync(join(home, "previous"))) {
+				renameSync(pi, join(home, "previous"));
+				symlinkSync(outside, pi);
+			}
+			return resolved;
+		});
+	try {
+		expect(await readRules(root)).toEqual(unreadable);
+		expect(realpathSync(pi)).toBe(outside);
+	} finally {
+		swap.mockRestore();
+	}
+});
+
+test.each([
+	"EACCES",
+	"retarget",
+	"replace",
+	"replace after read",
+	"rewrite in place",
+])(
+	"readRules verifies the original path through the read: %s",
+	async (mode) => {
+		dir(join(root, ".pi"));
+		const file = join(root, rulesFile),
+			target = join(sub, "rules");
+		writeFileSync(target, rulesJSON(clear).padEnd(rulesJSON(blocked).length));
+		if (mode === "rewrite in place") utimesSync(target, 1, 1);
+		symlinkSync(target, file);
+		const fs = await import("node:fs/promises");
+		const original = fs.open;
+		const change = vi
+			.spyOn(fs, "open")
+			.mockImplementationOnce(async (path, flags) => {
+				if (mode === "EACCES") throw Object.assign(Error(), { code: mode });
+				const handle = await original(path, flags);
+				const replace = () => {
+					const replaced = mode === "retarget" ? file : target;
+					if (mode !== "rewrite in place") rmSync(replaced);
+					writeFileSync(replaced, rulesJSON(blocked));
+				};
+				if (mode === "replace after read" || mode === "rewrite in place") {
+					const read = handle.readFile.bind(handle);
+					vi.spyOn(handle, "readFile").mockImplementationOnce(async () => {
+						const bytes = await read();
+						replace();
+						return bytes;
+					});
+				} else replace();
+				return handle;
+			});
+		try {
+			expect(await readRules(root)).toEqual(unreadable);
+			expect(change).toHaveBeenCalledOnce();
+			if (mode === "rewrite in place")
+				expect(await readRules(root)).toEqual(blocked);
+		} finally {
+			change.mockRestore();
+		}
+	},
+);
+
+test("readRules requires directories for both the shared root and .pi", async () => {
+	const file = join(root, ".pi");
+	writeFileSync(file, "");
+	expect(await readRules(root)).toEqual(unreadable);
+	expect(await readRules(file)).toEqual(unreadable);
+});
+
+test("readRules uses only verified main, not the linked copy or current folder", async () => {
+	const linked = repo();
+	const folders = [root, sub, linked, dir(join(linked, "src"))];
+	const check = async (rules: object) => {
+		for (const cwd of folders) {
+			const project = await findProject({ cwd, suppliedCatalog: true });
+			if ("error" in project) throw Error(project.error);
+			expect(await readRules(project.sharedRoot)).toEqual(rules);
+		}
+	};
+	await check(clear);
+	expect(existsSync(join(root, ".pi"))).toBe(false);
+	dir(join(root, ".pi"));
+	dir(join(linked, ".pi"));
+	writeFileSync(join(root, rulesFile), rulesJSON(blocked));
+	await check(blocked);
+	writeFileSync(join(linked, rulesFile), rulesJSON(clear));
+	await check(blocked);
+	writeFileSync(join(root, rulesFile), rulesJSON(clear));
+	writeFileSync(join(linked, rulesFile), rulesJSON(blocked));
+	await check(clear);
+	rmSync(join(root, rulesFile));
+	await check(clear);
+	expect(existsSync(join(root, rulesFile))).toBe(false);
+}, 10000);
+test.each([
+	"{",
+	"[]",
+	"null",
+	'{"version":1,"deniedModels":[]}',
+	rulesJSON({ deniedProviders: [] }),
+	rulesJSON({ ...clear, deniedModels: "demo/beta" }),
+	rulesJSON({ ...clear, deniedModels: [false] }),
+	rulesJSON({ ...clear, deniedProviders: ["demo/beta"] }),
+	rulesJSON({ ...clear, deniedProviders: [" "] }),
+	...[
+		"demo",
+		"/beta",
+		"demo/",
+		"demo//beta",
+		"demo/beta/",
+		"demo/beta:low",
+	].map((model) => rulesJSON({ ...clear, deniedModels: [model] })),
+	rulesJSON({ ...clear, extra: 1 }),
+	rulesJSON({ ...clear, version: 2 }),
+	rulesJSON({ ...clear, version: "1" }),
+	'{"version":1,"deniedProviders":[],"deniedModels":["demo/beta"],"deniedModels":[]}',
+	'{"version":1,"deniedProviders":[],"deniedModels":["demo/beta"],"denied\\u004dodels" :[]}',
+	'{"version":2,"version":1,"deniedProviders":[],"deniedModels":[]}',
+])("readRules rejects invalid contract %s", async (text) => {
+	dir(join(root, ".pi"));
+	writeFileSync(join(root, rulesFile), text);
+	expect(await readRules(root)).toEqual({ error: "invalidRules" });
+});
+test("readRules rejects missing roots, inaccessible directories and links outside the root", async () => {
+	const pi = join(root, ".pi"),
+		file = join(root, rulesFile),
+		outside = dir(join(home, "elsewhere"));
+	expect(await readRules(join(root, "gone"))).toEqual(unreadable);
+	symlinkSync(outside, pi);
+	expect(await readRules(root)).toEqual(unreadable);
+	rmSync(pi);
+	symlinkSync("gone", pi);
+	expect(await readRules(root)).toEqual(unreadable);
+	rmSync(pi);
+	dir(pi);
+	const fs = await import("node:fs/promises");
+	const stat = vi
+		.spyOn(fs, "lstat")
+		.mockRejectedValueOnce(Object.assign(Error("private"), { code: "EACCES" }));
+	try {
+		expect(await readRules(root)).toEqual(unreadable);
+	} finally {
+		stat.mockRestore();
+	}
+	symlinkSync(join(outside, "file"), file);
+	expect(await readRules(root)).toEqual(unreadable);
+	writeFileSync(join(outside, "file"), rulesJSON(clear));
+	expect(await readRules(root)).toEqual(unreadable);
+	rmSync(file);
+	symlinkSync(join(sub, "file"), file);
+	expect(await readRules(root)).toEqual(unreadable);
+	writeFileSync(join(sub, "file"), rulesJSON(blocked));
+	expect(await readRules(root)).toEqual(blocked);
+	rmSync(file);
+	dir(file);
+	expect(await readRules(root)).toEqual(unreadable);
+});
+test("readRules refuses a FIFO with no writer without waiting for input", () => {
+	dir(join(root, ".pi"));
+	execFileSync("mkfifo", [join(root, rulesFile)]);
+	// Kill the subprocess on regression: a pending FIFO open can outlive a test timeout.
+	const output = execFileSync(
+		process.execPath,
+		[
+			"--input-type=module",
+			"--eval",
+			`import { readRules } from './dist/infrastructure/index.js';
+ console.log(JSON.stringify(await readRules(process.argv[1])));`,
+			root,
+		],
+		{ encoding: "utf8", timeout: 1500, killSignal: "SIGKILL" },
+	);
+	expect(JSON.parse(output)).toEqual(unreadable);
+});
+
+test("readRules refuses a redirected root, invalid UTF-8 and a file replaced between stat and open", async () => {
+	const alias = join(home, "alias");
+	symlinkSync(root, alias);
+	expect(await readRules(alias)).toEqual(unreadable);
+	dir(join(root, ".pi"));
+	const file = join(root, rulesFile);
+	writeFileSync(file, Buffer.from([0xff]));
+	expect(await readRules(root)).toEqual({ error: "invalidRules" });
+	writeFileSync(file, rulesJSON(blocked));
+	const other = join(sub, "replacement");
+	writeFileSync(other, rulesJSON(clear));
+	const fs = await import("node:fs/promises");
+	const open = fs.open;
+	const swapped = vi
+		.spyOn(fs, "open")
+		.mockImplementationOnce((_path, flags) => open(other, flags));
+	try {
+		expect(await readRules(root)).toEqual(unreadable);
+	} finally {
+		swapped.mockRestore();
+	}
+	expect(await readRules(root)).toEqual(blocked);
 });

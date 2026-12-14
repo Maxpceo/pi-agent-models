@@ -1,5 +1,10 @@
 import { expect, test } from "vitest";
-import { type Assignments, buildCatalog, select } from "../src/domain/index.js";
+import {
+	type Assignments,
+	assess,
+	buildCatalog,
+	select,
+} from "../src/domain/index.js";
 import sample from "./fixtures/architect.json" with { type: "json" };
 
 const pick = (assignments: Assignments, group: string | null = "strong") =>
@@ -112,4 +117,56 @@ test("group selection ignores every role, including one named like the group", (
 		model: group,
 		thinking: { ...role, value: "low", source: "group" },
 	});
+});
+
+const rules = { deniedProviders: ["blocked"], deniedModels: ["demo/beta"] };
+const access = {
+	availability: "available" as const,
+	supported: ["off", "low", "high"],
+};
+test.each([
+	["blocked/beta", "providerDenied"],
+	["blocked/family/model", "providerDenied"],
+	["demo/beta", "modelDenied"],
+	["other/beta", null],
+	["blocked-plus/beta", null],
+	["demo/beta-plus", null],
+	["demo/beta/plus", null],
+])("checks exact effective ID %s", (model, expected) => {
+	expect(assess(model, "high", access, rules)).toBe(expected);
+});
+test("unverified rules and missing evidence never authorize even off", () => {
+	for (const error of ["invalidRules", "unreadableRules"] as const)
+		expect(assess("demo/beta", "off", access, { error })).toBe(error);
+	expect(assess("demo/beta", "off", null, rules)).toBe("modelDenied");
+	expect(assess("demo/custom", "off", null, rules)).toBe("unverified");
+	expect(assess("unknown/unknown", "off", access, rules)).toBe("unavailable");
+	expect(
+		assess(
+			"demo/local",
+			"off",
+			{ ...access, availability: "unavailable" },
+			rules,
+		),
+	).toBe("unavailable");
+	expect(
+		assess("demo/local", "off", { ...access, availability: "offline" }, rules),
+	).toBe("offline");
+	expect(assess(null, "max", access, rules)).toBe("unavailable");
+	expect(assess("demo/plain", null, access, rules)).toBe("unverified");
+	expect(assess("demo/plain", "off", { ...access, supported: [] }, rules)).toBe(
+		"unverified",
+	);
+});
+test("only an explicitly compatible pair passes; no implicit downgrade", () => {
+	const unrestricted = { deniedModels: [], deniedProviders: [] };
+	const plain = { availability: "available" as const, supported: ["off"] };
+	expect(assess("demo/alpha", "max", access, unrestricted)).toBe(
+		"incompatible",
+	);
+	expect(assess("demo/alpha", "high", access, unrestricted)).toBeNull();
+	expect(assess("demo/plain", "high", plain, unrestricted)).toBe(
+		"incompatible",
+	);
+	expect(assess("demo/plain", "off", plain, unrestricted)).toBeNull();
 });

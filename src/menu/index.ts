@@ -8,6 +8,7 @@ import type {
 	ListInput,
 	Operations,
 } from "../application/index.js";
+import { errors, rulePath } from "../application/index.js";
 import en from "./en.js";
 import ru from "./ru.js";
 
@@ -56,11 +57,40 @@ export function bindMenu(operations: Operations) {
 		language: "ru" | "en",
 	) => {
 		const t = language === "ru" ? ru : en;
-		const warnings: Record<string, string> = {
-			"Invalid model": t.invalidModel,
-			"Invalid Thinking": t.invalidThinking,
-			"Child verification failed": t.verificationFailed,
+		const warnings: Record<string, string[]> = {
+			[errors.invalidModel[0]]: [t.invalidModel, t.fixModel],
+			[errors.invalidThinking[0]]: [t.invalidThinking, t.fixThinking],
+			[errors.failed[0]]: [t.verificationFailed, t.checkProfile],
+			[errors.untrusted[0]]: [t.untrusted, t.confirmTrust],
+			[errors.offline[0]]: [t.offline, t.restoreModel],
+			[errors.unavailable[0]]: [t.unavailable, t.restoreModel],
+			[errors.incompatible[0]]: [t.incompatible],
+			[errors.invalidRules[0]]: [t.invalidRules, rulePath, t.repairRules],
+			[errors.unreadableRules[0]]: [
+				t.unreadableRules,
+				rulePath,
+				t.restoreRules,
+			],
+			[errors.providerDenied[0]]: [
+				t.providerDenied,
+				rulePath,
+				t.chooseProvider,
+			],
+			[errors.modelDenied[0]]: [t.modelDenied, rulePath, t.chooseModel],
+			[errors.project[0]]: [t.projectError, t.checkProject],
+			[errors.main[0]]: [t.mainError, t.checkProject],
+			[errors.git[0]]: [t.gitError, t.checkProject],
 		};
+		function warning({ reason, fix }: Description, card: boolean) {
+			if (!reason) return [];
+			if (card && reason === errors.incompatible[0] && fix)
+				return [
+					t.incompatible,
+					`${t.supported}: ${fix.slice(errors.incompatible[1].length)}`,
+				];
+			const message = warnings[reason] ?? [t.unverified, t.verifyChild];
+			return card ? message : message.slice(0, 1);
+		}
 		const { response, group } =
 			input && typeof input === "object" && "role" in input
 				? await operations.selected(input)
@@ -70,6 +100,7 @@ export function bindMenu(operations: Operations) {
 			name: string | null,
 			header: Fields | null = null,
 			compactWidth?: number,
+			inline = false,
 		) {
 			function field(label: string, key: keyof Fields) {
 				const f = fields[key];
@@ -80,16 +111,21 @@ export function bindMenu(operations: Operations) {
 				const inherited = f.source.endsWith("-pi") ? " · Pi" : "";
 				const base = header?.[key].value;
 				const mark = base && f.value && f.value !== base ? " ◆" : "";
+				const labelValue = `${label}: ${f.value ?? t.unknown}`;
+				if (inline)
+					return [
+						ellipsize(
+							`${labelValue}${mark} · ${source}`,
+							compactWidth,
+							inherited,
+						),
+					];
 				return [
-					ellipsize(`${label}: ${f.value ?? t.unknown}`, compactWidth, mark),
+					ellipsize(labelValue, compactWidth, mark),
 					ellipsize(`  ${source}`, compactWidth, inherited),
 				];
 			}
-			return [
-				...field(t.model, "model"),
-				...field("Thinking", "thinking"),
-				...(fields.reason ? [warnings[fields.reason] ?? t.unverified] : []),
-			];
+			return [...field(t.model, "model"), ...field("Thinking", "thinking")];
 		}
 		function component(
 			redraw: () => void,
@@ -102,21 +138,33 @@ export function bindMenu(operations: Operations) {
 			let rows = filter(response.kind === "list" ? response.groups : [], query);
 			function render(width: number) {
 				const limit = height?.() ?? Infinity;
+				if (limit <= 0) return [];
 				const lines = (...labels: string[]) =>
 					labels.flatMap((label) => wrap(label, width));
+				function shortPanel(
+					labels: string[],
+					fields: Description,
+					hint: string,
+				) {
+					const notice = lines(...warning(fields, details)).slice(0, limit - 1);
+					const footer =
+						wrap(hint, width).length === 1 ? hint : ellipsize(t.dismiss, width);
+					return [
+						...labels.slice(0, limit - 1 - notice.length),
+						...notice,
+						footer,
+					];
+				}
 				if (response.kind === "denied") {
 					const messages: Record<string, string> = {
 						"Catalog read failed": t.catalogError,
-						"Main worktree not verified": t.mainError,
-						"Git discovery failed": t.gitError,
-						"Project root not verified": t.projectError,
 						"Ambiguous launch name": `${t.conflict}: ${response.role}`,
 						"Unknown launch name": t.unknownRole,
 					};
-					return lines(messages[response.reason] ?? t.invalid, t.dismiss).slice(
-						0,
-						limit,
-					);
+					const message = warnings[response.reason] ?? [
+						messages[response.reason] ?? t.invalid,
+					];
+					return lines(...message, t.dismiss).slice(0, limit);
 				}
 				const item = response.kind === "preview" ? response : rows[cursor];
 				if (item && (details || response.kind === "preview")) {
@@ -132,10 +180,20 @@ export function bindMenu(operations: Operations) {
 								null,
 								compactWidth,
 							),
+							...warning(item.current, true),
 							details ? t.back : t.close,
 						);
 					const full = card();
-					return full.length <= limit ? full : card(width).slice(0, limit);
+					if (full.length <= limit) return full;
+					const compact = card(width);
+					if (compact.length <= limit) return compact;
+					// Reserve space for the refusal and navigation before optional labels.
+					const name = "group" in item ? item.group.name : group;
+					const short = lines(
+						ellipsize(`${details ? `${t.card}:` : "›"} ${item.role}`, width),
+						...values(item.current, name, null, width, details || limit < 7),
+					);
+					return shortPanel(short, item.current, details ? t.back : t.close);
 				}
 				if (response.kind !== "list") return [];
 				const hasConflict = response.conflicts.length > 0;
@@ -214,10 +272,12 @@ export function bindMenu(operations: Operations) {
 						heading: lines(
 							groupTitle(row, compactWidth),
 							...(header ? values(header, name, null, compactWidth) : []),
+							...(header ? warning(header, false) : []),
 						),
 						body: lines(
 							ellipsize(`${selected ? "›" : " "} ${row.role}`, compactWidth),
 							...values(row.current, name, header, compactWidth),
+							...warning(row.current, false),
 						),
 					};
 				}
@@ -242,6 +302,26 @@ export function bindMenu(operations: Operations) {
 					body[0] = ellipsize(`${name} · ${t.filter}: ${query}`, width);
 				}
 				if (available < 0) {
+					if (selected.current.reason) {
+						if (body.length + 1 <= room)
+							return [
+								...heading.slice(0, room - body.length),
+								...body,
+								...footer,
+							];
+						const short = [
+							...heading.slice(0, 1),
+							...body.slice(0, 1),
+							...values(
+								selected.current,
+								selected.group.name,
+								selected.group.header,
+								width,
+								true,
+							),
+						];
+						return shortPanel(short, selected.current, t.navigate);
+					}
 					const head = heading.slice(
 						0,
 						Math.min(heading.length, Math.floor(limit / 2)),
