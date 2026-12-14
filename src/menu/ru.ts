@@ -1,5 +1,6 @@
 import type en from "./en.js";
 export default {
+	hidden: "Скрыто сообщений",
 	ungrouped: "Без группы",
 	empty: "Агенты не найдены",
 	hint: "Проверьте каталог агентов проекта.",

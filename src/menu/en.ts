@@ -1,4 +1,5 @@
 export default {
+	hidden: "Hidden notices",
 	ungrouped: "Ungrouped",
 	empty: "No agents found",
 	hint: "Check the project agent catalog.",

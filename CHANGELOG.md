@@ -7,6 +7,11 @@
   Russian. Duplicate launch names are refused. Existing explicit project and
   catalog requests and response shapes are unchanged.
 
+- Refuse unregistered task worktrees, respect Git's filesystem boundary and
+  keep supplied catalogs independent of unused personal directories. Correct
+  marker error reporting and profile URL validation. Preserve active search,
+  count hidden notices and shorten long labels in narrow agent lists.
+
 - Added a read-only English and Russian next-launch example with independent
   model and Thinking sources, including explicit Pi inheritance and `off`.
 - Added protocol 1 TypeScript and JSON CLI previews and launch decisions.

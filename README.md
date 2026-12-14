@@ -68,8 +68,11 @@ subdirectory path):
   common directory path in UTF-8. Roles come from the task worktree; the
   shared root must be the verified main worktree. Git errors or an uncertain
   main worktree stop discovery. The child keeps its original `cwd`.
+  The task worktree must appear exactly once in Git's worktree list. A folder
+  copied from a linked worktree is not a registered checkout.
 - Only outside Git, the nearest `.pi/agents/` directory or `.pi/agent-models.json`
-  file marks a project. Personal Pi directories do not count. Without markers,
+  file marks a project. Personal Pi directories do not count. If Git stops
+  at a filesystem boundary, discovery stays on the searched side. Without markers,
   pass both `projectRoot` and `catalogDir` as absolute paths instead of a map.
   The root must contain the working directory and catalog. The canonical root
   is hashed instead of the Git directory. Discovery computes the profile path
@@ -80,6 +83,8 @@ subdirectory path):
   A group and an agent can have separate verification warnings. Ungrouped
   agents come last. No matches, no agents and a catalog read error are distinct.
   Fix malformed descriptions listed in the menu; valid ones remain available.
+  On short panels the menu counts hidden notices and shortens long labels
+  with an ellipsis without changing the selected launch name.
   Duplicate names are reported, never resolved by file order. Unknown or
   ambiguous names and discovery errors return `denied` without actions.
 

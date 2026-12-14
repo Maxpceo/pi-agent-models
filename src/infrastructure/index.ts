@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstat, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type {
@@ -34,15 +34,32 @@ export async function gitRead(cwd: string, args: string[]) {
 				"fatal: not a git repository (or any of the parent directories): .git\n"
 		)
 			return null;
+		if (code === 128 && typeof stderr === "string") {
+			// Git reports the first parent on the other device, not the last directory searched.
+			const match =
+				/^fatal: not a git repository \(or any parent up to mount point ([^\r\n]+)\)\nStopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.\n$/u.exec(
+					stderr,
+				);
+			const stopBefore = match?.[1];
+			if (
+				stopBefore &&
+				isAbsolute(stopBefore) &&
+				stopBefore !== cwd &&
+				within(stopBefore, cwd) &&
+				resolve(stopBefore) === stopBefore
+			)
+				return { stopBefore };
+		}
 		throw error;
 	}
 }
 function profilePath() {
-	const value = process.env.PI_CODING_AGENT_DIR || "~/.pi/agent";
+	const raw = process.env.PI_CODING_AGENT_DIR || "~/.pi/agent";
+	if (/\p{Cc}/u.test(raw)) throw Error();
+	const value = raw.startsWith("file://") ? fileURLToPath(raw) : raw;
 	if (/\p{Cc}/u.test(value)) throw Error();
 	if (value === "~") return homedir();
 	if (value.startsWith("~/")) return join(homedir(), value.slice(2));
-	if (value.startsWith("file://")) return fileURLToPath(value);
 	if (!isAbsolute(value)) throw Error();
 	return value;
 }
@@ -61,14 +78,15 @@ async function metadata(path: string) {
 async function canonicalIfPresent(path: string) {
 	return (await metadata(path)) ? realpath(path) : path;
 }
-async function nearest(cwd: string, personal: string[]) {
+async function nearest(cwd: string, personal: string[], stopBefore?: string) {
 	let marker: string | null = null;
 	for (let root = cwd; ; root = dirname(root)) {
+		if (root === stopBefore) return marker;
 		const pi = join(root, ".pi");
 		const agents = join(pi, "agents");
 		const settings = join(pi, "agent-models.json");
 		// A broken repository can also produce Git's "not a repository" diagnostic.
-		if (await metadata(join(root, ".git"))) throw Error();
+		if (await metadata(join(root, ".git"))) return { error: "git" } as const;
 		if (
 			!marker &&
 			(await metadata(pi))?.isDirectory() &&
@@ -81,9 +99,9 @@ async function nearest(cwd: string, personal: string[]) {
 		if (root === dirname(root)) return marker;
 	}
 }
-async function gitPath(output: string | null) {
+async function gitPath(output: Awaited<ReturnType<typeof gitRead>>) {
 	if (
-		!output ||
+		typeof output !== "string" ||
 		!isAbsolute(output) ||
 		!output.endsWith("\n") ||
 		output.slice(0, -1).includes("\n")
@@ -97,7 +115,7 @@ async function gitRoots(cwd: string, output: string, read: typeof gitRead) {
 	const identity = await gitPath(output);
 	const taskRoot = await gitPath(await read(cwd, top));
 	const list = await read(cwd, ["worktree", "list", "--porcelain", "-z"]);
-	if (!list?.endsWith("\0\0")) throw Error();
+	if (typeof list !== "string" || !list.endsWith("\0\0")) throw Error();
 	// Git lists the main worktree first. A linked checkout shares common-dir but not git-dir.
 	const paths = list
 		.slice(0, -2)
@@ -110,12 +128,15 @@ async function gitRoots(cwd: string, output: string, read: typeof gitRead) {
 		});
 	if (!paths[0] || new Set(paths).size !== paths.length) throw Error();
 	const sharedRoot = await realpath(paths[0]);
-	// Unrelated worktrees can be offline. Only a second reference to main is ambiguous.
+	// A copied .git pointer can resolve to the right common directory without a registered checkout.
+	let taskMatches = Number(sharedRoot === taskRoot);
 	for (const path of paths.slice(1)) {
 		const resolved = await realpath(path).catch(() => null);
 		if (resolved === sharedRoot) throw Error();
+		if (resolved === taskRoot) taskMatches++;
 	}
 	if (
+		taskMatches !== 1 ||
 		!within(taskRoot, cwd) ||
 		(await gitPath(await read(sharedRoot, top))) !== sharedRoot ||
 		(await gitPath(await read(sharedRoot, common))) !== identity ||
@@ -141,13 +162,15 @@ export async function findProject(
 		error = "git";
 		const output = await read(cwd, common);
 		let identity: string, taskRoot: string, sharedRoot: string;
-		if (output !== null) {
+		if (typeof output === "string") {
 			if (request.projectRoot) return { error: "project" };
 			error = "main";
 			({ identity, taskRoot, sharedRoot } = await gitRoots(cwd, output, read));
 		} else {
-			const marker = await nearest(cwd, personal);
 			error = "project";
+			const stopBefore = output?.stopBefore;
+			const marker = await nearest(cwd, personal, stopBefore);
+			if (marker && typeof marker !== "string") return marker;
 			if (request.projectRoot && !isAbsolute(request.projectRoot))
 				return { error };
 			const root = request.projectRoot
@@ -156,6 +179,7 @@ export async function findProject(
 			if (
 				!root ||
 				!within(root, cwd) ||
+				(stopBefore && within(root, stopBefore)) ||
 				(marker && root !== marker) ||
 				personal.some((path) => within(path, root))
 			)
@@ -169,7 +193,11 @@ export async function findProject(
 			catalogDir = await realpath(request.catalogDir);
 			if (!within(taskRoot, catalogDir)) return { error };
 		}
-		if (personal.some((path) => within(path, catalogDir))) return { error };
+		if (
+			!request.suppliedCatalog &&
+			personal.some((path) => within(path, catalogDir))
+		)
+			return { error };
 		const project = createHash("sha256").update(identity, "utf8").digest("hex");
 		return {
 			project,

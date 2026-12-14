@@ -3,9 +3,11 @@ import { createHash } from "node:crypto";
 import {
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -647,6 +649,22 @@ test("linked task discovery: reverse duplicate order, no verification or child u
 		} as const;
 		const request = { ...list, role: "architect" };
 		const before = t.settings();
+		const status = () =>
+			[t.cwd, linked].map((tree) => {
+				const piDir = join(tree, ".pi");
+				return {
+					status: git("-C", tree, "status", "--porcelain"),
+					contents: readdirSync(piDir, { recursive: true, encoding: "utf8" })
+						.sort()
+						.map((path) => {
+							const file = join(piDir, path);
+							return [
+								path,
+								statSync(file).isFile() ? readFileSync(file) : null,
+							];
+						}),
+				};
+			});
 		for (const [a, b] of [
 			["strong", "other"],
 			["other", "strong"],
@@ -654,6 +672,7 @@ test("linked task discovery: reverse duplicate order, no verification or child u
 		] as const) {
 			write("helper.md", a);
 			write("other.md", b);
+			const beforeAttempt = status();
 			const answer = await api.resolveLaunch(request);
 			expect(answer).toMatchObject({
 				kind: "denied",
@@ -677,69 +696,82 @@ test("linked task discovery: reverse duplicate order, no verification or child u
 			expect(facts).not.toHaveBeenCalled();
 			expect(t.starts()).toEqual([]);
 			expect(t.read("attempts")).toBe("");
+			expect(status()).toEqual(beforeAttempt);
 		}
 		rmSync(join(roles, "other.md"));
 		write("helper.md", "strong");
-		const status = () => [
-			git("status", "--porcelain"),
-			git("-C", linked, "status", "--porcelain"),
-		];
 		const original = status();
-		for (const [role, model, thinking, source, origin, flags] of [
-			[
-				{ thinking: "high" },
-				alpha,
-				"high",
-				"group",
-				"role",
-				["--model", alpha, "--thinking", "high"],
-			],
-			[
-				{ model: "pi", thinking: "off" },
-				alpha,
-				"off",
-				"role-pi",
-				"role",
-				["--thinking", "off"],
-			],
-			[{ model: "pi", thinking: "pi" }, alpha, "low", "role-pi", "role-pi", []],
-		] as const) {
-			const assignments = {
-				project: { ...sample.assignments.project, roles: { architect: role } },
-			};
-			const raw = { ...request, assignments };
-			const fields = {
-				model: { scope: "project", source, value: model, preset: null },
-				thinking: {
-					scope: "project",
-					source: origin,
-					value: thinking,
-					preset: null,
-				},
-			};
-			const view = await menu({ ...list, assignments }, "en");
-			expect(view.response).toMatchObject({
-				groups: [
-					{ name: "strong", roles: [{ role: "architect", current: fields }] },
+		for (const workdir of [linked, cwd]) {
+			const bound = wire(fixtureFacts(workdir, false, id));
+			for (const [role, model, thinking, source, origin, flags] of [
+				[
+					{ thinking: "high" },
+					alpha,
+					"high",
+					"group",
+					"role",
+					["--model", alpha, "--thinking", "high"],
 				],
-			});
-			expect(await api.preview(raw)).toMatchObject({
-				kind: "preview",
-				current: fields,
-			});
-			const answer = await api.resolveLaunch(raw);
-			expect(answer).toMatchObject({ kind: "allowed", ...fields });
-			if (answer.kind !== "allowed") throw Error("Missing authorization");
-			const args = Object.entries(answer.actions).flatMap(([key, value]) =>
-				value.action === "send" ? [`--${key}`, value.value] : [],
-			);
-			expect(observed(t.direct(args, cwd))).toEqual([model, thinking]);
-			expect(observed(t.bash(raw, cwd))).toEqual([model, thinking]);
-			expect(JSON.parse(t.read("reply"))).toEqual(answer);
-			for (const argv of t.starts().slice(-2)) matchArgs(argv, flags);
+				[
+					{ model: "pi", thinking: "off" },
+					alpha,
+					"off",
+					"role-pi",
+					"role",
+					["--thinking", "off"],
+				],
+				[
+					{ model: "pi", thinking: "pi" },
+					alpha,
+					"low",
+					"role-pi",
+					"role-pi",
+					[],
+				],
+			] as const) {
+				const assignments = {
+					project: {
+						...sample.assignments.project,
+						roles: { architect: role },
+					},
+				};
+				const raw = { ...request, cwd: workdir, assignments };
+				const fields = {
+					model: { scope: "project", source, value: model, preset: null },
+					thinking: {
+						scope: "project",
+						source: origin,
+						value: thinking,
+						preset: null,
+					},
+				};
+				const view = await bound.menu(
+					{ ...list, cwd: workdir, assignments },
+					"en",
+				);
+				expect(view.response).toMatchObject({
+					groups: [
+						{ name: "strong", roles: [{ role: "architect", current: fields }] },
+					],
+				});
+				expect(await bound.api.preview(raw)).toMatchObject({
+					kind: "preview",
+					current: fields,
+				});
+				const answer = await bound.api.resolveLaunch(raw);
+				expect(answer).toMatchObject({ kind: "allowed", ...fields });
+				if (answer.kind !== "allowed") throw Error("Missing authorization");
+				const args = Object.entries(answer.actions).flatMap(([key, value]) =>
+					value.action === "send" ? [`--${key}`, value.value] : [],
+				);
+				expect(observed(t.direct(args, workdir))).toEqual([model, thinking]);
+				expect(observed(t.bash(raw, workdir))).toEqual([model, thinking]);
+				expect(JSON.parse(t.read("reply"))).toEqual(answer);
+				for (const argv of t.starts().slice(-2)) matchArgs(argv, flags);
+			}
 		}
-		expect(t.read("checks")).toBe("verify\n".repeat(3));
-		expect(t.starts()).toHaveLength(6);
+		expect(t.read("checks")).toBe("verify\n".repeat(6));
+		expect(t.starts()).toHaveLength(12);
 		expect(status()).toEqual(original);
 		expect(t.settings()).toEqual(before);
 	} finally {

@@ -33,6 +33,12 @@ function wrap(line: string, width: number) {
 	}
 	return [...lines, text];
 }
+function ellipsize(text: string, width?: number, suffix = "") {
+	if (width === undefined || wrap(text + suffix, width).length === 1)
+		return text + suffix;
+	const [prefix] = wrap(text, Math.max(1, width - suffix.length - 1));
+	return `${prefix}…${suffix}`;
+}
 
 function filter(groups: Group[], query: string) {
 	const parts = query.toLowerCase().split(/[\s._/-]+/u);
@@ -75,12 +81,10 @@ export function bindMenu(operations: Operations) {
 						: `${t[f.scope]} · ${owner}${f.source.endsWith("-pi") ? " · Pi" : ""}`;
 				const base = header?.[key].value;
 				const mark = base && f.value && f.value !== base ? " ◆" : "";
-				let text = `${label}: ${f.value ?? t.unknown}`;
-				if (compactWidth && wrap(text + mark, compactWidth).length > 1) {
-					const [prefix] = wrap(text, compactWidth - mark.length - 1);
-					text = `${prefix}…`;
-				}
-				return [text + mark, `  ${source}`];
+				return [
+					ellipsize(`${label}: ${f.value ?? t.unknown}`, compactWidth, mark),
+					ellipsize(`  ${source}`, compactWidth),
+				];
 			}
 			return [
 				...field(t.model, "model"),
@@ -101,11 +105,6 @@ export function bindMenu(operations: Operations) {
 				const limit = height?.() ?? Infinity;
 				const lines = (...labels: string[]) =>
 					labels.flatMap((label) => wrap(label, width));
-				const clip = (body: string[], count: number) => {
-					if (count <= 0) return [];
-					if (body.length <= count) return body;
-					return [...body.slice(0, count - 1), "…"];
-				};
 				if (response.kind === "denied") {
 					const messages: Record<string, string> = {
 						"Catalog read failed": t.catalogError,
@@ -124,8 +123,10 @@ export function bindMenu(operations: Operations) {
 				if (item && (details || response.kind === "preview")) {
 					const card = (compactWidth?: number) =>
 						lines(
-							details ? `${t.card}: ${item.role}` : t.title,
-							...(details ? [] : [`› ${item.role}`]),
+							details
+								? ellipsize(`${t.card}: ${item.role}`, compactWidth)
+								: t.title,
+							...(details ? [] : [ellipsize(`› ${item.role}`, compactWidth)]),
 							...values(
 								item.current,
 								"group" in item ? item.group.name : group,
@@ -138,20 +139,46 @@ export function bindMenu(operations: Operations) {
 					return full.length <= limit ? full : card(width).slice(0, limit);
 				}
 				if (response.kind !== "list") return [];
-				const diagnostics = lines(
+				const diagnostics = [
 					...response.conflicts.map((id) => `${t.conflict}: ${id}`),
 					...response.malformed.map((file) => `${t.malformed}: ${file}`),
-				);
-				const title = lines(t.title);
-				const search = lines(`${t.filter}: ${query}`, t.reset, t.difference);
+				];
+				function introduction(space: number, searchable: boolean) {
+					if (space <= 0) return [];
+					const active = searchable && query !== "";
+					const search = [`${t.filter}: ${query}`, t.reset];
+					const labels = [t.title];
+					if (searchable) {
+						if (active) labels.unshift(...search);
+						else labels.push(...search);
+						labels.push(t.difference);
+					}
+					// Count messages, not wrapped lines. Keep active search ahead of optional hints.
+					const reserved = Math.min(
+						space - (diagnostics.length ? 1 : 0),
+						active ? search.length : 1,
+					);
+					const slots = space - reserved;
+					const hidden =
+						diagnostics.length > slots ? diagnostics.length - slots + 1 : 0;
+					const notices = diagnostics
+						.slice(0, diagnostics.length - hidden)
+						.map((label) => ellipsize(label, width));
+					if (hidden) notices.push(ellipsize(`${t.hidden}: ${hidden}`, width));
+					return [
+						...labels
+							.slice(0, space - notices.length)
+							.map((label) => ellipsize(label, width)),
+						...notices,
+					];
+				}
 				const selected = rows[cursor];
 				if (!selected) {
 					const state = response.groups.length
 						? lines(t.noMatch, t.dismiss)
 						: lines(t.empty, t.hint, t.dismiss);
-					const intro = response.groups.length ? [...title, ...search] : title;
 					return [
-						...clip([...intro, ...diagnostics], limit - state.length),
+						...introduction(limit - state.length, response.groups.length > 0),
 						...state,
 					].slice(0, limit);
 				}
@@ -164,11 +191,11 @@ export function bindMenu(operations: Operations) {
 					const count = query ? `${row.found} / ${roles.length}` : roles.length;
 					return {
 						heading: lines(
-							`${name ?? t.ungrouped} · ${count}`,
+							ellipsize(name ?? t.ungrouped, compactWidth, ` · ${count}`),
 							...(header ? values(header, name, null, compactWidth) : []),
 						),
 						body: lines(
-							`${selected ? "›" : " "} ${row.role}`,
+							ellipsize(`${selected ? "›" : " "} ${row.role}`, compactWidth),
 							...values(row.current, name, header, compactWidth),
 						),
 					};
@@ -187,15 +214,8 @@ export function bindMenu(operations: Operations) {
 					);
 					return [...head, ...body].slice(0, limit);
 				}
-				const notices = diagnostics.slice(
-					0,
-					available > title.length ? available - title.length : available,
-				);
-				const intro = [...title, ...search].slice(
-					0,
-					available - notices.length,
-				);
-				const capacity = room - intro.length - notices.length;
+				const intro = introduction(available, true);
+				const capacity = room - intro.length;
 				const page: string[] = [];
 				for (const [i, row] of rows.entries()) {
 					const section = i === cursor ? { heading, body } : entry(row, false);
@@ -212,7 +232,7 @@ export function bindMenu(operations: Operations) {
 					if (!page.length || showHeader) page.push(...section.heading);
 					page.push(...section.body);
 				}
-				return [...intro, ...notices, ...page, ...footer];
+				return [...intro, ...page, ...footer];
 			}
 			return {
 				render,

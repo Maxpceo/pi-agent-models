@@ -416,6 +416,36 @@ test("malformed catalog or assignments never opens an executable fallback", asyn
 	}
 });
 
+test("a replacement map never reads or validates the unused personal catalog directory", async () => {
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "personal-")));
+	try {
+		const cwd = join(home, "project");
+		const profile = join(cwd, ".pi/agents");
+		mkdirSync(profile, { recursive: true });
+		writeFileSync(join(cwd, ".pi/agent-models.json"), "{}");
+		vi.stubEnv("HOME", home);
+		vi.stubEnv("PI_CODING_AGENT_DIR", profile);
+		const list = {
+			protocolVersion: 1,
+			discovery: true,
+			cwd,
+			user: "demo",
+			session: "sample",
+			assignments: {},
+			catalog: { manual: null },
+		} as const;
+		expect((await example.menu(list, "en")).response).toMatchObject({
+			kind: "list",
+			groups: [{ roles: [{ role: "manual" }] }],
+		});
+		expect(
+			await example.api.resolveLaunch({ ...list, role: "manual" }),
+		).toMatchObject({ kind: "allowed", role: "manual" });
+	} finally {
+		vi.unstubAllEnvs();
+		rmSync(home, { recursive: true, force: true });
+	}
+});
 test("discovery via menu, package and executable uses declared membership and reports ambiguity in either order", async () => {
 	const home = realpathSync(mkdtempSync(join(tmpdir(), "contracts-")));
 	try {
@@ -471,6 +501,16 @@ test("discovery via menu, package and executable uses declared membership and re
 				`---\nname: architect\ndescription: example\ngroup: ${group}\n---`,
 			);
 		file("helper.md", "strong");
+		for (const catalog of [{ manual: null }, {}]) {
+			const request = { ...data, catalog };
+			const answer = await example.api.resolveLaunch(request);
+			expect(answer).toMatchObject({
+				kind: "denied",
+				reason: "Unknown launch name",
+			});
+			expect(answer).not.toHaveProperty("actions");
+			expect(executable("resolve-launch", request, answer)).toBe(1);
+		}
 		writeFileSync(join(dir, "broken.md"), "no frontmatter");
 		const view = await wire().menu(list, "en");
 		const summary = await preview(data);
@@ -482,6 +522,17 @@ test("discovery via menu, package and executable uses declared membership and re
 			groups: [{ roles: [{ role, current: fields }] }],
 		});
 		for (const lang of ["ru", "en"] as const) {
+			const single = (await wire().menu(data, lang)).component(
+				vi.fn(),
+				vi.fn(),
+			);
+			const owner =
+				lang === "ru"
+					? "  Проект · Группа: strong"
+					: "  Project · Group: strong";
+			expect(single.render(38)).toContain(owner);
+			single.handleInput("\r");
+			expect(single.render(38)).toContain(owner);
 			const screen = (await wire().menu(list, lang)).component(
 				vi.fn(),
 				vi.fn(),
@@ -508,6 +559,36 @@ test("discovery via menu, package and executable uses declared membership and re
 		expect(crowded).toContain("› architect");
 		expect(crowded.join(" ")).toContain("Invalid description");
 		expect(crowded).toContain("Agents · Next launch");
+		for (const lang of ["en", "ru"] as const) {
+			const screen = (await wire().menu(list, lang)).component(
+				vi.fn(),
+				vi.fn(),
+				() => 17,
+			);
+			screen.handleInput("arch");
+			const lines = screen.render(38);
+			expect
+				.soft(lines)
+				.toContain(lang === "ru" ? "Поиск: arch" : "Search: arch");
+			expect
+				.soft(lines)
+				.toContain(lang === "ru" ? "Ctrl+U Очистить" : "Ctrl+U Clear");
+			const count = lines.filter((line) =>
+				line.startsWith(
+					lang === "ru" ? "Ошибка описания:" : "Invalid description:",
+				),
+			).length;
+			expect
+				.soft(lines)
+				.toContain(
+					(lang === "ru" ? "Скрыто сообщений: " : "Hidden notices: ") +
+						(21 - count),
+				);
+			expect(lines).toContain("› architect");
+			expect(lines.length).toBeLessThanOrEqual(17);
+			screen.handleInput("\x15");
+			expect(screen.render(38)).toContain("strong · 1");
+		}
 		expect(executable("preview", data, summary)).toBe(0);
 		const draft = {
 			...data,
@@ -544,7 +625,7 @@ test("discovery via menu, package and executable uses declared membership and re
 				kind: "denied",
 				reason: "Unknown launch name",
 			});
-		const facts = vi.fn(async () => pair);
+		const facts = vi.fn(async () => sample.assignments.project.groups.strong);
 		const bound = wire(facts);
 		for (const [a, b] of [
 			["strong", "other"],
@@ -573,6 +654,19 @@ test("discovery via menu, package and executable uses declared membership and re
 			join(dir, "review.md"),
 			"---\nname: review\ndescription: valid\ngroup: strong\n---",
 		);
+		const unique = { ...data, role: "review" };
+		expect(await bound.api.preview(unique)).toMatchObject({
+			kind: "preview",
+			role: "review",
+		});
+		expect(await bound.api.resolveLaunch(unique)).toMatchObject({
+			kind: "allowed",
+			role: "review",
+		});
+		expect(await bound.api.resolveLaunch(data)).toMatchObject({
+			kind: "denied",
+			reason: "Ambiguous launch name",
+		});
 		for (const lang of ["ru", "en"] as const) {
 			const lines = (await wire().menu(list, lang))
 				.component(vi.fn(), vi.fn(), () => 17)
@@ -802,6 +896,56 @@ test.each(["ru", "en"] as const)(
 			expect(screen.render(38)).toContain(hint);
 			screen.handleInput("\x1b");
 			expect(close).toHaveBeenCalledOnce();
+		}
+	},
+);
+test.each(["ru", "en"] as const)(
+	"%s long identifiers preserve selection, sources and warnings",
+	async (lang) => {
+		const name = `agent-${"a".repeat(300)}`,
+			group = `team-${"g".repeat(300)}`;
+		const { role, ...base } = input;
+		const view = await wire().menu(
+			{
+				...base,
+				catalog: { [name]: group },
+				assignments: { project: { groups: { [group]: pair } } },
+			},
+			lang,
+		);
+		expect(view.response).toMatchObject({
+			groups: [{ name: group, roles: [{ role: name }] }],
+		});
+		const screen = view.component(vi.fn(), vi.fn(), () => 17);
+		for (const details of [false, true]) {
+			if (details) screen.handleInput("\r");
+			const lines = screen.render(38);
+			expect(lines.length).toBeLessThanOrEqual(17);
+			expect
+				.soft(lines.some((x) => x.includes("agent-") && x.endsWith("…")))
+				.toBe(true);
+			expect
+				.soft(
+					lines.some((x) =>
+						x.includes(
+							lang === "ru"
+								? "Проект · Группа: team-"
+								: "Project · Group: team-",
+						),
+					),
+				)
+				.toBe(true);
+			expect.soft(lines).toContain("Thinking: high");
+			expect
+				.soft(lines)
+				.toContain(
+					lang === "ru" ? "Запуск не подтверждён" : "Launch not verified",
+				);
+			expect.soft(lines.at(-1)).toContain("Esc");
+			if (!details)
+				expect
+					.soft(lines.some((x) => x.startsWith("team-") && x.endsWith("… · 1")))
+					.toBe(true);
 		}
 	},
 );

@@ -60,6 +60,7 @@ export type ProjectRequest = {
 	cwd: string;
 	projectRoot?: string;
 	catalogDir?: string;
+	suppliedCatalog?: true;
 };
 export type Project = {
 	project: string;
@@ -249,7 +250,11 @@ export function createOperations(
 			if (!ports) return deny("project");
 			const { projectRoot, catalogDir } = data;
 			const found = await ports.findProject(
-				projectRoot && catalogDir ? { cwd, projectRoot, catalogDir } : { cwd },
+				projectRoot && catalogDir
+					? { cwd, projectRoot, catalogDir }
+					: catalog
+						? { cwd, suppliedCatalog: true }
+						: { cwd },
 			);
 			if ("error" in found) return deny(found.error);
 			project = found.project;

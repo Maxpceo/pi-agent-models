@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -13,7 +14,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { findProject, gitRead } from "../src/infrastructure/index.js";
 
@@ -116,6 +117,92 @@ test("Git identity is independent of task root and cwd but local to a clone", as
 	expect(status()).toEqual(before);
 	expect(existsSync(join(home, "profile"))).toBe(false);
 });
+test("a copied or multiply listed task checkout cannot borrow a project identity", async () => {
+	const linked = repo();
+	const copy = join(home, "copy");
+	cpSync(linked, copy, { recursive: true });
+	expect(git(copy, "rev-parse", "--show-toplevel").trim()).toBe(copy);
+	for (const cwd of [copy, dir(join(copy, "sub"))]) {
+		expect.soft(await findProject({ cwd })).toEqual({ error: "main" });
+	}
+	const alias = join(home, "duplicate");
+	symlinkSync(linked, alias);
+	const list = git(linked, "worktree", "list", "--porcelain", "-z");
+	const second = list.slice(list.indexOf("\0\0") + 2);
+	expect(
+		await findProject({ cwd: linked }, async (cwd, args) =>
+			args[0] === "worktree"
+				? list + second.replace(linked, alias)
+				: gitRead(cwd, args),
+		),
+	).toEqual({ error: "main" });
+});
+test("an otherwise valid Git task top level must contain cwd", async () => {
+	const linked = repo();
+	const found = await findProject({ cwd: linked }, async (cwd, args) =>
+		cwd === linked && args.includes("--show-toplevel")
+			? `${root}\n`
+			: gitRead(cwd, args),
+	);
+	expect(found).toEqual({ error: "main" });
+});
+test("mount boundary excludes the parent volume for marker and explicit discovery", async () => {
+	const mount = dir(join(root, "volume"));
+	const child = dir(join(mount, "src"));
+	dir(join(root, ".pi/agents"));
+	const custom = dir(join(mount, "roles"));
+	writeFileSync(
+		join(home, "git"),
+		`#!/bin/sh
+echo "fatal: not a git repository (or any parent up to mount point $HOME/${basename(root)})" >&2
+echo 'Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).' >&2
+exit 128
+`,
+		{ mode: 0o755 },
+	);
+	vi.stubEnv("PATH", home);
+	for (const cwd of [mount, child]) {
+		expect.soft(await findProject({ cwd })).toEqual({ error: "project" });
+		expect
+			.soft(await findProject({ cwd, projectRoot: root, catalogDir: custom }))
+			.toEqual({ error: "project" });
+		expect
+			.soft(await findProject({ cwd, projectRoot: mount, catalogDir: custom }))
+			.toMatchObject({ project: digest(mount) });
+	}
+	dir(join(mount, ".pi/agents"));
+	for (const cwd of [mount, child])
+		expect(await findProject({ cwd })).toMatchObject({
+			taskRoot: mount,
+			project: digest(mount),
+		});
+});
+vi.mock(import("node:fs/promises"), async (original) => ({
+	...(await original()),
+}));
+test("a filesystem failure reading markers is not a Git failure", async () => {
+	const fs = await import("node:fs/promises");
+	const original = fs.lstat;
+	const stat = vi
+		.spyOn(fs, "lstat")
+		.mockImplementation(async (path, ...args) => {
+			if (path === join(root, ".pi"))
+				throw Object.assign(Error("access"), { code: "EACCES" });
+			return original(path, ...args);
+		});
+	try {
+		expect(await findProject({ cwd: sub })).toEqual({ error: "project" });
+	} finally {
+		stat.mockRestore();
+	}
+});
+test("encoded control characters are rejected in profile URLs", async () => {
+	dir(join(root, ".pi/agents"));
+	for (const encoded of ["%0A", "%09"]) {
+		vi.stubEnv("PI_CODING_AGENT_DIR", `file://${home}/profile${encoded}extra`);
+		expect(await findProject({ cwd: sub })).toEqual({ error: "project" });
+	}
+});
 test("Git failure, invalid main records and a different common dir never fall back to markers", async () => {
 	const linked = repo();
 	dir(join(linked, ".pi/agents"));
@@ -216,6 +303,20 @@ test("nearest eligible marker, excluding personal Pi, and explicit paths without
 		taskRoot: root,
 		sharedRoot: root,
 	});
+	expect(
+		await findProject({
+			cwd: dir(join(home, "sibling")),
+			projectRoot: root,
+			catalogDir,
+		}),
+	).toEqual({ error: "project" });
+	const outside = dir(join(home, "sibling", "roles"));
+	const alias = join(root, "redirect");
+	symlinkSync(outside, alias);
+	for (const cwd of [root, sub])
+		expect(
+			await findProject({ cwd, projectRoot: root, catalogDir: alias }),
+		).toEqual({ error: "project" });
 	for (const [projectRoot, catalog] of [
 		[catalogDir, root],
 		[root, home],
