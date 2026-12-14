@@ -1,0 +1,66 @@
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { expect, test } from "vitest";
+
+test.each([
+	["const process = {env: 1}; export const ok = process.env;", ""],
+	['import "node:fs";', "builtin node:fs"],
+	['export const fs = import("node:fs");', "builtin node:fs"],
+	[
+		'export const fs = process.getBuiltinModule("node:fs");',
+		"external global process",
+		"api",
+	],
+	[
+		'export const fs = process.getBuiltinModule("fs");',
+		"external global process",
+		"menu",
+	],
+	[
+		'const process = {getBuiltinModule: String}; export const name = process.getBuiltinModule("fs");',
+		"",
+		"api",
+	],
+	["export const x = process.env;", "external global process"],
+	["export const x = globalThis.process.env;", "external global globalThis"],
+	['export * from "#app";', "forbidden domain -> application"],
+	['export * from "./inside";', "cycle"],
+	["export const ok=1;", "internal bypass"],
+])("boundary: %s", (body, reason, layer = "domain") => {
+	const cwd = mkdtempSync(join(tmpdir(), "boundary-"));
+	try {
+		for (const name of ["domain", "application", layer])
+			mkdirSync(join(cwd, "src", name), { recursive: true });
+		writeFileSync(
+			join(cwd, "tsconfig.json"),
+			JSON.stringify({
+				compilerOptions: {
+					types: [],
+					paths: {
+						"#app": ["./src/application/index.ts"],
+						"#private": ["./src/domain/inside.ts"],
+					},
+				},
+			}),
+		);
+		if (layer !== "domain")
+			writeFileSync(join(cwd, "src/domain/index.ts"), "export {};");
+		writeFileSync(join(cwd, "src", layer, "index.ts"), body);
+		writeFileSync(join(cwd, "src/domain/inside.ts"), 'import "./index";');
+		writeFileSync(
+			join(cwd, "src/application/index.ts"),
+			reason === "internal bypass" ? 'export * from "#private";' : "export {};",
+		);
+		const result = spawnSync(
+			process.execPath,
+			[resolve("scripts/check-boundaries.mjs")],
+			{ cwd, encoding: "utf8" },
+		);
+		expect(result.stderr).toContain(reason);
+		expect(result.status).toBe(reason ? 1 : 0);
+	} finally {
+		rmSync(cwd, { recursive: true });
+	}
+});

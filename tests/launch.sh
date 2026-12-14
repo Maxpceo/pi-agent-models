@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Synthetic launcher: JSON request on stdin, RPC get_state on stdout.
+set -euo pipefail
+reply="$HOME/reply"
+node "$MODEL_CLI" resolve-launch > "$reply"
+python3 - "$reply" > "$HOME/flags" <<'PY'
+import json, re, sys
+
+def require(valid):
+    if not valid:
+        raise ValueError()
+
+def unique(items):
+    result = {}
+    for key, value in items:
+        require(key not in result)
+        result[key] = value
+    return result
+
+def keys(obj, *names):
+    require(isinstance(obj, dict) and set(obj) == set(names))
+
+try:
+    with open(sys.argv[1], encoding='utf8') as stream:
+        response = json.load(stream, object_pairs_hook=unique)
+    keys(response, 'protocolVersion', 'packageVersion', 'kind', 'role', 'model', 'thinking', 'actions')
+    require(response['kind'] == 'allowed' and response['role'] == 'architect')
+    require(type(response['protocolVersion']) is int and response['protocolVersion'] == 1)
+    require(response['packageVersion'] == '0.1.0')
+    keys(response['actions'], 'model', 'thinking')
+    for name in ('model', 'thinking'):
+        field = response[name]
+        keys(field, 'value', 'source', 'scope', 'preset')
+        value, source, scope = field['value'], field['source'], field['scope']
+        require(field['preset'] is None and isinstance(value, str))
+        if name == 'model':
+            require(re.fullmatch(r'[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+', value))
+        else:
+            require(value in ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'))
+        if source == 'unset':
+            require(scope is None)
+        else:
+            require(source in ('group', 'role', 'group-pi', 'role-pi'))
+            require(scope in ('session', 'personal', 'project'))
+        action = response['actions'][name]
+        if source in ('role', 'group'):
+            keys(action, 'action', 'value')
+            require(action['action'] == 'send' and action['value'] == value)
+            print('--' + name)
+            print(value)
+        else:
+            require(action == {'action':'omit'})
+except (TypeError, ValueError, OSError):
+    sys.exit('Invalid launch response; verify the package and protocol versions.')
+PY
+args=()
+while IFS= read -r item; do args+=("$item"); done < "$HOME/flags"
+node "$PI_BIN" "$@" ${args[@]+"${args[@]}"} <<<'{"type":"get_state"}'
