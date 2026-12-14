@@ -64,6 +64,10 @@ subdirectory path):
 - The launch name is `architect`, not `helper`. Each `.md` needs a name and a
   description. `group` is optional. Assignments never add agents. An explicit
   `catalog` map replaces all discovered roles, even when empty.
+- Discovery requires Git on PATH even outside a repository. Git must support
+  `rev-parse --path-format=absolute` and `worktree list --porcelain -z` for
+  worktrees. Missing or incompatible Git stops discovery; it does not switch
+  to a non-Git project.
 - Git worktrees share one project ID: SHA-256 of the canonical absolute Git
   common directory path in UTF-8. Roles come from the task worktree; the
   shared root must be the verified main worktree. Git errors or an uncertain

@@ -549,6 +549,13 @@ test("discovery via menu, package and executable uses declared membership and re
 			screen.handleInput("\r");
 			expect(screen.render(38)).toContain(warning);
 		}
+		const unsafe = join(dir, "a\nb.md");
+		writeFileSync(unsafe, "broken");
+		const notices = (await wire().menu(list, "en"))
+			.component(vi.fn(), vi.fn())
+			.render(38);
+		expect.soft(notices).toContain("Invalid description: a?b.md");
+		rmSync(unsafe);
 		for (let i = 0; i < 20; i++)
 			writeFileSync(join(dir, `invalid-${i}-${"x".repeat(60)}.md`), "bad");
 		const crowded = (await wire().menu(list, "en"))
@@ -588,6 +595,21 @@ test("discovery via menu, package and executable uses declared membership and re
 			expect(lines.length).toBeLessThanOrEqual(17);
 			screen.handleInput("\x15");
 			expect(screen.render(38)).toContain("strong · 1");
+			const narrow = (await wire().menu(list, lang))
+				.component(vi.fn(), vi.fn(), () => 25)
+				.render(18);
+			const visible = narrow.filter((line) =>
+				line.startsWith(lang === "ru" ? "Ошибка" : "Invalid"),
+			).length;
+			expect
+				.soft(
+					narrow.some(
+						(line) =>
+							line.startsWith(lang === "ru" ? "Скрыто" : "Hidden") &&
+							line.endsWith(`: ${21 - visible}`),
+					),
+				)
+				.toBe(true);
 		}
 		expect(executable("preview", data, summary)).toBe(0);
 		const draft = {
@@ -668,6 +690,15 @@ test("discovery via menu, package and executable uses declared membership and re
 			reason: "Ambiguous launch name",
 		});
 		for (const lang of ["ru", "en"] as const) {
+			const short = (await wire().menu(list, lang))
+				.component(vi.fn(), vi.fn(), () => 12)
+				.render(38);
+			expect
+				.soft(short[0])
+				.toContain(lang === "ru" ? "Конфликт имён" : "Name conflict");
+			expect(short[0]).toContain("strong · 1");
+			expect(short).toContain("› review");
+			expect(short.length).toBeLessThanOrEqual(12);
 			const lines = (await wire().menu(list, lang))
 				.component(vi.fn(), vi.fn(), () => 17)
 				.render(38);
@@ -896,6 +927,54 @@ test.each(["ru", "en"] as const)(
 			expect(screen.render(38)).toContain(hint);
 			screen.handleInput("\x1b");
 			expect(close).toHaveBeenCalledOnce();
+		}
+	},
+);
+test.each(["ru", "en"] as const)(
+	"%s active filter takes priority over a wrapped launch name",
+	async (lang) => {
+		const { role, ...base } = input;
+		const view = await wire().menu(
+			{ ...base, catalog: { ["a".repeat(154)]: "strong" } },
+			lang,
+		);
+		const screen = view.component(vi.fn(), vi.fn(), () => 17);
+		screen.handleInput("a");
+		const lines = screen.render(38);
+		expect.soft(lines).toContain(lang === "ru" ? "Поиск: a" : "Search: a");
+		expect
+			.soft(lines)
+			.toContain(lang === "ru" ? "Ctrl+U Очистить" : "Ctrl+U Clear");
+		expect(lines.length).toBeLessThanOrEqual(17);
+	},
+);
+test.each(["ru", "en"] as const)(
+	"%s compact sources keep explicit inheritance in list and details",
+	async (lang) => {
+		const { role, ...base } = input;
+		const group = "g".repeat(300);
+		const view = await example.menu(
+			{
+				...base,
+				catalog: { [role]: group },
+				assignments: {
+					project: { groups: { [group]: { model: "pi", thinking: "high" } } },
+				},
+			},
+			lang,
+		);
+		const screen = view.component(vi.fn(), vi.fn(), () => 17);
+		for (const details of [false, true]) {
+			if (details) screen.handleInput("\r");
+			const lines = screen.render(38);
+			expect(lines).toContain(
+				lang === "ru" ? "Модель: demo/alpha" : "Model: demo/alpha",
+			);
+			expect
+				.soft(lines.filter((line) => line.endsWith("… · Pi")))
+				.toHaveLength(details ? 1 : 2);
+			for (const line of lines)
+				expect(visibleWidth(line)).toBeLessThanOrEqual(38);
 		}
 	},
 );

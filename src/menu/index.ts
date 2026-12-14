@@ -34,6 +34,7 @@ function wrap(line: string, width: number) {
 	return [...lines, text];
 }
 function ellipsize(text: string, width?: number, suffix = "") {
+	text = text.replace(/\p{Cc}/gu, "?");
 	if (width === undefined || wrap(text + suffix, width).length === 1)
 		return text + suffix;
 	const [prefix] = wrap(text, Math.max(1, width - suffix.length - 1));
@@ -75,15 +76,13 @@ export function bindMenu(operations: Operations) {
 				const owner = f.source.startsWith("group")
 					? `${t.group}: ${name}`
 					: t.role;
-				const source =
-					f.scope === null
-						? t.unset
-						: `${t[f.scope]} · ${owner}${f.source.endsWith("-pi") ? " · Pi" : ""}`;
+				const source = f.scope === null ? t.unset : `${t[f.scope]} · ${owner}`;
+				const inherited = f.source.endsWith("-pi") ? " · Pi" : "";
 				const base = header?.[key].value;
 				const mark = base && f.value && f.value !== base ? " ◆" : "";
 				return [
 					ellipsize(`${label}: ${f.value ?? t.unknown}`, compactWidth, mark),
-					ellipsize(`  ${source}`, compactWidth),
+					ellipsize(`  ${source}`, compactWidth, inherited),
 				];
 			}
 			return [
@@ -164,7 +163,7 @@ export function bindMenu(operations: Operations) {
 					const notices = diagnostics
 						.slice(0, diagnostics.length - hidden)
 						.map((label) => ellipsize(label, width));
-					if (hidden) notices.push(ellipsize(`${t.hidden}: ${hidden}`, width));
+					if (hidden) notices.push(ellipsize(t.hidden, width, `: ${hidden}`));
 					return [
 						...labels
 							.slice(0, space - notices.length)
@@ -182,16 +181,31 @@ export function bindMenu(operations: Operations) {
 						...state,
 					].slice(0, limit);
 				}
+				function groupTitle(
+					row: (typeof rows)[number],
+					compactWidth?: number,
+					conflict = false,
+				) {
+					const { name, roles } = row.group;
+					const count = query ? `${row.found} / ${roles.length}` : roles.length;
+					const suffix = ` · ${count}${conflict ? ` · ${t.conflict}` : ""}`;
+					if (
+						conflict &&
+						compactWidth !== undefined &&
+						suffix.length + 2 > compactWidth
+					)
+						return ellipsize(t.conflict, compactWidth);
+					return ellipsize(name ?? t.ungrouped, compactWidth, suffix);
+				}
 				function entry(
 					row: (typeof rows)[number],
 					selected: boolean,
 					compactWidth?: number,
 				) {
-					const { name, header, roles } = row.group;
-					const count = query ? `${row.found} / ${roles.length}` : roles.length;
+					const { name, header } = row.group;
 					return {
 						heading: lines(
-							ellipsize(name ?? t.ungrouped, compactWidth, ` · ${count}`),
+							groupTitle(row, compactWidth),
 							...(header ? values(header, name, null, compactWidth) : []),
 						),
 						body: lines(
@@ -203,10 +217,13 @@ export function bindMenu(operations: Operations) {
 				const footer = lines(t.navigate);
 				const room = limit - footer.length;
 				let { heading, body } = entry(selected, true);
-				// Keep the full values unless they displace the selection, navigation or first notice.
-				if (heading.length + body.length > room - (diagnostics.length ? 1 : 0))
+				// Compact the selection before dropping an active filter or the first notice.
+				const reserved = (query ? 2 : 0) + (diagnostics.length ? 1 : 0);
+				if (heading.length + body.length > room - reserved)
 					({ heading, body } = entry(selected, true, width));
 				const available = room - heading.length - body.length;
+				if (available <= 0 && response.conflicts.length)
+					heading[0] = groupTitle(selected, width, true);
 				if (available < 0) {
 					const head = heading.slice(
 						0,

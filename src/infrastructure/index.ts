@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, realpath } from "node:fs/promises";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -145,6 +145,18 @@ async function gitRoots(cwd: string, output: string, read: typeof gitRead) {
 		)) !== identity
 	)
 		throw Error();
+	if (taskRoot !== sharedRoot) {
+		// The checkout list alone does not tie this task's .git pointer to its own record.
+		const admin = await gitPath(
+			await read(cwd, ["rev-parse", "--path-format=absolute", "--git-dir"]),
+		);
+		const backLink = (await readFile(join(admin, "gitdir"), "utf8")).replace(
+			/\r?\n$/u,
+			"",
+		);
+		if ((await realpath(resolve(admin, backLink))) !== join(taskRoot, ".git"))
+			throw Error();
+	}
 	return { identity, taskRoot, sharedRoot };
 }
 export async function findProject(
@@ -156,18 +168,20 @@ export async function findProject(
 		if (!isAbsolute(request.cwd)) return { error };
 		const cwd = await realpath(request.cwd);
 		const profile = profilePath();
-		const personal = await Promise.all(
-			[profile, join(homedir(), ".pi")].map(canonicalIfPresent),
-		);
+		const profileDir = await canonicalIfPresent(profile);
+		if ((await metadata(profileDir))?.isDirectory() === false) return { error };
+		const personal = [profileDir];
 		error = "git";
 		const output = await read(cwd, common);
+		error = "project";
+		if (typeof output !== "string" || !request.suppliedCatalog)
+			personal.push(await canonicalIfPresent(join(homedir(), ".pi")));
 		let identity: string, taskRoot: string, sharedRoot: string;
 		if (typeof output === "string") {
 			if (request.projectRoot) return { error: "project" };
 			error = "main";
 			({ identity, taskRoot, sharedRoot } = await gitRoots(cwd, output, read));
 		} else {
-			error = "project";
 			const stopBefore = output?.stopBefore;
 			const marker = await nearest(cwd, personal, stopBefore);
 			if (marker && typeof marker !== "string") return marker;

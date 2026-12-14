@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Check linked worktree back-pointers and profile directories. Ignore an
+  unused home link for explicit Git catalogs. Keep inherited Pi sources,
+  filters, conflict indicators and notice counts visible on compact panels;
+  replace control characters in displayed filenames.
+
 - Added opt-in protocol 1 project discovery, verified Git worktree identity
   and a read-only searchable agent list with group previews in English and
   Russian. Duplicate launch names are refused. Existing explicit project and

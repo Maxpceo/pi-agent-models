@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { findProject, gitRead } from "../src/infrastructure/index.js";
 
@@ -117,6 +118,32 @@ test("Git identity is independent of task root and cwd but local to a clone", as
 	expect(status()).toEqual(before);
 	expect(existsSync(join(home, "profile"))).toBe(false);
 });
+test("a registered task checkout cannot borrow a sibling's Git directory", async () => {
+	const linked = repo(),
+		other = join(home, "other");
+	git(root, "worktree", "add", "-q", "--detach", other);
+	cpSync(join(linked, ".git"), join(other, ".git"));
+	for (const cwd of [other, dir(join(other, "sub"))]) {
+		expect(git(cwd, "rev-parse", "--show-toplevel").trim()).toBe(other);
+		expect.soft(await findProject({ cwd })).toEqual({ error: "main" });
+	}
+});
+test("an explicit Git catalog ignores a dangling default home link with a separate profile", async () => {
+	repo();
+	symlinkSync(join(home, "missing"), join(home, ".pi"));
+	for (const cwd of [root, sub])
+		expect(await findProject({ cwd, suppliedCatalog: true })).toMatchObject({
+			taskRoot: root,
+		});
+});
+test("a profile must not be a regular file even for an explicit map", async () => {
+	repo();
+	writeFileSync(join(home, "profile"), "");
+	for (const cwd of [root, sub])
+		expect(await findProject({ cwd, suppliedCatalog: true })).toEqual({
+			error: "project",
+		});
+});
 test("a copied or multiply listed task checkout cannot borrow a project identity", async () => {
 	const linked = repo();
 	const copy = join(home, "copy");
@@ -181,12 +208,14 @@ vi.mock(import("node:fs/promises"), async (original) => ({
 	...(await original()),
 }));
 test("a filesystem failure reading markers is not a Git failure", async () => {
+	dir(join(root, ".pi/agents"));
+	dir(join(sub, ".pi/agents"));
 	const fs = await import("node:fs/promises");
 	const original = fs.lstat;
 	const stat = vi
 		.spyOn(fs, "lstat")
 		.mockImplementation(async (path, ...args) => {
-			if (path === join(root, ".pi"))
+			if (path === join(sub, ".pi"))
 				throw Object.assign(Error("access"), { code: "EACCES" });
 			return original(path, ...args);
 		});
@@ -194,6 +223,49 @@ test("a filesystem failure reading markers is not a Git failure", async () => {
 		expect(await findProject({ cwd: sub })).toEqual({ error: "project" });
 	} finally {
 		stat.mockRestore();
+	}
+});
+test("a failed file read refuses the entire catalog before authorization", async () => {
+	const fs = await import("node:fs/promises");
+	const { wire } = await import("../src/startup/wire.js");
+	const { readCatalog } = await import("../src/infrastructure/index.js");
+	const folder = dir(join(root, ".pi/agents"));
+	for (const file of ["a.md", "b.md"])
+		writeFileSync(
+			join(folder, file),
+			"---\nname: architect\ndescription: test\n---",
+		);
+	const original = fs.readFile;
+	const reads = vi
+		.spyOn(fs, "readFile")
+		.mockImplementation(async (path, options) => {
+			if (path === join(folder, "b.md"))
+				throw Object.assign(Error("access"), { code: "EACCES" });
+			return original(path, options);
+		});
+	try {
+		await expect(readCatalog(folder)).rejects.toMatchObject({ code: "EACCES" });
+		const facts = vi.fn(async () => ({
+			model: "demo/alpha",
+			thinking: "high",
+		}));
+		const result = await wire(facts).api.resolveLaunch({
+			protocolVersion: 1,
+			discovery: true,
+			cwd: sub,
+			user: "demo",
+			session: "sample",
+			role: "architect",
+			assignments: {},
+		});
+		expect(result).toMatchObject({
+			kind: "denied",
+			reason: "Catalog read failed",
+		});
+		expect(result).not.toHaveProperty("actions");
+		expect(facts).not.toHaveBeenCalled();
+	} finally {
+		reads.mockRestore();
 	}
 });
 test("encoded control characters are rejected in profile URLs", async () => {
@@ -417,8 +489,11 @@ test.each(["agents", "settings", "custom", "git"] as const)(
 						),
 			);
 		const before = snapshot();
-		for (const profile of ["~/one", join(home, "two")]) {
+		const decoded = join(home, "Пример профиля");
+		const url = pathToFileURL(decoded).href;
+		for (const profile of ["~/one", join(home, "two"), url]) {
 			vi.stubEnv("PI_CODING_AGENT_DIR", profile);
+			if (profile === url) expect(getAgentDir()).toBe(decoded);
 			const expected = join(
 				getAgentDir(),
 				"agent-models/projects",

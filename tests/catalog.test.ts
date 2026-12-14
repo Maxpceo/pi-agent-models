@@ -75,3 +75,14 @@ test("empty, unreadable and redirected catalogs are distinct, symlink entries ar
 		malformed: ["redirect.md"],
 	});
 });
+test("a link to a valid external description cannot add a role", async () => {
+	const catalog = join(dir, "project/agents");
+	mkdirSync(catalog, { recursive: true });
+	const external = join(dir, "outside.md");
+	writeFileSync(external, "---\nname: external\ndescription: valid\n---");
+	symlinkSync(external, join(catalog, "link.md"));
+	expect(await readCatalog(catalog)).toEqual({
+		entries: [],
+		malformed: ["link.md"],
+	});
+});
