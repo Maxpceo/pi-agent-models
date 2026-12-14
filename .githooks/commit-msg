@@ -1,0 +1,2 @@
+#!/bin/sh
+exec node .githooks/scan.mjs commit-msg "$1"

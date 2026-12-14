@@ -1,0 +1,22 @@
+# Local development tools, private plans and per-user settings
+/.agents/
+/skills-lock.json
+/_bmad/
+/_bmad-output/
+/.beads/
+/.beads.gate.lock
+/.pi/
+
+# Local credentials and logs
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.log
+
+# Generated files
+node_modules/
+coverage/
+dist/
+.DS_Store
