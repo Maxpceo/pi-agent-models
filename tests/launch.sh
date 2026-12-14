@@ -2,8 +2,9 @@
 # Synthetic launcher: JSON request on stdin, RPC get_state on stdout.
 set -euo pipefail
 reply="$HOME/reply"
-node "$MODEL_CLI" resolve-launch > "$reply"
-python3 - "$reply" > "$HOME/flags" <<'PY'
+status=0
+node "$MODEL_CLI" resolve-launch > "$reply" || status=$?
+python3 - "$reply" "$status" > "$HOME/flags" <<'PY'
 import json, re, sys
 
 def require(valid):
@@ -20,9 +21,17 @@ def unique(items):
 def keys(obj, *names):
     require(isinstance(obj, dict) and set(obj) == set(names))
 
+status = int(sys.argv[2])
 try:
     with open(sys.argv[1], encoding='utf8') as stream:
         response = json.load(stream, object_pairs_hook=unique)
+    if status:
+        if isinstance(response, dict) and response.get('kind') == 'denied' and response.get('role') == 'architect':
+            model = response['model']['value'] or '?'
+            thinking = response['thinking']['value'] or '?'
+            if re.fullmatch(r'[A-Za-z0-9._/?-]+', model) and re.fullmatch(r'[a-z?]+', thinking):
+                print(f'architect: Model={model}, Thinking={thinking}', file=sys.stderr)
+        sys.exit(status)
     keys(response, 'protocolVersion', 'packageVersion', 'kind', 'role', 'model', 'thinking', 'actions')
     require(response['kind'] == 'allowed' and response['role'] == 'architect')
     require(type(response['protocolVersion']) is int and response['protocolVersion'] == 1)
@@ -34,7 +43,7 @@ try:
         value, source, scope = field['value'], field['source'], field['scope']
         require(field['preset'] is None and isinstance(value, str))
         if name == 'model':
-            require(re.fullmatch(r'[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+', value))
+            require(re.fullmatch(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+', value))
         else:
             require(value in ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'))
         if source == 'unset':
@@ -50,9 +59,15 @@ try:
             print(value)
         else:
             require(action == {'action':'omit'})
-except (TypeError, ValueError, OSError):
+except (KeyError, TypeError, ValueError, OSError):
+    if status: sys.exit(status)
     sys.exit('Invalid launch response; verify the package and protocol versions.')
 PY
 args=()
 while IFS= read -r item; do args+=("$item"); done < "$HOME/flags"
-node "$PI_BIN" "$@" ${args[@]+"${args[@]}"} <<<'{"type":"get_state"}'
+if [[ "${FIRST_REQUEST:-}" == fail ]]; then
+    state=$(node "$PI_BIN" "$@" ${args[@]+"${args[@]}"} <<<'{"type":"get_state"}') || exit $?
+    node "$MODEL_CLI" first-request <<<"$state" || exit $?
+else
+    node "$PI_BIN" "$@" ${args[@]+"${args[@]}"} <<<'{"type":"get_state"}'
+fi

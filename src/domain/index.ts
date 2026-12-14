@@ -54,3 +54,35 @@ export function buildCatalog(entries: readonly CatalogEntry[]) {
 	for (const name of conflicts) members.delete(name);
 	return { members, conflicts };
 }
+
+export type Rules =
+	| { deniedProviders: string[]; deniedModels: string[] }
+	| { error: "invalidRules" | "unreadableRules" };
+export type Access = {
+	availability: "available" | "unavailable" | "offline";
+	supported: string[];
+};
+
+export function assess(
+	model: string | null,
+	thinking: string | null,
+	access: Access | null,
+	rules: Rules,
+) {
+	if ("error" in rules) return rules.error;
+	if (model) {
+		const provider = model.slice(0, model.indexOf("/"));
+		if (rules.deniedProviders.includes(provider)) return "providerDenied";
+		if (rules.deniedModels.includes(model)) return "modelDenied";
+	}
+	if (!access) return "unverified";
+	if (access.availability === "offline") return "offline";
+	if (
+		!model ||
+		model === "unknown/unknown" ||
+		access.availability !== "available"
+	)
+		return "unavailable";
+	if (!thinking || !access.supported.length) return "unverified";
+	return access.supported.includes(thinking) ? null : "incompatible";
+}

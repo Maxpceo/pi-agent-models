@@ -1,8 +1,11 @@
 import {
+	type Access,
 	type Assignments,
+	assess,
 	buildCatalog,
 	type CatalogEntry,
 	type Field,
+	type Rules,
 	type Selection,
 	select,
 } from "../domain/index.js";
@@ -34,11 +37,20 @@ type Request<M extends Mode> = ListInput &
 
 type Action = { action: "omit" } | { action: "send"; value: string };
 type Actions = Record<Field, Action>;
-type Pair = Record<Field, string>;
-export type Facts = (
-	actions: Actions,
-	context: Omit<Context, "role"> & { role: string | null },
-) => Promise<Pair | null>;
+type Target = Omit<Context, "role"> & {
+	role: string | null;
+	profile: string;
+	attempt: symbol;
+};
+type Proof = Access & {
+	target: Target;
+	actions: Actions;
+	piVersion: string;
+	trusted: boolean;
+	model: string | null;
+	thinking: string | null;
+};
+export type Facts = (actions: Actions, target: Target) => Promise<Proof | null>;
 export type Fields = Record<Field, Selection>;
 type Version = { protocolVersion: 1; packageVersion: string };
 type Denied = Version &
@@ -68,9 +80,11 @@ export type Project = {
 	sharedRoot: string;
 	catalogDir: string;
 	personalFile: string;
+	profile: string;
 };
 export type ProjectError = { error: "project" | "git" | "main" };
 export type DiscoveryPorts = {
+	readRules: (sharedRoot: string) => Promise<Rules>;
 	findProject: (request: ProjectRequest) => Promise<Project | ProjectError>;
 	readCatalog: (
 		dir: string,
@@ -181,10 +195,41 @@ function valid<M extends Mode>(o: unknown, mode: M): o is Request<M> {
 }
 type Snapshot = ReturnType<typeof buildCatalog> & {
 	context: Omit<Context, "role">;
+	verification: ProjectError | { profile: string; rules: Rules };
 	malformed: string[];
 	assignments: Assignments;
 };
-const errors = {
+export const rulePath = ".pi/agent-models.rules.json";
+const restoreModel =
+	"Restore access and retry or explicitly choose another model.";
+export const errors = {
+	invalidRules: [
+		`Invalid project rules: ${rulePath}`,
+		"Repair the main worktree rules and retry.",
+	],
+	unreadableRules: [
+		`Cannot read project rules: ${rulePath}`,
+		"Restore access in the main worktree and retry.",
+	],
+	providerDenied: [
+		`Provider denied by ${rulePath}`,
+		"Choose an allowed provider.",
+	],
+	modelDenied: [`Model denied by ${rulePath}`, "Choose an allowed model."],
+	unavailable: ["Model unavailable", restoreModel],
+	offline: ["Model unavailable: provider offline", restoreModel],
+	incompatible: ["Incompatible Thinking", "Choose a supported level: "],
+	unverified: ["Unverified child pair", "Verify the child model and Thinking."],
+	untrusted: [
+		"Child project trust not verified",
+		"Confirm trust for the child project.",
+	],
+	failed: [
+		"Child verification failed",
+		"Check the child profile and settings.",
+	],
+	invalidModel: ["Invalid model", "Use a full provider/model ID."],
+	invalidThinking: ["Invalid Thinking", "Choose a valid Thinking level."],
 	git: ["Git discovery failed", "Check Git and repository access."],
 	main: [
 		"Main worktree not verified",
@@ -208,13 +253,42 @@ const errors = {
 		"Provide one catalog role and protocol v1 input. Use drafts only for preview.",
 	],
 } as const;
-const modelId = (id: string) => /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._/-]+$/.test(id);
+const modelId = (id: string) =>
+	/^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+$/.test(id);
 const level = (v: string) =>
 	["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(v);
 function action(field: Selection): Action {
 	return field.value === null
 		? { action: "omit" }
 		: { action: "send", value: field.value };
+}
+function matches(action: Action, expected: Action) {
+	return (
+		record(action) &&
+		only(action, Object.keys(expected)) &&
+		action.action === expected.action &&
+		(expected.action === "omit" ||
+			(action.action === "send" && action.value === expected.value))
+	);
+}
+function bound(proof: Proof, target: Target, actions: Actions) {
+	return (
+		proof.piVersion === "1.10.0" &&
+		record(proof.actions) &&
+		only(proof.actions, ["model", "thinking"]) &&
+		(Object.keys(target) as (keyof Target)[]).every(
+			(key) => proof.target[key] === target[key],
+		) &&
+		matches(proof.actions.model, actions.model) &&
+		matches(proof.actions.thinking, actions.thinking) &&
+		(proof.model === null || (text(proof.model) && modelId(proof.model))) &&
+		(proof.thinking === null || level(proof.thinking)) &&
+		(actions.model.action === "omit" || actions.model.value === proof.model) &&
+		(actions.thinking.action === "omit" ||
+			actions.thinking.value === proof.thinking) &&
+		Array.isArray(proof.supported) &&
+		proof.supported.every(level)
+	);
 }
 export function createOperations(
 	packageVersion: string,
@@ -243,19 +317,18 @@ export function createOperations(
 		});
 		if (!valid(data, mode)) return deny("invalid");
 		const { cwd, user, session, role, catalog, assignments } = data;
-		let project: string;
 		let entries: CatalogEntry[] = [];
 		let malformed: string[] = [];
+		if (!ports) return deny("project");
+		const found = await ports.findProject(
+			"projectRoot" in data && data.projectRoot && data.catalogDir
+				? { cwd, projectRoot: data.projectRoot, catalogDir: data.catalogDir }
+				: catalog
+					? { cwd, suppliedCatalog: true }
+					: { cwd },
+		);
+		let project: string;
 		if ("discovery" in data) {
-			if (!ports) return deny("project");
-			const { projectRoot, catalogDir } = data;
-			const found = await ports.findProject(
-				projectRoot && catalogDir
-					? { cwd, projectRoot, catalogDir }
-					: catalog
-						? { cwd, suppliedCatalog: true }
-						: { cwd },
-			);
 			if ("error" in found) return deny(found.error);
 			project = found.project;
 			if (!catalog) {
@@ -278,6 +351,15 @@ export function createOperations(
 		return run(
 			{
 				...membership,
+				verification:
+					"error" in found
+						? found
+						: {
+								profile: found.profile,
+								rules: await ports
+									.readRules(found.sharedRoot)
+									.catch(() => ({ error: "unreadableRules" as const })),
+							},
 				context: { cwd, user, session, project },
 				malformed,
 				assignments,
@@ -290,38 +372,45 @@ export function createOperations(
 		role: string | null,
 		fields: Fields,
 	) {
-		const deny = (reason: string) => ({
-			...fields,
-			reason,
-			fix: "Check the assignments and verify the child model and Thinking.",
+		const deny = (code: keyof typeof errors, known = fields, suffix = "") => ({
+			...known,
+			reason: errors[code][0],
+			fix: errors[code][1] + suffix,
 		});
 		const { model, thinking } = fields;
 		if (model.value !== null && !modelId(model.value))
-			return deny("Invalid model");
+			return deny("invalidModel");
 		if (thinking.value !== null && !level(thinking.value))
-			return deny("Invalid Thinking");
+			return deny("invalidThinking");
+		if ("error" in snapshot.verification)
+			return deny(snapshot.verification.error);
+		const { profile, rules } = snapshot.verification;
 		const actions = { model: action(model), thinking: action(thinking) };
-		let proof: Pair | null | undefined;
+		const target = { ...snapshot.context, role, profile, attempt: Symbol() };
+		let proof: Proof | null = null;
+		let problem: "untrusted" | "unverified" | "failed" = "unverified";
 		try {
-			proof = await facts?.(structuredClone(actions), {
-				...snapshot.context,
-				role,
-			});
+			const evidence = await facts?.(structuredClone(actions), { ...target });
+			if (evidence && bound(evidence, target, actions)) {
+				if (evidence.trusted === true) proof = evidence;
+				else problem = "untrusted";
+			}
 		} catch {
-			return deny("Child verification failed");
+			problem = "failed";
 		}
-		if (
-			!proof ||
-			!text(proof.model) ||
-			!modelId(proof.model) ||
-			!level(proof.thinking) ||
-			(model.value !== null && model.value !== proof.model) ||
-			(thinking.value !== null && thinking.value !== proof.thinking)
-		)
-			return deny("Unverified child pair");
+		const known = {
+			model: { ...model, value: proof?.model ?? model.value },
+			thinking: { ...thinking, value: proof?.thinking ?? thinking.value },
+		};
+		const issue = assess(known.model.value, known.thinking.value, proof, rules);
+		if (issue === "incompatible")
+			return deny(issue, known, proof?.supported.join(", "));
+		if (issue && issue !== "unverified") return deny(issue, known);
+		if (issue || !known.model.value || !known.thinking.value)
+			return deny(problem, known);
 		return {
-			model: { ...model, value: proof.model },
-			thinking: { ...thinking, value: proof.thinking },
+			model: { ...model, value: known.model.value },
+			thinking: { ...thinking, value: known.thinking.value },
 			actions,
 		};
 	}

@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, readFile, realpath } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type {
@@ -10,6 +10,8 @@ import type {
 	ProjectError,
 	ProjectRequest,
 } from "../application/index.js";
+
+import { metadata, within } from "./paths.js";
 
 const run = promisify(execFile);
 export async function gitRead(cwd: string, args: string[]) {
@@ -62,18 +64,6 @@ function profilePath() {
 	if (value.startsWith("~/")) return join(homedir(), value.slice(2));
 	if (!isAbsolute(value)) throw Error();
 	return value;
-}
-function within(root: string, path: string) {
-	const diff = relative(root, path);
-	return !isAbsolute(diff) && diff !== ".." && !diff.startsWith(`..${sep}`);
-}
-async function metadata(path: string) {
-	try {
-		return await lstat(path);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		throw error;
-	}
 }
 async function canonicalIfPresent(path: string) {
 	return (await metadata(path)) ? realpath(path) : path;
@@ -233,6 +223,7 @@ export async function findProject(
 			sharedRoot,
 			taskRoot,
 			catalogDir,
+			profile,
 			personalFile: join(profile, "agent-models/projects", `${project}.json`),
 		};
 	} catch {
@@ -241,3 +232,4 @@ export async function findProject(
 }
 
 export { readCatalog } from "./catalog.js";
+export { readRules } from "./rules.js";

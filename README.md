@@ -17,7 +17,7 @@ Thinking: high
 This is a development example, not an installer or a real launcher integration.
 Only the isolated test harness registers the menu and supplies verified child
 settings. It doesn't intercept launches, change the main chat or running agents,
-or write assignments. Project discovery is opt-in. No consumer checkout or credentials
+or write assignments. Agent discovery is opt-in. No consumer checkout or credentials
 are needed.
 
 ## Try it
@@ -32,7 +32,7 @@ node dist/startup/bin.js resolve-launch < tests/fixtures/architect.json
 ```
 
 The last command **must fail** with `denied` and exit 1. The ordinary build
-has no child verification source. The offline test alone supplies facts for two
+has no child verification source. Only the offline test supplies facts from
 synthetic profiles. It runs Pi 1.10.0, checks the entire argument list and reads
 `get_state` before any model request. The example sends `--model demo/alpha
 --thinking high`. The narrow Russian and English menu tests use Enter to open
@@ -93,6 +93,52 @@ subdirectory path):
   with an ellipsis without changing the selected launch name.
   Duplicate names are reported, never resolved by file order. Unknown or
   ambiguous names and discovery errors return `denied` without actions.
+
+## Why a launch can be blocked
+
+The core verifies the project root from the child’s absolute `cwd` on every
+attempt, **even with a supplied catalog**. `project` is an identifier, not a
+path. The original `project` + `catalog` form also requires Git on PATH. Outside
+a repository it needs a project marker (`.pi/agents/` or `.pi/agent-models.json`)
+in `cwd` or an ancestor. Without a marker, switch to discovery with `projectRoot`
+and `catalogDir` as described above.
+
+In linked worktrees, only the verified main worktree supplies the optional
+`.pi/agent-models.rules.json`. For example:
+
+```json
+{"version":1,"deniedProviders":["other"],"deniedModels":["demo/beta"]}
+```
+
+All three fields are required. A provider ID is one segment. A full model ID
+is a provider ID followed by `/` and one or more `/`-separated model segments.
+Each segment must match `[A-Za-z0-9._-]+`; empty segments are invalid.
+Provider IDs and full model IDs match exactly:
+`other` blocks all its models, while `demo/beta` does not block `demo/beta-plus`.
+The rules apply to inherited values too, not to Thinking levels. A missing file
+means no restrictions only when absence can be verified. Invalid JSON, missing,
+extra or repeated keys, wrong versions, unreadable files, broken links, targets
+outside the shared root and special files block launches. Repair the file or
+restore access, then retry. The core never writes rules or reuses a previous
+permission. No migration is required.
+
+A preview keeps known values and sources. Open details for the reason and fix.
+Unverified trust, missing evidence for the actual Pi version, profile, target or
+flags, and unknown or unavailable models stop the launch even without rules.
+Restore access and retry, or explicitly choose another model. Choose one of the
+listed Thinking levels if incompatible; there is no automatic downgrade.
+
+The offline example covers new Pi 1.10.0 sessions without extensions, using
+synthetic availability and exact `enabledModels` entries. For example,
+`demo/beta:high` can yield `high` when inherited but `low` with an explicit
+`--model demo/beta`. An automatic selection without a saved model is distinct
+from replacing a missing saved model. RPC `get_state` is an independent check,
+not the source of permission. The harness refuses custom `thinkingLevelMap`
+data and inexact model lists rather than guessing. After Pi exits successfully,
+the adapter simulates a failed first request for the observed model. It reports
+the failure once without retry or fallback. This is not a request inside Pi;
+no real provider is contacted. The example does not verify live credentials,
+resumed sessions or atomicity between the check and Pi reading its settings.
 
 ## Protocol 1
 

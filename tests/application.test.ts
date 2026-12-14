@@ -4,6 +4,7 @@ import {
 	type Facts,
 	type Input,
 } from "../src/application/index.js";
+import { mockFacts } from "./facts.js";
 import sample from "./fixtures/architect.json" with { type: "json" };
 
 const input: Input = { ...sample, protocolVersion: 1 };
@@ -26,6 +27,8 @@ const actions = {
 	thinking: { action: "send", value: "high" },
 };
 const context = {
+	profile: "/profile",
+	attempt: expect.any(Symbol),
 	project: "example",
 	cwd: "/example",
 	role: "architect",
@@ -40,10 +43,10 @@ const version = {
 test("current and proposed previews do not authorize a later attempt", async () => {
 	const facts = vi
 		.fn<Facts>()
-		.mockResolvedValueOnce(pair)
-		.mockResolvedValueOnce({ model: "demo/beta", thinking: "off" })
+		.mockImplementationOnce(mockFacts(pair))
+		.mockImplementationOnce(mockFacts({ model: "demo/beta", thinking: "off" }))
 		.mockResolvedValue(null);
-	const api = createOperations("0.1.0", facts);
+	const api = createOperations("0.1.0", facts, ports());
 	const draft = { project: { roles: { architect: { thinking: "off" } } } };
 	const result = await api.preview({ ...input, draft });
 	expect(result).toEqual({
@@ -73,11 +76,13 @@ test("a paused check and its response share a single snapshot, the next call is 
 	const wait = Promise.withResolvers<typeof pair>();
 	const facts = vi
 		.fn<Facts>()
-		.mockReturnValueOnce(wait.promise)
-		.mockResolvedValue({ model: "demo/beta", thinking: "off" });
-	const api = createOperations("0.1.0", facts);
+		.mockImplementationOnce(async (...args) =>
+			mockFacts(await wait.promise)(...args),
+		)
+		.mockImplementation(mockFacts({ model: "demo/beta", thinking: "off" }));
+	const api = createOperations("0.1.0", facts, ports());
 	const pending = api.resolveLaunch(source);
-	expect(facts).toHaveBeenCalledWith(actions, context);
+	await vi.waitFor(() => expect(facts).toHaveBeenCalledWith(actions, context));
 	source.assignments.project.groups.strong.model = "demo/beta";
 	source.assignments.project.roles.architect.thinking = "off";
 	source.catalog.architect = "weak";
@@ -105,17 +110,20 @@ test.each([
 ])("cannot substitute or authorize unproven facts %j", async (evidence) => {
 	const result = await createOperations(
 		"0.1.0",
-		async () => evidence,
+		evidence ? mockFacts(evidence) : async () => null,
+		ports(),
 	).resolveLaunch(input);
 	expect(result).toMatchObject({ kind: "denied", ...fields });
 	expect(result).not.toHaveProperty("actions");
 });
 test.each([
 	{ model: "missing-provider", thinking: "high" },
+	{ model: "demo//alpha", thinking: "high" },
+	{ model: "demo/alpha/", thinking: "high" },
 	{ model: "demo/alpha", thinking: "invalid" },
 ])("malformed proof %j cannot authorize omitted fields", async (evidence) => {
-	const facts = vi.fn<Facts>().mockResolvedValue(evidence);
-	const answer = await createOperations("0.1.0", facts).resolveLaunch({
+	const facts = vi.fn(mockFacts(evidence));
+	const answer = await createOperations("0.1.0", facts, ports()).resolveLaunch({
 		...input,
 		assignments: {},
 	});
@@ -133,16 +141,20 @@ test.each([
 	expect(answer).not.toHaveProperty("actions");
 });
 test("failed checks are not launch parameters or diagnostic leaks", async () => {
-	const api = createOperations("0.1.0", async () => {
-		throw Error("private");
-	});
+	const api = createOperations(
+		"0.1.0",
+		async () => {
+			throw Error("private");
+		},
+		ports(),
+	);
 	const answer = await api.resolveLaunch(input);
 	expect(answer.kind).toBe("denied");
 	expect(JSON.stringify(answer)).not.toContain("private");
 });
 
 test("non-copyable inputs fail closed", async () => {
-	const api = createOperations("0.1.0", async () => pair);
+	const api = createOperations("0.1.0", mockFacts(pair), ports());
 	expect((await api.resolveLaunch({ ...input, cwd: () => "" })).kind).toBe(
 		"denied",
 	);
@@ -152,10 +164,15 @@ test("draft and current fields are copied before preview pauses", async () => {
 	const draft = {
 		personal: { roles: { architect: { model: "demo/beta", thinking: "off" } } },
 	};
-	const api = createOperations("0.1.0", async ({ model, thinking }) => ({
-		model: model.action === "send" ? model.value : "demo/alpha",
-		thinking: thinking.action === "send" ? thinking.value : "high",
-	}));
+	const api = createOperations(
+		"0.1.0",
+		async (a, t) =>
+			mockFacts({
+				model: a.model.action === "send" ? a.model.value : "demo/alpha",
+				thinking: a.thinking.action === "send" ? a.thinking.value : "high",
+			})(a, t),
+		ports(),
+	);
 	const pending = api.preview({ ...input, draft });
 	draft.personal.roles.architect.model = "demo/alpha";
 	expect(await pending).toMatchObject({
@@ -166,7 +183,7 @@ test("draft and current fields are copied before preview pauses", async () => {
 
 test("ungrouped role does not invent a Pi value and preview explains missing proof", async () => {
 	const raw = { ...input, catalog: { architect: null } };
-	const api = createOperations("0.1.0");
+	const api = createOperations("0.1.0", undefined, ports());
 	const result = await api.preview(raw);
 	expect(result).toMatchObject({
 		kind: "preview",
@@ -189,6 +206,7 @@ const discovery = {
 	assignments: input.assignments,
 } as const;
 const project = {
+	profile: "/profile",
 	project: "digest",
 	taskRoot: "/task",
 	sharedRoot: "/main",
@@ -196,6 +214,14 @@ const project = {
 	personalFile: "/profile/settings",
 };
 const ports = () => ({
+	readRules: vi.fn(
+		async (
+			_root: string,
+		): Promise<{ deniedModels: string[]; deniedProviders: string[] }> => ({
+			deniedModels: [],
+			deniedProviders: [],
+		}),
+	),
 	findProject: vi.fn(async () => project),
 	readCatalog: vi.fn(async () => ({
 		entries: [
@@ -257,7 +283,7 @@ test("list describes the entire snapshot with group defaults independent of role
 });
 test("each attempt reloads the catalog, refuses conflicts before verification and preserves the actual cwd", async () => {
 	const source = ports();
-	const facts = vi.fn<Facts>().mockResolvedValue(pair);
+	const facts = vi.fn(mockFacts(pair));
 	const api = createOperations("0.1.0", facts, source);
 	const request = { ...discovery, role: "architect" };
 	expect(await api.preview(request)).toMatchObject({
@@ -363,10 +389,12 @@ test("an unavailable catalog or project is not an empty list and does not expose
 });
 
 test("an inherited header uses the group pair, not the exceptions or their sources", async () => {
-	const facts = vi.fn<Facts>(async ({ model, thinking }) => ({
-		model: model.action === "send" ? model.value : "demo/alpha",
-		thinking: thinking.action === "send" ? thinking.value : "low",
-	}));
+	const facts = vi.fn<Facts>(async (a, t) =>
+		mockFacts({
+			model: a.model.action === "send" ? a.model.value : "demo/alpha",
+			thinking: a.thinking.action === "send" ? a.thinking.value : "low",
+		})(a, t),
+	);
 	const assignments = {
 		project: {
 			groups: { strong: { model: "pi" } },
@@ -397,4 +425,177 @@ test("an inherited header uses the group pair, not the exceptions or their sourc
 		],
 	});
 	expect(list).not.toHaveProperty("actions");
+});
+
+test("explicit catalog still verifies cwd and rereads shared rules on every attempt", async () => {
+	const source = ports();
+	const api = createOperations("0.1.0", mockFacts(pair), source);
+	const raw = { ...input, project: "/not/a/root", assignments: {} };
+	const inherited = {
+		model: { value: pair.model, source: "unset" },
+		thinking: { value: "high", source: "unset" },
+	};
+	expect(await api.resolveLaunch(raw)).toMatchObject({
+		kind: "allowed",
+		...inherited,
+	});
+	source.readRules.mockRejectedValueOnce(Error("private"));
+	const failed = await api.resolveLaunch(raw);
+	expect(failed).toMatchObject({
+		kind: "denied",
+		...inherited,
+		reason: expect.stringContaining(".pi/agent-models.rules.json"),
+	});
+	expect(failed).not.toHaveProperty("actions");
+	expect(JSON.stringify(failed)).not.toContain("private");
+	source.readRules.mockResolvedValueOnce({
+		deniedModels: [pair.model],
+		deniedProviders: [],
+	});
+	expect(await api.preview(raw)).toMatchObject({
+		kind: "preview",
+		current: { ...inherited, reason: expect.stringContaining("Model denied") },
+	});
+	expect(await api.resolveLaunch(raw)).toMatchObject({
+		kind: "allowed",
+		...inherited,
+	});
+	expect(source.readCatalog).not.toHaveBeenCalled();
+	expect(source.findProject.mock.calls).toEqual(
+		Array(4).fill([{ cwd: input.cwd, suppliedCatalog: true }]),
+	);
+	expect(source.readRules.mock.calls).toEqual(Array(4).fill(["/main"]));
+	const missing = createOperations("0.1.0", mockFacts(pair), {
+		...source,
+		findProject: async () => ({ error: "project" }),
+	});
+	expect(await missing.resolveLaunch(input)).toMatchObject({
+		kind: "denied",
+		...fields,
+		reason: "Project root not verified",
+	});
+	expect(await missing.preview(input)).toMatchObject({
+		kind: "preview",
+		current: { ...fields, reason: "Project root not verified" },
+	});
+});
+test.each([
+	"piVersion",
+	"profile mutated in place",
+	"action mutated in place",
+	"trust",
+	"profile",
+	"project",
+	"role",
+	"session",
+	"user",
+	"cwd",
+	"model",
+	"thinking",
+	"value",
+	"attempt",
+])("success cannot authenticate a different %s", async (key) => {
+	const good = mockFacts(pair);
+	const facts = vi.fn(good);
+	const api = createOperations("0.1.0", facts, ports());
+	expect((await api.resolveLaunch(input)).kind).toBe("allowed");
+	const previous = await facts.mock.results[0]?.value;
+	if (!previous) throw Error();
+	facts.mockImplementationOnce(async (...args) => {
+		const proof = await good(...args);
+		if (!proof) throw Error();
+		switch (key) {
+			case "piVersion":
+				return { ...proof, piVersion: "1.10.1" };
+			case "trust":
+				return { ...proof, trusted: false };
+			case "profile mutated in place":
+				proof.target.profile = "/another-profile";
+				return proof;
+			case "action mutated in place":
+				proof.actions.model.action = "omit";
+				return proof;
+			case "attempt":
+				return previous;
+			case "model":
+			case "thinking":
+				return {
+					...proof,
+					actions: { ...proof.actions, [key]: { action: "omit" } },
+				};
+			case "value":
+				return {
+					...proof,
+					actions: {
+						...proof.actions,
+						model: { action: "send", value: "demo/beta" },
+					},
+				};
+			default:
+				return { ...proof, target: { ...proof.target, [key]: "other" } };
+		}
+	});
+	const answer = await api.resolveLaunch(input);
+	expect(answer).toMatchObject({ kind: "denied", ...fields });
+	expect(answer).not.toHaveProperty("actions");
+	expect((await api.resolveLaunch(input)).kind).toBe("allowed");
+});
+
+test("a matching level mixed with an invalid level cannot prove compatibility", async () => {
+	const facts = mockFacts(pair);
+	const api = createOperations(
+		"0.1.0",
+		async (...args) => {
+			const proof = await facts(...args);
+			if (!proof) throw Error();
+			return { ...proof, supported: [pair.thinking, "invalid"] };
+		},
+		ports(),
+	);
+	const result = await api.resolveLaunch(input);
+	expect(result).toMatchObject({
+		kind: "denied",
+		...fields,
+		reason: "Unverified child pair",
+	});
+	expect(result).not.toHaveProperty("actions");
+});
+
+test("an omission cannot be proven by sending the expected value or extra arguments", async () => {
+	const raw = { ...input, assignments: {} };
+	for (const field of ["model", "thinking"] as const) {
+		for (const action of [
+			{ action: "send", value: pair[field] },
+			{ action: "omit", value: pair[field] },
+			{ action: "omit", extra: true },
+		]) {
+			const api = createOperations(
+				"0.1.0",
+				async (actions, target) => {
+					const proof = await mockFacts(pair)(actions, target);
+					if (!proof) throw Error();
+					return { ...proof, actions: { ...actions, [field]: action } };
+				},
+				ports(),
+			);
+			const result = await api.resolveLaunch(raw);
+			expect(result).toMatchObject({
+				kind: "denied",
+				model: { value: null },
+				thinking: { value: null },
+			});
+			expect(result).not.toHaveProperty("actions");
+		}
+	}
+});
+
+test("a missing project port cannot be replaced with a catalog and a matching pair", async () => {
+	const facts = vi.fn(mockFacts(pair));
+	const result = await createOperations("0.1.0", facts).resolveLaunch(input);
+	expect(result).toMatchObject({
+		kind: "denied",
+		...fields,
+		reason: "Project root not verified",
+	});
+	expect(facts).not.toHaveBeenCalled();
 });
