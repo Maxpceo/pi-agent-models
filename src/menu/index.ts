@@ -1,49 +1,245 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { Fields, Input, Operations } from "../application/index.js";
+import type {
+	Description,
+	DiscoveryInput,
+	Fields,
+	Group,
+	Input,
+	ListInput,
+	Operations,
+} from "../application/index.js";
 import en from "./en.js";
 import ru from "./ru.js";
-export function bindMenu(operations: Operations) {
-	return async (input: Input, language: "ru" | "en") => {
-		const t = language === "ru" ? ru : en;
-		const group = input?.catalog?.[input.role];
-		const response = await operations.preview(input);
-		function field(label: string, f: Fields["model"]) {
-			const owner = f.source.startsWith("group") ? group : t.role;
-			const source =
-				f.scope === null
-					? t.unset
-					: `${t[f.scope]} · ${owner}${f.source.endsWith("-pi") ? " · Pi" : ""}`;
-			return [`${label}: ${f.value ?? t.unknown}`, `  ${source}`];
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+function wrap(line: string, width: number) {
+	const lines: string[] = [];
+	let text = "",
+		used = 0;
+	for (const { segment } of graphemes.segment(line.replace(/\p{Cc}/gu, "?"))) {
+		// Pi is not a runtime dependency. Reserve two cells outside known narrow text.
+		const cells = /^[ -~\u00a0-\u04ff›↑↓◆…]$/u.test(segment)
+			? 1
+			: /^\p{RGI_Emoji}$/v.test(segment)
+				? 2
+				: 2 * [...segment].length;
+		if (used + cells > width && text) {
+			lines.push(text);
+			text = "";
+			used = 0;
 		}
-		function component(redraw: () => void, close: () => void) {
-			let details = false;
-			return {
-				render(width: number) {
-					const lines =
-						response.kind === "denied"
-							? [t.invalid, t.back]
-							: [
-									details ? `${t.card}: ${response.role}` : t.title,
-									...(details ? [] : [`› ${response.role}`]),
-									...field(t.model, response.current.model),
-									...field("Thinking", response.current.thinking),
-									...(response.current.reason ? [t.unverified] : []),
-									details ? t.back : t.close,
-								];
-					return lines.flatMap(
-						(line) =>
-							line
-								.replace(/\p{Cc}/gu, "?")
-								.match(new RegExp(`.{1,${Math.max(width, 1)}}`, "gu")) ?? [],
+		text += cells > width ? "?" : segment;
+		used += cells;
+	}
+	return [...lines, text];
+}
+
+function filter(groups: Group[], query: string) {
+	const parts = query.toLowerCase().split(/[\s._/-]+/u);
+	return groups.flatMap((group) => {
+		const found = group.roles.filter(({ role }) =>
+			parts.every((part) => role.toLowerCase().includes(part)),
+		);
+		return found.map((item) => ({ ...item, group, found: found.length }));
+	});
+}
+export function bindMenu(operations: Operations) {
+	return async (
+		input: Input | DiscoveryInput | ListInput,
+		language: "ru" | "en",
+	) => {
+		const t = language === "ru" ? ru : en;
+		const warnings: Record<string, string> = {
+			"Invalid model": t.invalidModel,
+			"Invalid Thinking": t.invalidThinking,
+			"Child verification failed": t.verificationFailed,
+		};
+		const { response, group } =
+			input && typeof input === "object" && "role" in input
+				? await operations.selected(input)
+				: { response: await operations.list(input), group: null };
+		function values(
+			fields: Description,
+			name: string | null,
+			header: Fields | null = null,
+			compactWidth?: number,
+		) {
+			function field(label: string, key: keyof Fields) {
+				const f = fields[key];
+				const owner = f.source.startsWith("group")
+					? `${t.group}: ${name}`
+					: t.role;
+				const source =
+					f.scope === null
+						? t.unset
+						: `${t[f.scope]} · ${owner}${f.source.endsWith("-pi") ? " · Pi" : ""}`;
+				const base = header?.[key].value;
+				const mark = base && f.value && f.value !== base ? " ◆" : "";
+				let text = `${label}: ${f.value ?? t.unknown}`;
+				if (compactWidth && wrap(text + mark, compactWidth).length > 1) {
+					const [prefix] = wrap(text, compactWidth - mark.length - 1);
+					text = `${prefix}…`;
+				}
+				return [text + mark, `  ${source}`];
+			}
+			return [
+				...field(t.model, "model"),
+				...field("Thinking", "thinking"),
+				...(fields.reason ? [warnings[fields.reason] ?? t.unverified] : []),
+			];
+		}
+		function component(
+			redraw: () => void,
+			close: () => void,
+			height?: () => number,
+		) {
+			let details = false,
+				query = "",
+				cursor = 0;
+			let rows = filter(response.kind === "list" ? response.groups : [], query);
+			function render(width: number) {
+				const limit = height?.() ?? Infinity;
+				const lines = (...labels: string[]) =>
+					labels.flatMap((label) => wrap(label, width));
+				const clip = (body: string[], count: number) => {
+					if (count <= 0) return [];
+					if (body.length <= count) return body;
+					return [...body.slice(0, count - 1), "…"];
+				};
+				if (response.kind === "denied") {
+					const messages: Record<string, string> = {
+						"Catalog read failed": t.catalogError,
+						"Main worktree not verified": t.mainError,
+						"Git discovery failed": t.gitError,
+						"Project root not verified": t.projectError,
+						"Ambiguous launch name": `${t.conflict}: ${response.role}`,
+						"Unknown launch name": t.unknownRole,
+					};
+					return lines(messages[response.reason] ?? t.invalid, t.dismiss).slice(
+						0,
+						limit,
 					);
-				},
+				}
+				const item = response.kind === "preview" ? response : rows[cursor];
+				if (item && (details || response.kind === "preview")) {
+					const card = (compactWidth?: number) =>
+						lines(
+							details ? `${t.card}: ${item.role}` : t.title,
+							...(details ? [] : [`› ${item.role}`]),
+							...values(
+								item.current,
+								"group" in item ? item.group.name : group,
+								null,
+								compactWidth,
+							),
+							details ? t.back : t.close,
+						);
+					const full = card();
+					return full.length <= limit ? full : card(width).slice(0, limit);
+				}
+				if (response.kind !== "list") return [];
+				const diagnostics = lines(
+					...response.conflicts.map((id) => `${t.conflict}: ${id}`),
+					...response.malformed.map((file) => `${t.malformed}: ${file}`),
+				);
+				const title = lines(t.title);
+				const search = lines(`${t.filter}: ${query}`, t.reset, t.difference);
+				const selected = rows[cursor];
+				if (!selected) {
+					const state = response.groups.length
+						? lines(t.noMatch, t.dismiss)
+						: lines(t.empty, t.hint, t.dismiss);
+					const intro = response.groups.length ? [...title, ...search] : title;
+					return [
+						...clip([...intro, ...diagnostics], limit - state.length),
+						...state,
+					].slice(0, limit);
+				}
+				function entry(
+					row: (typeof rows)[number],
+					selected: boolean,
+					compactWidth?: number,
+				) {
+					const { name, header, roles } = row.group;
+					const count = query ? `${row.found} / ${roles.length}` : roles.length;
+					return {
+						heading: lines(
+							`${name ?? t.ungrouped} · ${count}`,
+							...(header ? values(header, name, null, compactWidth) : []),
+						),
+						body: lines(
+							`${selected ? "›" : " "} ${row.role}`,
+							...values(row.current, name, header, compactWidth),
+						),
+					};
+				}
+				const footer = lines(t.navigate);
+				const room = limit - footer.length;
+				let { heading, body } = entry(selected, true);
+				// Keep the full values unless they displace the selection, navigation or first notice.
+				if (heading.length + body.length > room - (diagnostics.length ? 1 : 0))
+					({ heading, body } = entry(selected, true, width));
+				const available = room - heading.length - body.length;
+				if (available < 0) {
+					const head = heading.slice(
+						0,
+						Math.min(heading.length, Math.floor(limit / 2)),
+					);
+					return [...head, ...body].slice(0, limit);
+				}
+				const notices = diagnostics.slice(
+					0,
+					available > title.length ? available - title.length : available,
+				);
+				const intro = [...title, ...search].slice(
+					0,
+					available - notices.length,
+				);
+				const capacity = room - intro.length - notices.length;
+				const page: string[] = [];
+				for (const [i, row] of rows.entries()) {
+					const section = i === cursor ? { heading, body } : entry(row, false);
+					const showHeader = rows[i - 1]?.group !== row.group;
+					if (
+						page.length +
+							section.body.length +
+							(showHeader ? section.heading.length : 0) >
+						capacity
+					) {
+						if (i > cursor) break;
+						page.length = 0;
+					}
+					if (!page.length || showHeader) page.push(...section.heading);
+					page.push(...section.body);
+				}
+				return [...intro, ...notices, ...page, ...footer];
+			}
+			return {
+				render,
 				handleInput(key: string) {
 					if (key === "\x1b" && !details) return close();
 					if (response.kind === "denied") return;
-					if (key === "\r" || key === "\x1b") {
-						details = key === "\r";
-						redraw();
-					}
+					if (key === "\x1b") details = false;
+					else if (
+						key === "\r" &&
+						(response.kind === "preview" || rows[cursor])
+					)
+						details = true;
+					else if (!details && response.kind === "list") {
+						if (key === "\x1b[A") cursor = Math.max(0, cursor - 1);
+						else if (key === "\x1b[B")
+							cursor = Math.max(0, Math.min(rows.length - 1, cursor + 1));
+						else {
+							if (key === "\x15") query = "";
+							else if (key === "\x7f" || key === "\b")
+								query = [...query].slice(0, -1).join("");
+							else if (!/\p{Cc}/u.test(key)) query += key;
+							else return;
+							cursor = 0;
+							rows = filter(response.groups, query);
+						}
+					} else return;
+					redraw();
 				},
 				invalidate() {},
 			};
@@ -51,16 +247,19 @@ export function bindMenu(operations: Operations) {
 		return { response, component };
 	};
 }
-
 export function registerMenu(
 	pi: Pick<ExtensionAPI, "registerCommand">,
-	open: () => ReturnType<ReturnType<typeof bindMenu>>,
+	open: (cwd: string) => ReturnType<ReturnType<typeof bindMenu>>,
 ) {
 	pi.registerCommand("agent-models", {
 		async handler(_args, ctx) {
-			const { component } = await open();
+			const { component } = await open(ctx.cwd);
 			await ctx.ui.custom<void>((tui, _theme, _keys, done) =>
-				component(() => tui.requestRender(), done),
+				component(
+					() => tui.requestRender(),
+					done,
+					() => tui.terminal?.rows ?? Infinity,
+				),
 			);
 		},
 	});

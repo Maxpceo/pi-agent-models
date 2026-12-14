@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { type Assignments, select } from "../src/domain/index.js";
+import { type Assignments, buildCatalog, select } from "../src/domain/index.js";
 import sample from "./fixtures/architect.json" with { type: "json" };
 
 const pick = (assignments: Assignments, group: string | null = "strong") =>
@@ -68,4 +68,48 @@ test("same value still changes source", () => {
 			personal: { roles: { architect: { model: "demo/alpha" } } },
 		}).model,
 	).toEqual({ ...group, scope: "personal", source: "role" });
+});
+
+test("catalog retains declared names, never the first or last duplicate", () => {
+	const entries = [
+		{ name: "architect", group: "strong" },
+		{ name: "architect", group: null },
+		{ name: "review", group: "strong" },
+		{ name: "review", group: "strong" },
+		{ name: "review", group: "other" },
+		{ name: "__proto__", group: null },
+		{ name: "other", group: "strong" },
+	];
+	for (const order of [entries, entries.toReversed()]) {
+		const { members, conflicts } = buildCatalog(order);
+		expect(members).toEqual(
+			new Map([
+				["__proto__", null],
+				["other", "strong"],
+			]),
+		);
+		expect(conflicts).toEqual(new Set(["architect", "review"]));
+	}
+	expect(buildCatalog([]).members.size).toBe(0);
+});
+test("group selection ignores every role, including one named like the group", () => {
+	expect(
+		select(
+			{
+				project,
+				personal: {
+					roles: {
+						null: { thinking: "high" },
+						strong: { model: "demo/beta" },
+						architect: { thinking: "high" },
+					},
+				},
+			},
+			null,
+			"strong",
+		),
+	).toEqual({
+		model: group,
+		thinking: { ...role, value: "low", source: "group" },
+	});
 });

@@ -5,6 +5,16 @@ import { join, resolve } from "node:path";
 import { expect, test } from "vitest";
 
 test.each([
+	['import "yaml";', "", "infrastructure", "catalog.ts"],
+	['import "yaml";', "external dependency yaml", "infrastructure"],
+	['import "yaml";', "external dependency yaml", "domain", "catalog.ts"],
+	['export * from "yaml";', "external dependency yaml", "menu"],
+	[
+		'import "other";',
+		"external dependency other",
+		"infrastructure",
+		"catalog.ts",
+	],
 	["const process = {env: 1}; export const ok = process.env;", ""],
 	['import "node:fs";', "builtin node:fs"],
 	['export const fs = import("node:fs");', "builtin node:fs"],
@@ -28,7 +38,7 @@ test.each([
 	['export * from "#app";', "forbidden domain -> application"],
 	['export * from "./inside";', "cycle"],
 	["export const ok=1;", "internal bypass"],
-])("boundary: %s", (body, reason, layer = "domain") => {
+])("boundary: %s", (body, reason, layer = "domain", file = "index.ts") => {
 	const cwd = mkdtempSync(join(tmpdir(), "boundary-"));
 	try {
 		for (const name of ["domain", "application", layer])
@@ -47,7 +57,7 @@ test.each([
 		);
 		if (layer !== "domain")
 			writeFileSync(join(cwd, "src/domain/index.ts"), "export {};");
-		writeFileSync(join(cwd, "src", layer, "index.ts"), body);
+		writeFileSync(join(cwd, "src", layer, file), body);
 		writeFileSync(join(cwd, "src/domain/inside.ts"), 'import "./index";');
 		writeFileSync(
 			join(cwd, "src/application/index.ts"),

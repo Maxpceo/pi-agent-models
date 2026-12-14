@@ -1,13 +1,27 @@
 import { spawnSync } from "node:child_process";
+import {
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
-import type { Component } from "@earendil-works/pi-tui";
+import { type Component, visibleWidth } from "@earendil-works/pi-tui";
 import { expect, test, vi } from "vitest";
 import manifest from "../package.json" with { type: "json" };
-import { type Input, preview, resolveLaunch } from "../src/startup/index.js";
+import {
+	type DiscoveryInput,
+	type Input,
+	preview,
+	resolveLaunch,
+} from "../src/startup/index.js";
 import { registerMenu, wire } from "../src/startup/wire.js";
 import sample from "./fixtures/architect.json" with { type: "json" };
 
@@ -106,6 +120,29 @@ test("normal package and executable cannot authorize even the valid example", as
 		expect(child.status).toBe(command === "preview" ? 0 : 1);
 		expect(JSON.parse(child.stdout)).toEqual(response);
 		expect(Boolean(child.stderr)).toBe(command !== "preview");
+	}
+});
+test("without discovery, project and catalog are both required by TS and the executable", async () => {
+	const { project, catalog, ...base } = input;
+	for (const raw of [base, { ...base, project }, { ...base, catalog }]) {
+		for (const [command, operation] of [
+			["preview", preview],
+			["resolve-launch", resolveLaunch],
+		] as const) {
+			const answer = await operation(raw as Input);
+			expect(answer).toMatchObject({
+				kind: "denied",
+				reason: "Invalid request",
+			});
+			expect(answer).not.toHaveProperty("actions");
+			const child = spawnSync(
+				process.execPath,
+				[manifest.bin["pi-agent-models"], command],
+				{ input: JSON.stringify(raw), encoding: "utf8" },
+			);
+			expect(child.status).toBe(1);
+			expect(child.stdout).toBe(`${JSON.stringify(answer)}\n`);
+		}
 	}
 });
 test("invalid inputs never authorize or fall back", async () => {
@@ -212,7 +249,10 @@ test.each(["ru", "en"] as const)(
 				`${personal} · ${role}`,
 			],
 			[{ project: shared }, `${project} · ${role}`],
-			[input.assignments, `${project} · strong`],
+			[
+				input.assignments,
+				`${project} · ${lang === "ru" ? "Группа" : "Group"}: strong`,
+			],
 		] as const) {
 			const menu = await example.menu({ ...input, assignments }, lang);
 			const close = vi.fn(),
@@ -374,4 +414,510 @@ test("malformed catalog or assignments never opens an executable fallback", asyn
 			"Invalid request",
 		);
 	}
+});
+
+test("discovery via menu, package and executable uses declared membership and reports ambiguity in either order", async () => {
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "contracts-")));
+	try {
+		vi.stubEnv("HOME", home);
+		vi.stubEnv("PI_CODING_AGENT_DIR", join(home, "profile"));
+		const cwd = join(home, "project/sub"),
+			dir = join(home, "project/.pi/agents");
+		mkdirSync(dir, { recursive: true });
+		mkdirSync(cwd);
+		const data: DiscoveryInput = {
+			protocolVersion: 1,
+			discovery: true,
+			cwd,
+			session: "sample",
+			user: "demo",
+			role: "architect",
+			assignments: {
+				project: {
+					...sample.assignments.project,
+					roles: {
+						...sample.assignments.project.roles,
+						stale: { thinking: "high" },
+					},
+				},
+			},
+		};
+		const { role, ...list } = data;
+		const executable = (
+			command: string,
+			request: DiscoveryInput,
+			expected: unknown,
+		) => {
+			const child = spawnSync(
+				process.execPath,
+				[resolve(manifest.bin["pi-agent-models"]), command],
+				{
+					cwd,
+					input: JSON.stringify(request),
+					encoding: "utf8",
+					env: {
+						HOME: home,
+						PI_CODING_AGENT_DIR: join(home, "profile"),
+						PATH: process.env.PATH,
+					},
+				},
+			);
+			expect(child.stdout).toBe(`${JSON.stringify(expected)}\n`);
+			return child.status;
+		};
+		const file = (name: string, group: string) =>
+			writeFileSync(
+				join(dir, name),
+				`---\nname: architect\ndescription: example\ngroup: ${group}\n---`,
+			);
+		file("helper.md", "strong");
+		writeFileSync(join(dir, "broken.md"), "no frontmatter");
+		const view = await wire().menu(list, "en");
+		const summary = await preview(data);
+		expect(summary).toMatchObject({ kind: "preview", role, current: fields });
+		expect((await wire().menu(data, "en")).response).toEqual(summary);
+		expect(view.response).toMatchObject({
+			kind: "list",
+			malformed: ["broken.md"],
+			groups: [{ roles: [{ role, current: fields }] }],
+		});
+		for (const lang of ["ru", "en"] as const) {
+			const screen = (await wire().menu(list, lang)).component(
+				vi.fn(),
+				vi.fn(),
+				() => 30,
+			);
+			const lines = screen.render(38);
+			expect(lines).toContain(
+				`${lang === "ru" ? "Ошибка описания" : "Invalid description"}: broken.md`,
+			);
+			expect(lines).toContain("› architect");
+			const warning =
+				lang === "ru" ? "Запуск не подтверждён" : "Launch not verified";
+			expect.soft(lines.filter((line) => line === warning)).toHaveLength(2);
+			screen.handleInput("\r");
+			expect(screen.render(38)).toContain(warning);
+		}
+		for (let i = 0; i < 20; i++)
+			writeFileSync(join(dir, `invalid-${i}-${"x".repeat(60)}.md`), "bad");
+		const crowded = (await wire().menu(list, "en"))
+			.component(vi.fn(), vi.fn(), () => 20)
+			.render(38);
+		expect(crowded.length).toBeLessThanOrEqual(20);
+		expect(crowded).toContain("strong · 1");
+		expect(crowded).toContain("› architect");
+		expect(crowded.join(" ")).toContain("Invalid description");
+		expect(crowded).toContain("Agents · Next launch");
+		expect(executable("preview", data, summary)).toBe(0);
+		const draft = {
+			...data,
+			draft: {
+				personal: {
+					groups: { strong: { model: "demo/beta" } },
+					roles: { architect: { thinking: "off" } },
+				},
+			},
+		};
+		const comparison = await preview(draft);
+		expect(comparison).toMatchObject({
+			kind: "preview",
+			role,
+			current: fields,
+			proposed: {
+				model: {
+					scope: "personal",
+					source: "group",
+					value: "demo/beta",
+					preset: null,
+				},
+				thinking: {
+					scope: "personal",
+					source: "role",
+					value: "off",
+					preset: null,
+				},
+			},
+		});
+		expect(executable("preview", draft, comparison)).toBe(0);
+		for (const unknown of ["helper", "stale"])
+			expect(await resolveLaunch({ ...data, role: unknown })).toMatchObject({
+				kind: "denied",
+				reason: "Unknown launch name",
+			});
+		const facts = vi.fn(async () => pair);
+		const bound = wire(facts);
+		for (const [a, b] of [
+			["strong", "other"],
+			["other", "strong"],
+			["strong", "strong"],
+		] as const) {
+			file("helper.md", a);
+			file("second.md", b);
+			const answer = await bound.api.resolveLaunch(data);
+			expect(answer).toMatchObject({
+				kind: "denied",
+				reason: "Ambiguous launch name",
+				role,
+			});
+			expect(answer).not.toHaveProperty("actions");
+			expect((await bound.menu(list, "en")).response).toMatchObject({
+				groups: [],
+				conflicts: [role],
+			});
+			expect((await bound.menu(data, "en")).response).toEqual(answer);
+			expect(await resolveLaunch(data)).toEqual(answer);
+			expect(executable("resolve-launch", data, answer)).toBe(1);
+		}
+		expect(facts).not.toHaveBeenCalled();
+		writeFileSync(
+			join(dir, "review.md"),
+			"---\nname: review\ndescription: valid\ngroup: strong\n---",
+		);
+		for (const lang of ["ru", "en"] as const) {
+			const lines = (await wire().menu(list, lang))
+				.component(vi.fn(), vi.fn(), () => 17)
+				.render(38);
+			expect(lines.length).toBeLessThanOrEqual(17);
+			expect
+				.soft(lines)
+				.toContain(
+					`${lang === "ru" ? "Конфликт имён" : "Name conflict"}: architect`,
+				);
+			expect(lines).toContain("strong · 1");
+			expect(lines).toContain("› review");
+			expect(lines.at(-1)).toContain(
+				lang === "ru" ? "Esc Закрыть" : "Esc Close",
+			);
+		}
+	} finally {
+		vi.unstubAllEnvs();
+		rmSync(home, { force: true, recursive: true });
+	}
+}, 15000);
+
+test.each(["ru", "en"] as const)(
+	"group list, independent differences, selection, filter, reset and loading states in %s",
+	async (lang) => {
+		const ru = lang === "ru";
+		const { role, ...base } = input;
+		const request = {
+			...base,
+			catalog: { solo: null, architect: "strong", "Code-Review": "strong" },
+			assignments: {
+				project: {
+					...sample.assignments.project,
+					roles: {
+						architect: { model: "demo/alpha", thinking: "high" },
+						"Code-Review": { model: "demo/beta", thinking: "low" },
+					},
+				},
+			},
+		};
+		const { menu } = wire();
+		const close = vi.fn();
+		const screen = (await menu(request, lang)).component(vi.fn(), close);
+		const lines = () => screen.render(38);
+		const initial = lines();
+		expect(initial).toContain("strong · 2");
+		expect(initial.at(-1)).toContain(ru ? "Esc Закрыть" : "Esc Close");
+		expect(initial).toContain(ru ? "Без группы · 1" : "Ungrouped · 1");
+		expect(initial.indexOf("strong · 2")).toBeLessThan(
+			initial.indexOf("› architect"),
+		);
+		expect(initial.filter((x) => x.endsWith("◆"))).toEqual([
+			"Thinking: high ◆",
+			`${ru ? "Модель" : "Model"}: demo/beta ◆`,
+		]);
+		screen.handleInput("\x1b[B");
+		screen.handleInput("\r");
+		expect(lines()).toContain(`${ru ? "Агент" : "Agent"}: Code-Review`);
+		screen.handleInput("\x1b");
+		screen.handleInput("\x1b[A");
+		expect(lines()).toEqual(initial);
+		for (const key of "rev co") screen.handleInput(key);
+		expect(lines()).toContain("strong · 1 / 2");
+		expect(lines()).toContain("› Code-Review");
+		expect(lines().join(" ")).not.toContain(role);
+		expect(lines()).toContain(`${ru ? "Модель" : "Model"}: demo/alpha`);
+		screen.handleInput("\r");
+		expect(lines()).toContain(`${ru ? "Агент" : "Agent"}: Code-Review`);
+		screen.handleInput("\x1b");
+		expect(lines()).toContain("strong · 1 / 2");
+		screen.handleInput("z");
+		expect(lines()).toContain(ru ? "Нет совпадений" : "No matches");
+		screen.handleInput("\x7f");
+		expect(lines()).toContain("› Code-Review");
+		screen.handleInput("\x15");
+		expect(lines()).toEqual(initial);
+		screen.handleInput("\x1b");
+		expect(close).toHaveBeenCalledOnce();
+		const empty = await menu({ ...request, catalog: {} }, lang);
+		expect(empty.component(vi.fn(), vi.fn()).render(38)).toContain(
+			ru ? "Агенты не найдены" : "No agents found",
+		);
+	},
+);
+
+test("a broken directory is not an empty catalog, and an explicit map replaces it without reading it", async () => {
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "replace-")));
+	try {
+		vi.stubEnv("HOME", home);
+		vi.stubEnv("PI_CODING_AGENT_DIR", join(home, "profile"));
+		const cwd = join(home, "project");
+		const pi = join(cwd, ".pi");
+		mkdirSync(pi, { recursive: true });
+		writeFileSync(join(pi, "agent-models.json"), "{}");
+		writeFileSync(join(pi, "agents"), "invalid");
+		const list = {
+			discovery: true,
+			cwd,
+			protocolVersion: 1,
+			user: "demo",
+			session: "sample",
+			assignments: {},
+		} as const;
+		const facts = vi.fn(async () => pair);
+		const { menu, api } = wire(facts);
+		for (const lang of ["ru", "en"] as const) {
+			const view = await menu(list, lang);
+			expect(view.response).toMatchObject({
+				kind: "denied",
+				reason: "Catalog read failed",
+			});
+			expect(view.component(vi.fn(), vi.fn()).render(38)).toContain(
+				lang === "ru" ? "Ошибка чтения каталога" : "Catalog read failed",
+			);
+		}
+		expect(facts).not.toHaveBeenCalled();
+		const explicit = { ...list, catalog: { manual: null } };
+		expect((await menu(explicit, "en")).response).toMatchObject({
+			kind: "list",
+			groups: [{ name: null, roles: [{ role: "manual" }] }],
+		});
+		expect(
+			await api.resolveLaunch({ ...explicit, role: "manual" }),
+		).toMatchObject({ kind: "allowed", role: "manual" });
+	} finally {
+		vi.unstubAllEnvs();
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+test.each(["ru", "en"] as const)(
+	"%s distinguishes a group named Role and warns on its own unverified pair",
+	async (lang) => {
+		const { role, ...base } = input;
+		const ru = lang === "ru";
+		const name = ru ? "Роль" : "Role";
+		const warning = ru ? "Запуск не подтверждён" : "Launch not verified";
+		const { menu } = wire(async (_, context) => (context.role ? pair : null));
+		const view = await menu(
+			{
+				...base,
+				catalog: { [role]: name },
+				assignments: {
+					project: {
+						groups: { [name]: { model: pair.model } },
+						roles: { [role]: { thinking: "high" } },
+					},
+				},
+			},
+			lang,
+		);
+		expect(view.response).toMatchObject({
+			groups: [{ header: { reason: "Unverified child pair" } }],
+		});
+		const lines = view.component(vi.fn(), vi.fn()).render(38);
+		expect.soft(lines.indexOf(warning)).toBeGreaterThan(0);
+		expect(lines.indexOf(warning)).toBeLessThan(lines.indexOf("› architect"));
+		expect(lines.slice(lines.indexOf("› architect"))).not.toContain(warning);
+		const scope = ru ? "Проект" : "Project";
+		expect(lines).toContain(`  ${scope} · ${ru ? "Группа" : "Group"}: ${name}`);
+		expect(lines).toContain(`  ${scope} · ${name}`);
+	},
+);
+test.each(["ru", "en"] as const)(
+	"%s preserves an invalid group diagnosis when a role exception is valid",
+	async (lang) => {
+		const { role, ...base } = input;
+		const view = await example.menu(
+			{
+				...base,
+				assignments: {
+					project: {
+						groups: { strong: { model: "bad" } },
+						roles: { [role]: pair },
+					},
+				},
+			},
+			lang,
+		);
+		const lines = view.component(vi.fn(), vi.fn()).render(38);
+		const at = lines.indexOf(`› ${role}`);
+		expect(at).toBeGreaterThan(0);
+		expect(lines[at - 1]).toBe(
+			lang === "ru" ? "Неверная модель" : "Invalid model",
+		);
+		expect(lines.slice(at)).not.toContain(
+			lang === "ru" ? "Запуск не подтверждён" : "Launch not verified",
+		);
+	},
+);
+test("unknown values on either side cannot establish a difference", async () => {
+	const { role, ...base } = input;
+	const view = await wire().menu(
+		{
+			...base,
+			assignments: {
+				project: {
+					groups: { strong: { model: pair.model } },
+					roles: { [role]: { model: "pi", thinking: "high" } },
+				},
+			},
+		},
+		"en",
+	);
+	expect(
+		view
+			.component(vi.fn(), vi.fn())
+			.render(38)
+			.filter((x) => x.endsWith("◆")),
+	).toEqual([]);
+});
+test.each(["ru", "en"] as const)(
+	"top-level Esc closes denied, empty and unmatched %s lists",
+	async (lang) => {
+		const { role, ...base } = input;
+		const hint = lang === "ru" ? "Esc Закрыть" : "Esc Close";
+		for (const request of [
+			{ ...input, role: "missing" },
+			{ ...base, catalog: {} },
+			base,
+		]) {
+			const close = vi.fn();
+			const screen = (await example.menu(request, lang)).component(
+				vi.fn(),
+				close,
+			);
+			screen.handleInput("z");
+			expect(screen.render(38)).toContain(hint);
+			screen.handleInput("\x1b");
+			expect(close).toHaveBeenCalledOnce();
+		}
+	},
+);
+test.each(["設計".repeat(13), "កាា".repeat(15), "🧑‍🎨".repeat(26)])(
+	"38 terminal cells: wide launch name %s wraps without hiding the selection or group",
+	async (wide) => {
+		const { role, ...base } = input;
+		const view = await example.menu(
+			{ ...base, catalog: { [role]: "strong", [wide]: "strong" } },
+			"en",
+		);
+		const screen = view.component(vi.fn(), vi.fn(), () => 17);
+		screen.handleInput("\x1b[B");
+		for (const key of ["", "\r", "\x1b", wide]) {
+			if (key) screen.handleInput(key);
+			const lines = screen.render(38);
+			expect(lines.length).toBeLessThanOrEqual(17);
+			for (const line of lines)
+				expect(visibleWidth(line)).toBeLessThanOrEqual(38);
+			expect(lines.join("")).toContain(
+				`${key === "\r" ? "Agent:" : "›"} ${wide}`,
+			);
+			if (key !== "\r")
+				expect(lines).toContain(key === wide ? "strong · 1 / 2" : "strong · 2");
+		}
+	},
+);
+test.each(["ru", "en"] as const)(
+	"%s retains sources, warnings, Thinking and navigation with a long model",
+	async (lang) => {
+		const { role, ...base } = input;
+		const ru = lang === "ru";
+		const model = `demo/${"x".repeat(295)}`;
+		const view = await wire().menu(
+			{
+				...base,
+				assignments: {
+					project: {
+						groups: { strong: { model, thinking: "low" } },
+						roles: { [role]: { thinking: "high" } },
+					},
+				},
+			},
+			lang,
+		);
+		let height = 17;
+		const screen = view.component(vi.fn(), vi.fn(), () => height);
+		const group = ru
+			? "  Проект · Группа: strong"
+			: "  Project · Group: strong";
+		const owner = ru ? "  Проект · Роль" : "  Project · Role";
+		const warning = ru ? "Запуск не подтверждён" : "Launch not verified";
+		const lines = screen.render(38);
+		expect(lines.length).toBeLessThanOrEqual(height);
+		expect(lines).toContain("strong · 1");
+		expect(lines).toContain(`› ${role}`);
+		expect(lines.filter((line) => line === warning)).toHaveLength(2);
+		expect(lines.filter((line) => line === group)).toHaveLength(3);
+		expect(lines).toContain("Thinking: low");
+		expect(lines).toContain("Thinking: high ◆");
+		expect(lines).toContain(owner);
+		expect(lines.at(-1)).toContain(ru ? "Esc Закрыть" : "Esc Close");
+		expect(lines.join("")).toMatch(/demo\/x+…/);
+		for (const line of lines)
+			expect(visibleWidth(line)).toBeLessThanOrEqual(38);
+		screen.handleInput("\r");
+		for (height of [17, 10]) {
+			const card = screen.render(38);
+			expect(card.length).toBeLessThanOrEqual(height);
+			expect(card).toContain(`${ru ? "Агент" : "Agent"}: ${role}`);
+			expect(card).toContain(group);
+			expect(card).toContain("Thinking: high");
+			expect(card).toContain(owner);
+			expect(card).toContain(warning);
+			expect(card.at(-1)).toBe(ru ? "Esc Назад" : "Esc Back");
+			if (height === 17) expect(card.join("")).toContain(model);
+			else expect(card.join("")).toMatch(/demo\/x+…/);
+			for (const line of card)
+				expect(visibleWidth(line)).toBeLessThanOrEqual(38);
+		}
+	},
+);
+test("a wrapped model cannot displace the heading or selected role on a short terminal", async () => {
+	const { role, ...base } = input;
+	const view = await wire().menu(
+		{
+			...base,
+			assignments: {
+				project: { groups: { strong: { model: `demo/${"x".repeat(300)}` } } },
+			},
+		},
+		"en",
+	);
+	const screen = view.component(vi.fn(), vi.fn(), () => 12);
+	const lines = screen.render(38);
+	expect(lines).toHaveLength(12);
+	expect(lines).toContain("strong · 1");
+	expect(lines).toContain(`› ${role}`);
+});
+test("height-limited navigation keeps the selected launch ID and group header visible", async () => {
+	const { role, ...base } = input;
+	const view = await example.menu(
+		{
+			...base,
+			catalog: { [role]: "strong", second: "strong", third: "strong" },
+		},
+		"en",
+	);
+	const screen = view.component(vi.fn(), vi.fn(), () => 17);
+	expect(screen.render(38)).toContain("› architect");
+	screen.handleInput("\x1b[B");
+	screen.handleInput("\x1b[B");
+	expect(screen.render(38)).toContain("strong · 3");
+	expect(screen.render(38)).toContain("› third");
+	screen.handleInput("\r");
+	expect(screen.render(38)).toContain("Agent: third");
+	screen.handleInput("\x1b");
+	expect(screen.render(38)).toContain("› third");
 });

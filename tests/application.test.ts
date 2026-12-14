@@ -179,3 +179,222 @@ test("ungrouped role does not invent a Pi value and preview explains missing pro
 	});
 	expect(result).not.toHaveProperty("actions");
 });
+
+const discovery = {
+	cwd: input.cwd,
+	user: input.user,
+	session: input.session,
+	protocolVersion: 1,
+	discovery: true,
+	assignments: input.assignments,
+} as const;
+const project = {
+	project: "digest",
+	taskRoot: "/task",
+	sharedRoot: "/main",
+	catalogDir: "/task/roles",
+	personalFile: "/profile/settings",
+};
+const ports = () => ({
+	findProject: vi.fn(async () => project),
+	readCatalog: vi.fn(async () => ({
+		entries: [
+			{ name: "solo", group: null },
+			{ name: "architect", group: "strong" },
+			{ name: "review", group: "strong" },
+		],
+		malformed: ["broken.md"],
+	})),
+});
+test("list describes the entire snapshot with group defaults independent of role exceptions", async () => {
+	const source = ports();
+	const api = createOperations("0.1.0", undefined, source);
+	const assignments = {
+		project: {
+			...sample.assignments.project,
+			roles: {
+				architect: { thinking: "high" },
+				review: { model: "demo/beta" },
+				stale: { model: "demo/missing" },
+			},
+		},
+	};
+	const pending = api.list({ ...discovery, assignments });
+	assignments.project.roles.architect.thinking = "off";
+	const result = await pending;
+	expect(source.findProject).toHaveBeenCalledExactlyOnceWith({
+		cwd: input.cwd,
+	});
+	expect(source.readCatalog).toHaveBeenCalledExactlyOnceWith(
+		project.catalogDir,
+	);
+	expect(result).toMatchObject({
+		kind: "list",
+		malformed: ["broken.md"],
+		conflicts: [],
+		groups: [
+			{
+				name: "strong",
+				header: {
+					model,
+					thinking: { ...thinking, value: "low", source: "group" },
+				},
+				roles: [
+					{ role: "architect", current: fields },
+					{
+						role: "review",
+						current: {
+							model: { ...model, source: "role", value: "demo/beta" },
+							thinking: { ...thinking, value: "low", source: "group" },
+						},
+					},
+				],
+			},
+			{ name: null, header: null, roles: [{ role: "solo" }] },
+		],
+	});
+	expect(JSON.stringify(result)).not.toContain("actions");
+});
+test("each attempt reloads the catalog, refuses conflicts before verification and preserves the actual cwd", async () => {
+	const source = ports();
+	const facts = vi.fn<Facts>().mockResolvedValue(pair);
+	const api = createOperations("0.1.0", facts, source);
+	const request = { ...discovery, role: "architect" };
+	expect(await api.preview(request)).toMatchObject({
+		kind: "preview",
+		current: fields,
+	});
+	expect(await api.resolveLaunch(request)).toMatchObject({
+		kind: "allowed",
+		...fields,
+	});
+	expect(facts).toHaveBeenCalledTimes(2);
+	expect(facts).toHaveBeenLastCalledWith(actions, {
+		...context,
+		project: "digest",
+	});
+	source.readCatalog.mockResolvedValue({
+		entries: [
+			{ name: "architect", group: null },
+			{ name: "architect", group: "strong" },
+		],
+		malformed: [],
+	});
+	for (const result of [
+		await api.resolveLaunch(request),
+		await api.preview(request),
+	]) {
+		expect(result).toMatchObject({
+			kind: "denied",
+			reason: "Ambiguous launch name",
+			role: "architect",
+		});
+		expect(result).not.toHaveProperty("actions");
+	}
+	expect(await api.list(discovery)).toMatchObject({
+		groups: [],
+		conflicts: ["architect"],
+	});
+	expect(source.readCatalog).toHaveBeenCalledTimes(5);
+	expect(facts).toHaveBeenCalledTimes(2);
+});
+test("an explicit catalog replaces discovery, even when empty", async () => {
+	const source = ports();
+	const api = createOperations("0.1.0", undefined, source);
+	expect(await api.list({ ...discovery, catalog: {} })).toMatchObject({
+		kind: "list",
+		groups: [],
+	});
+	const replacement = { ...discovery, catalog: { manual: null } };
+	expect(await api.list(replacement)).toMatchObject({
+		groups: [{ name: null, roles: [{ role: "manual" }] }],
+	});
+	expect(
+		await api.preview({ ...replacement, role: "architect" }),
+	).toMatchObject({ kind: "denied", reason: "Unknown launch name" });
+	expect(await api.preview({ ...replacement, role: "manual" })).toMatchObject({
+		kind: "preview",
+	});
+	expect(source.readCatalog).not.toHaveBeenCalled();
+});
+test("discovery and explicit project are exclusive, incomplete paths and role-less public requests fail closed", async () => {
+	const source = ports();
+	const api = createOperations("0.1.0", undefined, source);
+	for (const raw of [
+		discovery,
+		{ ...input, discovery: true },
+		{ ...discovery, role: "x", discovery: false },
+		{ ...discovery, role: "x", catalogDir: "x" },
+		{ ...discovery, role: "x", projectRoot: "x" },
+		{ ...discovery, role: "x", catalogDir: "x", projectRoot: "y", catalog: {} },
+		{ ...discovery, role: "x", catalog: undefined },
+	]) {
+		for (const answer of [await api.preview(raw), await api.resolveLaunch(raw)])
+			expect(answer).toMatchObject({
+				kind: "denied",
+				reason: "Invalid request",
+			});
+	}
+	expect(source.findProject).not.toHaveBeenCalled();
+});
+test("an unavailable catalog or project is not an empty list and does not expose paths", async () => {
+	const source = ports();
+	source.readCatalog.mockRejectedValue(Error("/private/path"));
+	for (const [code, reason] of [
+		["git", "Git discovery failed"],
+		["main", "Main worktree not verified"],
+		["project", "Project root not verified"],
+	] as const) {
+		const api = createOperations("0.1.0", undefined, {
+			...source,
+			findProject: async () => ({ error: code }),
+		});
+		expect(await api.list(discovery)).toMatchObject({ kind: "denied", reason });
+	}
+	expect(source.readCatalog).not.toHaveBeenCalled();
+	const result = await createOperations("0.1.0", undefined, source).list(
+		discovery,
+	);
+	expect(result).toMatchObject({
+		kind: "denied",
+		reason: "Catalog read failed",
+	});
+	expect(JSON.stringify(result)).not.toContain("/private");
+});
+
+test("an inherited header uses the group pair, not the exceptions or their sources", async () => {
+	const facts = vi.fn<Facts>(async ({ model, thinking }) => ({
+		model: model.action === "send" ? model.value : "demo/alpha",
+		thinking: thinking.action === "send" ? thinking.value : "low",
+	}));
+	const assignments = {
+		project: {
+			groups: { strong: { model: "pi" } },
+			roles: {
+				architect: { model: "demo/beta" },
+				review: { thinking: "high" },
+			},
+		},
+	};
+	const api = createOperations("0.1.0", facts, ports());
+	const list = await api.list({
+		...discovery,
+		assignments,
+		catalog: { architect: "strong", review: "strong" },
+	});
+	expect(list).toMatchObject({
+		groups: [
+			{
+				header: {
+					model: { source: "group-pi", value: "demo/alpha" },
+					thinking: { source: "unset", value: "low" },
+				},
+				roles: [
+					{ role: "architect", current: { model: { value: "demo/beta" } } },
+					{ role: "review", current: { thinking: { value: "high" } } },
+				],
+			},
+		],
+	});
+	expect(list).not.toHaveProperty("actions");
+});

@@ -70,6 +70,8 @@ for (const file of files) {
 			.resolvedModule?.resolvedFileName;
 		if (owner === "startup" && target === resolve("package.json")) return;
 		if (!target || !files.includes(target)) {
+			if (file === resolve("src/infrastructure/catalog.ts") && name === "yaml")
+				return;
 			if (
 				owner === "menu" &&
 				["@earendil-works/pi-coding-agent", "@earendil-works/pi-tui"].includes(
