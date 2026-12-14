@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Reject copied worktree records outside Git's registry. A dangling default
+  home link no longer blocks a supplied catalog outside Git with a separate
+  profile. Preserve conflict, search and notice information on short panels.
+  Backspace removes one displayed character, including joined emoji.
+
 - Check linked worktree back-pointers and profile directories. Ignore an
   unused home link for explicit Git catalogs. Keep inherited Pi sources,
   filters, conflict indicators and notice counts visible on compact panels;

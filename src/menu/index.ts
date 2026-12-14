@@ -138,6 +138,7 @@ export function bindMenu(operations: Operations) {
 					return full.length <= limit ? full : card(width).slice(0, limit);
 				}
 				if (response.kind !== "list") return [];
+				const hasConflict = response.conflicts.length > 0;
 				const diagnostics = [
 					...response.conflicts.map((id) => `${t.conflict}: ${id}`),
 					...response.malformed.map((file) => `${t.malformed}: ${file}`),
@@ -163,7 +164,13 @@ export function bindMenu(operations: Operations) {
 					const notices = diagnostics
 						.slice(0, diagnostics.length - hidden)
 						.map((label) => ellipsize(label, width));
-					if (hidden) notices.push(ellipsize(t.hidden, width, `: ${hidden}`));
+					if (hidden) {
+						const label =
+							slots === 1 && hasConflict
+								? `${t.conflict} · ${t.hidden}`
+								: t.hidden;
+						notices.push(ellipsize(label, width, `: ${hidden}`));
+					}
 					return [
 						...labels
 							.slice(0, space - notices.length)
@@ -184,17 +191,17 @@ export function bindMenu(operations: Operations) {
 				function groupTitle(
 					row: (typeof rows)[number],
 					compactWidth?: number,
-					conflict = false,
+					status = "",
 				) {
 					const { name, roles } = row.group;
 					const count = query ? `${row.found} / ${roles.length}` : roles.length;
-					const suffix = ` · ${count}${conflict ? ` · ${t.conflict}` : ""}`;
+					const suffix = ` · ${count}${status ? `  ${status}` : ""}`;
 					if (
-						conflict &&
+						status &&
 						compactWidth !== undefined &&
 						suffix.length + 2 > compactWidth
 					)
-						return ellipsize(t.conflict, compactWidth);
+						return ellipsize(status, compactWidth);
 					return ellipsize(name ?? t.ungrouped, compactWidth, suffix);
 				}
 				function entry(
@@ -222,8 +229,18 @@ export function bindMenu(operations: Operations) {
 				if (heading.length + body.length > room - reserved)
 					({ heading, body } = entry(selected, true, width));
 				const available = room - heading.length - body.length;
-				if (available <= 0 && response.conflicts.length)
-					heading[0] = groupTitle(selected, width, true);
+				if (available <= 0 && diagnostics.length) {
+					const hidden = `${t.hiddenShort}: ${diagnostics.length}`;
+					heading[0] = groupTitle(
+						selected,
+						width,
+						hasConflict ? `${t.conflict}  ${hidden}` : hidden,
+					);
+				}
+				if (query && available <= (diagnostics.length ? 1 : 0)) {
+					const name = ellipsize(`› ${selected.role}`, Math.floor(width / 2));
+					body[0] = ellipsize(`${name} · ${t.filter}: ${query}`, width);
+				}
 				if (available < 0) {
 					const head = heading.slice(
 						0,
@@ -269,7 +286,10 @@ export function bindMenu(operations: Operations) {
 						else {
 							if (key === "\x15") query = "";
 							else if (key === "\x7f" || key === "\b")
-								query = [...query].slice(0, -1).join("");
+								query = query.slice(
+									0,
+									graphemes.segment(query).containing(query.length - 1)?.index,
+								);
 							else if (!/\p{Cc}/u.test(key)) query += key;
 							else return;
 							cursor = 0;

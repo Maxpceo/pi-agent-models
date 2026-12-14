@@ -150,6 +150,8 @@ async function gitRoots(cwd: string, output: string, read: typeof gitRead) {
 		const admin = await gitPath(
 			await read(cwd, ["rev-parse", "--path-format=absolute", "--git-dir"]),
 		);
+		if (dirname(admin) !== (await realpath(join(identity, "worktrees"))))
+			throw Error();
 		const backLink = (await readFile(join(admin, "gitdir"), "utf8")).replace(
 			/\r?\n$/u,
 			"",
@@ -174,8 +176,21 @@ export async function findProject(
 		error = "git";
 		const output = await read(cwd, common);
 		error = "project";
-		if (typeof output !== "string" || !request.suppliedCatalog)
-			personal.push(await canonicalIfPresent(join(homedir(), ".pi")));
+		if (typeof output !== "string" || !request.suppliedCatalog) {
+			const homePi = join(homedir(), ".pi");
+			try {
+				personal.push(await canonicalIfPresent(homePi));
+			} catch (cause) {
+				// A dangling default link has no target to exclude. Keep its lexical path
+				// excluded and never ignore failures resolving the selected profile.
+				if (
+					!request.suppliedCatalog ||
+					(cause as NodeJS.ErrnoException).code !== "ENOENT"
+				)
+					throw cause;
+				personal.push(homePi);
+			}
+		}
 		let identity: string, taskRoot: string, sharedRoot: string;
 		if (typeof output === "string") {
 			if (request.projectRoot) return { error: "project" };

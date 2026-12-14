@@ -367,6 +367,45 @@ test("Pi command opens a read-only preview and returns focus on escape", async (
 	expect(done).toHaveBeenCalledOnce();
 });
 
+test("the registered command uses terminal height when navigating a group", async () => {
+	const { role, ...base } = input;
+	const registerCommand = vi.fn<ExtensionAPI["registerCommand"]>();
+	registerMenu({ registerCommand }, () =>
+		example.menu(
+			{
+				...base,
+				catalog: { [role]: "strong", second: "strong", third: "strong" },
+			},
+			"en",
+		),
+	);
+	const command = registerCommand.mock.calls[0];
+	if (!command) throw Error("Missing command");
+	const custom = async (
+		factory: (
+			tui: unknown,
+			theme: unknown,
+			keys: unknown,
+			done: () => void,
+		) => Component,
+	) => {
+		const screen = factory(
+			{ requestRender: vi.fn(), terminal: { rows: 17 } },
+			null,
+			null,
+			vi.fn(),
+		);
+		screen.handleInput?.("\x1b[B");
+		screen.handleInput?.("\x1b[B");
+		const lines = screen.render(38);
+		expect(lines.length).toBeLessThanOrEqual(17);
+		expect(lines).toContain("strong · 3");
+		expect(lines).toContain("› third");
+	};
+	await command[1].handler("", {
+		ui: { custom },
+	} as unknown as ExtensionCommandContext);
+});
 test.each([
 	["model", null],
 	["thinking", false],
@@ -690,6 +729,31 @@ test("discovery via menu, package and executable uses declared membership and re
 			reason: "Ambiguous launch name",
 		});
 		for (const lang of ["ru", "en"] as const) {
+			const conflict = lang === "ru" ? "Конфликт имён" : "Name conflict";
+			const card = (await wire().menu(data, lang)).component(vi.fn(), vi.fn());
+			expect(card.render(38)).toContain(`${conflict}: architect`);
+			const mixed = await wire().menu(list, lang);
+			for (const height of [12, 13, 14, 15, 16]) {
+				const screen = mixed.component(vi.fn(), vi.fn(), () => height);
+				for (const query of ["", "rev"]) {
+					if (query) screen.handleInput(query);
+					const lines = screen.render(38);
+					const text = lines.join("\n");
+					expect.soft(text).toContain(conflict);
+					expect.soft(text).toContain("› review");
+					if (query)
+						expect
+							.soft(text)
+							.toContain(lang === "ru" ? "Поиск: rev" : "Search: rev");
+					if (height <= 13)
+						expect
+							.soft(text)
+							.toContain(lang === "ru" ? "Скрыто: 22" : "Hidden: 22");
+					expect(lines.length).toBeLessThanOrEqual(height);
+					for (const line of lines)
+						expect(visibleWidth(line)).toBeLessThanOrEqual(38);
+				}
+			}
 			const short = (await wire().menu(list, lang))
 				.component(vi.fn(), vi.fn(), () => 12)
 				.render(38);
@@ -1123,6 +1187,17 @@ test("a wrapped model cannot displace the heading or selected role on a short te
 	expect(lines).toHaveLength(12);
 	expect(lines).toContain("strong · 1");
 	expect(lines).toContain(`› ${role}`);
+});
+test("backspace removes the entire last displayed character", async () => {
+	const { role, ...base } = input;
+	const screen = (await example.menu(base, "en")).component(vi.fn(), vi.fn());
+	for (const symbol of ["👨‍💻", "e\u0301"]) {
+		screen.handleInput(`arch${symbol}`);
+		screen.handleInput("\x7f");
+		expect.soft(screen.render(38)).toContain("Search: arch");
+		expect.soft(screen.render(38)).toContain(`› ${role}`);
+		screen.handleInput("\x15");
+	}
 });
 test("height-limited navigation keeps the selected launch ID and group header visible", async () => {
 	const { role, ...base } = input;

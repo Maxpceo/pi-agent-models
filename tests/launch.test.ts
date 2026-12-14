@@ -25,6 +25,16 @@ const python = execFileSync(
 	["-I", "-S", "-c", "import sys; print(sys.executable)"],
 	{ encoding: "utf8", env: { PATH: process.env.PATH } },
 ).trim();
+const gitBin = execFileSync(
+	python,
+	[
+		"-I",
+		"-S",
+		"-c",
+		"import os, shutil; print(os.path.abspath(shutil.which('git')))",
+	],
+	{ encoding: "utf8", env: { PATH: process.env.PATH } },
+).trim();
 const pi = resolve("node_modules/@earendil-works/pi-coding-agent");
 const manifest = JSON.parse(readFileSync(join(pi, "package.json"), "utf8"));
 const bin = realpathSync(join(pi, manifest.bin.pi));
@@ -49,6 +59,7 @@ const lab = () => {
 	const tools = join(home, "bin");
 	mkdirSync(tools);
 	symlinkSync(python, join(tools, "python3"));
+	symlinkSync(gitBin, join(tools, "git"));
 	const read = (name: string) => readFileSync(join(home, name), "utf8");
 	const write = (name: string, value: string) =>
 		writeFileSync(join(home, name), value);
@@ -70,7 +81,7 @@ const lab = () => {
 		}),
 	);
 	const env = {
-		PATH: `${dirname(process.execPath)}:${tools}:/usr/bin:/bin`,
+		PATH: `${tools}:${dirname(process.execPath)}:/usr/bin:/bin`,
 		HOME: home,
 		TMPDIR: home,
 		PI_CODING_AGENT_DIR: agent,

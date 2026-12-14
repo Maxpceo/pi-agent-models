@@ -74,6 +74,8 @@ subdirectory path):
   main worktree stop discovery. The child keeps its original `cwd`.
   The task worktree must appear exactly once in Git's worktree list. A folder
   copied from a linked worktree is not a registered checkout.
+  A linked checkout must point to its own record in Git's shared `worktrees`
+  directory, not a copy of that record elsewhere.
 - Only outside Git, the nearest `.pi/agents/` directory or `.pi/agent-models.json`
   file marks a project. Personal Pi directories do not count. If Git stops
   at a filesystem boundary, discovery stays on the searched side. Without markers,

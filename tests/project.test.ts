@@ -118,6 +118,52 @@ test("Git identity is independent of task root and cwd but local to a clone", as
 	expect(status()).toEqual(before);
 	expect(existsSync(join(home, "profile"))).toBe(false);
 });
+test("a registered task must use the registered administrative directory", async () => {
+	const linked = repo();
+	const admin = git(linked, "rev-parse", "--absolute-git-dir").trim();
+	const copy = join(home, "admin-copy");
+	cpSync(admin, copy, { recursive: true });
+	writeFileSync(join(copy, "commondir"), `${join(root, ".git")}\n`);
+	writeFileSync(join(linked, ".git"), `gitdir: ${copy}\n`);
+	for (const cwd of [linked, dir(join(linked, "sub"))]) {
+		expect(git(cwd, "rev-parse", "--absolute-git-dir").trim()).toBe(copy);
+		expect.soft(await findProject({ cwd })).toEqual({ error: "main" });
+	}
+});
+test("two common directory candidates cannot establish project identity", async () => {
+	const linked = repo();
+	const found = await findProject({ cwd: linked }, (cwd, args) =>
+		cwd === linked && args.includes("--git-common-dir")
+			? Promise.resolve(`${join(root, ".git")}\n${home}\n`)
+			: gitRead(cwd, args),
+	);
+	expect(found).toEqual({ error: "main" });
+});
+test("a settings directory cannot shadow an enclosing project", async () => {
+	dir(join(root, ".pi/agents"));
+	dir(join(sub, ".pi/agent-models.json"));
+	const id = digest(root);
+	for (const cwd of [sub, dir(join(sub, "nested"))])
+		expect(await findProject({ cwd })).toMatchObject({
+			taskRoot: root,
+			project: id,
+			personalFile: join(home, "profile/agent-models/projects", `${id}.json`),
+		});
+});
+test("a non-Git replacement map ignores only a dangling unrelated home link", async () => {
+	dir(join(root, ".pi/agents"));
+	const link = join(home, ".pi");
+	symlinkSync(join(home, "missing"), link);
+	for (const cwd of [root, sub])
+		expect
+			.soft(await findProject({ cwd, suppliedCatalog: true }))
+			.toMatchObject({ taskRoot: root });
+	rmSync(link);
+	symlinkSync(root, link);
+	expect(await findProject({ cwd: sub, suppliedCatalog: true })).toEqual({
+		error: "project",
+	});
+});
 test("a registered task checkout cannot borrow a sibling's Git directory", async () => {
 	const linked = repo(),
 		other = join(home, "other");

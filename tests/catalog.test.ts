@@ -55,6 +55,15 @@ test("invalid descriptions are diagnosed by filename, not by contents, without l
 		writeFileSync(join(dir, file), `---\n${data}\n---`);
 		return file;
 	});
+	names.push("invalid-utf8.md");
+	writeFileSync(
+		join(dir, "invalid-utf8.md"),
+		Buffer.concat([
+			Buffer.from("---\nname: invalid\ndescription: "),
+			Buffer.from([0xff]),
+			Buffer.from("\n---"),
+		]),
+	);
 	writeFileSync(
 		join(dir, "helper.md"),
 		"---\nname: architect\ndescription: good\n---",
