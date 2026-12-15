@@ -1,5 +1,6 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import {
 	cpSync,
 	existsSync,
@@ -1150,3 +1151,282 @@ test("lost main checkout after review keeps the linked file and draft intact; va
 	expect(readFileSync(shadow, "utf8")).toBe(foreign);
 	expect(readFileSync(join(moved, ".pi/agent-models.json"), "utf8")).toBe(next);
 });
+
+// Stop the first editor at the replacement boundary. A busy SQLite attempt in
+// the other process proves overlap; no delay or scheduling assumption is used.
+function concurrentEditor(cwd: string) {
+	const child = spawn(
+		process.execPath,
+		[
+			"--input-type=module",
+			"-e",
+			`
+ import {DatabaseSync} from 'node:sqlite';
+ import {wire} from './dist/startup/wire.js';
+ import {storage} from './dist/infrastructure/index.js';
+ const send=value=>process.send(value);
+ const {exec}=DatabaseSync.prototype;
+ let waiting=false,hold=false,release;
+ DatabaseSync.prototype.exec=function(sql){
+  try {return exec.call(this,sql)} catch(e){
+   // Both menus also publish private copies when reopening after a save.
+   if(e.errcode===5&&!waiting&&!this.location().endsWith('.copy.sqlite')){
+    waiting=true;send('waiting');
+   }
+   throw e;
+  }
+ };
+ const {replace}=storage;
+ storage.replace=async(...args)=>{
+  if(hold)await new Promise(resolve=>{release=resolve;send('ready to replace')});
+  return replace(...args);
+ };
+ const app=wire(async(actions,target)=>{
+  const model=actions.model.value??'demo/extended';
+  return {actions,target,piVersion:'1.10.0',trusted:true,availability:'available',model,
+   thinking:actions.thinking.value??'high',supported:model==='demo/extended'?['off','high','max']:['off','high']};
+ },async()=>['demo/alpha','demo/beta']);
+ const input={protocolVersion:1,discovery:true,cwd:process.argv[1],catalog:{architect:'strong','code-reviewer':'strong'},user:'demo',session:String(process.pid),assignments:{}};
+ let panel;
+ process.on('message',async({keys,role,stop,resume})=>{
+  if(resume){release();return}
+  hold=stop;
+  if(role) panel=(await app.menu({...input,role},'en')).component(()=>{},()=>{});
+  for(const key of keys){await panel.handleInput(key);panel.render(120)}
+  send(panel.render(120).join('\\n'));
+ });
+ `,
+			cwd,
+		],
+		{
+			env: {
+				HOME: home,
+				PATH: process.env.PATH,
+				PI_CODING_AGENT_DIR: "~/profile",
+				GIT_CONFIG_NOSYSTEM: "1",
+			},
+			stdio: ["ignore", "ignore", "inherit", "ipc"],
+		},
+	);
+	const exit = once(child, "exit");
+	const reply = async () =>
+		(
+			await once(child, "message", { signal: AbortSignal.timeout(6000) })
+		)[0] as string;
+	function press(keys: string[], role?: string, stop = false) {
+		const result = reply();
+		child.send({ keys, role, stop });
+		return result;
+	}
+	return {
+		press,
+		reply,
+		resume: () => child.send({ resume: true }),
+		async close() {
+			child.kill();
+			await exit;
+		},
+	};
+}
+
+type ConcurrentEditor = ReturnType<typeof concurrentEditor>;
+async function overlap(
+	first: ConcurrentEditor,
+	second: ConcurrentEditor,
+	firstSave: string[],
+	secondSave: string[],
+	path: string,
+) {
+	expect(await first.press(firstSave, undefined, true)).toBe(
+		"ready to replace",
+	);
+	expect(await second.press(secondSave)).toBe("waiting");
+	expect(existsSync(path)).toBe(false);
+	const both = Promise.all([first.reply(), second.reply()]);
+	first.resume();
+	return both;
+}
+
+function personalPath() {
+	return join(
+		home,
+		"profile/agent-models/projects",
+		`${digest(join(root, ".git"))}.json`,
+	);
+}
+
+const concurrentCases = [
+	{
+		name: "roles",
+		role: "code-reviewer",
+		keys: ["m", "\r"],
+		expected: {
+			architect: { model: "demo/beta" },
+			"code-reviewer": { model: "demo/alpha" },
+		},
+	},
+	{
+		name: "fields",
+		role: "architect",
+		keys: ["t", "\r"],
+		expected: { architect: { model: "demo/beta", thinking: "off" } },
+	},
+	{
+		name: "identical",
+		role: "architect",
+		keys: ["m", "\x1b[B", "\r", "t", "\r"],
+		expected: { architect: { model: "demo/beta", thinking: "off" } },
+	},
+];
+for (const scope of ["personal", "project"] as const) {
+	for (const race of [false, true]) {
+		for (const reverse of [false, true]) {
+			test.each(concurrentCases)(
+				`${scope} linked editors $name, race=${race}, reverse=${reverse}`,
+				async ({ role, keys, expected }) => {
+					const linked = repo();
+					const task = dir(join(linked, "sub"));
+					const shared = scope === "project";
+					const path = shared
+						? join(root, ".pi/agent-models.json")
+						: personalPath();
+					const agents = [
+						concurrentEditor(root),
+						concurrentEditor(task),
+					] as const;
+					const first = agents[reverse ? 1 : 0],
+						second = agents[reverse ? 0 : 1];
+					const edit = shared ? ["\r", "p", "\x1b[B", "\r"] : ["\r"];
+					const save = shared ? ["s", "\r"] : ["s"];
+					try {
+						const opened = await Promise.all([
+							agents[0].press([...edit, "m", "\x1b[B", "\r"], "architect"),
+							agents[1].press([...edit, ...keys], role),
+						]);
+						for (const screen of opened) expect(screen).toContain("s Save");
+						expect(existsSync(path)).toBe(false);
+						if (race) {
+							for (const result of await overlap(
+								first,
+								second,
+								save,
+								save,
+								path,
+							))
+								expect(result).toContain("Saved ·");
+						} else {
+							expect(await first.press(save)).toContain("Saved ·");
+							expect(await second.press(save)).toContain("Saved ·");
+						}
+						const bytes = readFileSync(path, "utf8");
+						expect(JSON.parse(bytes)).toEqual({
+							version: 1,
+							roles: expected,
+							groups: {},
+						});
+						for (const editor of agents) {
+							const screen = await editor.press([], "architect");
+							const source = shared ? "Project" : "Personal";
+							expect(screen).toContain(`Model: demo/beta\n  ${source} · Role`);
+							if (role === "architect")
+								expect(screen).toContain(`Thinking: off\n  ${source} · Role`);
+							else
+								expect(await editor.press([], role)).toContain(
+									`Model: demo/alpha\n  ${source} · Role`,
+								);
+						}
+						expect(readFileSync(path, "utf8")).toBe(bytes);
+						expect(git(root, "status", "--porcelain", "-uall")).toBe(
+							shared ? "?? .pi/agent-models.json\n" : "",
+						);
+						expect(git(linked, "status", "--porcelain", "-uall")).toBe("");
+					} finally {
+						await Promise.all(agents.map((editor) => editor.close()));
+					}
+				},
+				15000,
+			);
+		}
+	}
+	test(`${scope} linked writer can save during a conflict; a new disputed assignment replaces the stale question`, async () => {
+		const linked = repo();
+		const writer = concurrentEditor(root),
+			reviewer = concurrentEditor(dir(join(linked, "sub")));
+		const shared = scope === "project";
+		const path = shared ? join(root, ".pi/agent-models.json") : personalPath();
+		const edit = shared ? ["\r", "p", "\x1b[B", "\r"] : ["\r"];
+		const save = shared ? ["s", "\r"] : ["s"];
+		try {
+			await writer.press([...edit, "m", "\r"], "architect");
+			await reviewer.press(
+				[...edit, "m", "\x1b[B", "\r", "t", "\r"],
+				"architect",
+			);
+			expect(await writer.press(save)).toContain("Saved ·");
+			const bytes = readFileSync(path);
+			expect(await reviewer.press(save)).toContain("Already saved: demo/alpha");
+			expect(readFileSync(path)).toEqual(bytes);
+			expect(
+				await writer.press(["m", "\x1b[B", "\x1b[B", "\r", ...save]),
+			).toContain("Saved ·");
+			const latest = readFileSync(path);
+			expect(await reviewer.press(["\x1b[B", "\r"])).toContain(
+				"Already saved: Follow Pi",
+			);
+			expect(readFileSync(path)).toEqual(latest);
+			expect(
+				await writer.press([...edit, "m", "\r", ...save], "code-reviewer"),
+			).toContain("Saved ·");
+			expect(await reviewer.press(["\r"])).toContain("Saved ·");
+			expect(JSON.parse(readFileSync(path, "utf8")).roles).toEqual({
+				architect: { model: "pi", thinking: "off" },
+				"code-reviewer": { model: "demo/alpha" },
+			});
+		} finally {
+			await Promise.all([writer.close(), reviewer.close()]);
+		}
+	}, 15000);
+}
+
+test.each([true, false])(
+	"one project lock serializes high-only shared model against personal max, personal first=%s",
+	async (personalFirst) => {
+		const linked = repo();
+		const personal = concurrentEditor(root),
+			shared = concurrentEditor(dir(join(linked, "sub")));
+		const projectPath = join(root, ".pi/agent-models.json");
+		try {
+			expect(
+				await personal.press(
+					["\r", "t", "\x1b[B", "\x1b[B", "\r"],
+					"architect",
+				),
+			).toContain("Thinking: max");
+			expect(
+				await shared.press(
+					["\r", "p", "\x1b[B", "\r", "m", "\x1b[B", "\r"],
+					"architect",
+				),
+			).toContain("Model: demo/beta");
+			const [saved, refused] = personalFirst
+				? await overlap(personal, shared, ["s"], ["s", "\r"], personalPath())
+				: await overlap(shared, personal, ["s", "\r"], ["s"], projectPath);
+			expect(saved).toContain("Saved ·");
+			expect(refused).toContain(
+				"Incompatible Thinking\nChoose a supported level: off, high",
+			);
+			expect(refused).toContain("Save disabled");
+			expect(existsSync(personalFirst ? projectPath : personalPath())).toBe(
+				false,
+			);
+			expect(
+				JSON.parse(
+					readFileSync(personalFirst ? personalPath() : projectPath, "utf8"),
+				).roles.architect,
+			).toEqual(personalFirst ? { thinking: "max" } : { model: "demo/beta" });
+		} finally {
+			await Promise.all([personal.close(), shared.close()]);
+		}
+	},
+	15000,
+);

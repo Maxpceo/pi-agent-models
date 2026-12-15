@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Preserve independent personal and shared edits across linked worktrees.
+  Choose between saved and draft assignments per conflicting field, or
+  cancel without losing the draft. Saves wait briefly for another writer
+  and reread both settings files after each choice. Compatibility is
+  checked before writing.
+
 - Edit shared role and group assignments from any linked worktree. The menu
   previews the main checkout path and asks for confirmation. Both protocol 1
   inputs reread the same strict v1 file, refresh a private validated copy and

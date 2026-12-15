@@ -5,8 +5,10 @@ import {
 	buildCatalog,
 	type CatalogEntry,
 	type Field,
+	type FieldConflict,
 	type Layer,
 	modelRestriction,
+	type Resolution,
 	type Rules,
 	reconcile,
 	type Selection,
@@ -111,7 +113,12 @@ export type List = Version & {
 	conflicts: string[];
 };
 type OpenResult = Editor | (Denied & { affected?: string[] });
-type SaveResult = SaveStatus | Editor | Denied;
+type SaveOutcome = SaveStatus | Editor | Denied;
+type CommitResult = SaveOutcome | FieldConflict;
+export type Conflict = FieldConflict & {
+	resolve: (keep: Resolution["keep"]) => Promise<SaveResult>;
+};
+type SaveResult = SaveOutcome | Conflict;
 type LayerError = "changed" | "invalidJson" | "unreadable" | "version" | "type";
 type PersonalError = (typeof personalErrors)[LayerError];
 type Read =
@@ -734,12 +741,54 @@ export function createOperations(
 			} catch {
 				return refuse("failed");
 			}
-			async function commit(
-				base: Layer,
-				draft: Layer,
+			type PendingSave = {
+				base: Layer;
+				draft: Layer;
+				importsProject: boolean;
+				retry: Resolution[];
+			};
+			async function save(
+				pending: PendingSave,
 				describeSharedChange: boolean,
+				answers: Resolution[] = pending.retry,
 			): Promise<SaveResult> {
-				return prepare(input, "list", async (fresh): Promise<SaveResult> => {
+				try {
+					const result = await store.lock(project, async () => {
+						for (let remaining = 3; remaining > 0; remaining--) {
+							const outcome = await commit(
+								pending,
+								remaining === 1 && describeSharedChange,
+								answers,
+							);
+							if (outcome !== "changed") return outcome;
+						}
+						return "changed" as const;
+					});
+					if (typeof result === "string" || !("field" in result)) {
+						// An unanswered question can still be cancelled. Only retain
+						// completed decisions for a retry of this exact draft.
+						pending.retry = answers;
+						return result;
+					}
+					return {
+						...result,
+						resolve: (keep) =>
+							save(pending, describeSharedChange, [
+								...answers,
+								{ ...result, keep },
+							]),
+					};
+				} catch {
+					pending.retry = answers;
+					return "writeFailed";
+				}
+			}
+			async function commit(
+				{ base, draft, importsProject }: PendingSave,
+				describeSharedChange: boolean,
+				answers: Resolution[],
+			) {
+				return prepare(input, "list", async (fresh): Promise<CommitResult> => {
 					if ("error" in fresh.verification)
 						return refuse(fresh.verification.error);
 					if (
@@ -755,8 +804,13 @@ export function createOperations(
 					if (issue?.code === "sharedChanged")
 						return describeSharedChange ? refuse(issue) : "changed";
 					if (scope === "project" && issue) return refuse(issue);
-					const merged = reconcile(base, fresh.assignments[scope] ?? {}, draft);
-					if (!merged) return "conflict";
+					const merged = reconcile(
+						base,
+						fresh.assignments[scope] ?? {},
+						draft,
+						answers,
+					);
+					if ("field" in merged) return merged;
 					if (!validLayer(merged)) return refuse(invalid);
 					const checked = await forecast(fresh, merged);
 					const transient = [
@@ -784,9 +838,13 @@ export function createOperations(
 					}
 					if (retry) return retry;
 					if (checked.assignmentIssue) return checked;
-					// A lost acknowledgement must not rotate the backup on retry.
-					if (!checked.changed && fresh.previous[scope] !== null)
+					// Neither a lost acknowledgement nor keeping a removal needs a write.
+					if (
+						!checked.changed &&
+						(fresh.previous[scope] !== null || answers.length > 0)
+					)
 						return "saved";
+					if (checked.importsProject && !importsProject) return checked;
 					return store.replace(project, fresh.previous[scope], merged, scope);
 				});
 			}
@@ -850,6 +908,15 @@ export function createOperations(
 				const changed =
 					JSON.stringify(reconcile(base, base, draft)) !==
 					JSON.stringify(reconcile(base, base, base));
+				const pending: PendingSave = {
+					base,
+					draft,
+					retry: [],
+					importsProject:
+						scope === "project" &&
+						snapshot.previous.project === null &&
+						Object.values(base).some((map) => Object.keys(map).length > 0),
+				};
 				return {
 					name,
 					scope,
@@ -859,10 +926,7 @@ export function createOperations(
 							? store.sharedFile(project)
 							: project.personalFile,
 					assignment,
-					importsProject:
-						scope === "project" &&
-						snapshot.previous.project === null &&
-						Object.values(base).some((map) => Object.keys(map).length > 0),
+					importsProject: pending.importsProject,
 					...(restriction ? { assignmentIssue: diagnostic(restriction) } : {}),
 					...(snapshot.fileNotice ? { fileNotice: snapshot.fileNotice } : {}),
 					group,
@@ -891,21 +955,7 @@ export function createOperations(
 					},
 					async save(options) {
 						if (!valid || !changed) return "changed";
-						try {
-							return await store.lock(project, async () => {
-								for (let remaining = 3; remaining > 0; remaining--) {
-									const outcome = await commit(
-										base,
-										draft,
-										remaining === 1 && options?.describeSharedChange === true,
-									);
-									if (outcome !== "changed") return outcome;
-								}
-								return "changed";
-							});
-						} catch {
-							return "writeFailed";
-						}
+						return save(pending, options?.describeSharedChange === true);
 					},
 				};
 			}

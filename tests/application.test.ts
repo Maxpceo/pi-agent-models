@@ -654,9 +654,17 @@ test("personal edits recheck the full group, merge independent edits, and refuse
 	const reset = await draft.edit({ member: "architect" });
 	expect(reset.members[0]?.proposed.thinking).toEqual(thinking);
 	disk.roles.architect.thinking = "off";
-	expect(await reset.save()).toBe("conflict");
+	const conflict = await reset.save();
+	expect(conflict).toMatchObject({
+		kind: "roles",
+		name: "architect",
+		field: "thinking",
+		saved: "off",
+		draft: undefined,
+	});
+	if (typeof conflict === "string" || !("resolve" in conflict)) throw Error();
 	expect(replace).not.toHaveBeenCalled();
-	expect(await draft.save()).toBe("saved");
+	expect(await conflict.resolve("saved")).toBe("saved");
 	expect(disk).toEqual({
 		version: 1,
 		roles: { architect: { thinking: "off" } },
@@ -1056,4 +1064,77 @@ test("shared forecast uses the actual layer and rereads the destination and pers
 	p.findProject.mockResolvedValue({ ...project, sharedRoot: "/other" });
 	expect(await edited.save()).toBe("conflict");
 	expect(replace).not.toHaveBeenCalled();
+});
+
+test("answers reacquire the project lock and recheck all disputes after an external replacement", async () => {
+	let locked = false,
+		locks = 0;
+	const pair = { model: "demo/alpha", thinking: "low" };
+	const disk = { version: 1, roles: { architect: pair }, groups: {} };
+	const replace = vi.fn(async () => {
+		expect(locked).toBe(true);
+		pair.model = "demo/alpha";
+		return "changed" as const;
+	});
+	const api = createOperations(
+		"0.1.0",
+		verified,
+		ports(),
+		{
+			...sharedPorts,
+			async read(path) {
+				expect(locked).toBe(locks > 0);
+				return path === project.personalFile
+					? { raw: JSON.stringify(disk), document: structuredClone(disk) }
+					: null;
+			},
+			async lock(_, run) {
+				expect(locked).toBe(false);
+				locks++;
+				locked = true;
+				try {
+					return await run();
+				} finally {
+					locked = false;
+				}
+			},
+			replace,
+		},
+		async () => ["demo/beta"],
+	);
+	const card = await api.open?.(discovery, { role: "architect" });
+	if (!card || "kind" in card) throw Error();
+	const draft = await (
+		await card.edit({ field: "model", value: "demo/beta" })
+	).edit({ field: "thinking", value: "high" });
+	Object.assign(pair, { model: "pi", thinking: "off" });
+	const first = await draft.save();
+	expect(locked).toBe(false);
+	expect(first).toMatchObject({
+		field: "model",
+		saved: "pi",
+		draft: "demo/beta",
+	});
+	if (typeof first === "string" || !("resolve" in first)) throw Error();
+	const second = await first.resolve("draft");
+	expect(locked).toBe(false);
+	expect(second).toMatchObject({
+		field: "thinking",
+		saved: "off",
+		draft: "high",
+	});
+	expect(replace).not.toHaveBeenCalled();
+	if (typeof second === "string" || !("resolve" in second)) throw Error();
+	const again = await second.resolve("saved");
+	expect(again).toMatchObject({
+		field: "model",
+		saved: "demo/alpha",
+		draft: "demo/beta",
+	});
+	expect(replace).toHaveBeenCalledTimes(1);
+	expect(locked).toBe(false);
+	if (typeof again === "string" || !("resolve" in again)) throw Error();
+	expect(await again.resolve("saved")).toBe("saved");
+	expect(replace).toHaveBeenCalledTimes(1);
+	expect(locks).toBe(4);
 });

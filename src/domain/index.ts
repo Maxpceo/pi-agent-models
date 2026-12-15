@@ -93,6 +93,14 @@ export function assess(
 }
 
 export type Layer = NonNullable<Assignments[Scope]>;
+export type FieldConflict = {
+	kind: keyof Layer;
+	name: string;
+	field: Field;
+	saved: string | undefined;
+	draft: string | undefined;
+};
+export type Resolution = FieldConflict & { keep: "saved" | "draft" };
 
 // Absence is a value here: removing an override must survive a concurrent
 // change to its neighbour, but may not overwrite a change to the same field.
@@ -100,7 +108,8 @@ export function reconcile(
 	base: Layer,
 	saved: Layer,
 	draft: Layer,
-): Required<Layer> | null {
+	answers: readonly Resolution[] = [],
+): Required<Layer> | FieldConflict {
 	const merged: Required<Layer> = { roles: {}, groups: {} };
 	for (const kind of ["roles", "groups"] as const) {
 		const names = new Set(
@@ -112,9 +121,21 @@ export function reconcile(
 				const before = base[kind]?.[name]?.[field];
 				const current = saved[kind]?.[name]?.[field];
 				const next = draft[kind]?.[name]?.[field];
-				if (before !== next && before !== current && current !== next)
-					return null;
-				const value = before === next ? current : next;
+				let value = current;
+				if (before !== next && current !== next) {
+					const answer = answers.findLast(
+						(a) =>
+							a.kind === kind &&
+							a.name === name &&
+							a.field === field &&
+							a.draft === next,
+					);
+					// Only this field advances its comparison point, even when the
+					// saved choice was removal and the new write restores the base.
+					if ((answer ? answer.saved : before) !== current)
+						return { kind, name, field, saved: current, draft: next };
+					if (answer?.keep !== "saved") value = next;
+				}
 				if (value !== undefined) pair[field] = value;
 			}
 			if (Object.keys(pair).length)

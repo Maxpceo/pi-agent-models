@@ -173,7 +173,7 @@ export function createStorage(
 		return { dir, dev: info.dev };
 	}
 	const lockDirectory = () => join(homedir(), ".pi", "agent-models-locks");
-	async function acquire(locks: string, key: string, wait = false) {
+	async function acquire(locks: string, key: string) {
 		await mkdir(locks, { recursive: true, mode: 0o700 });
 		const file = join(locks, `${key}.sqlite`);
 		await regular(file);
@@ -186,12 +186,8 @@ export function createStorage(
 				db.exec("BEGIN EXCLUSIVE");
 				return db;
 			} catch (error) {
-				// Yield to a pending publisher in this same event loop on SQLITE_BUSY.
-				if (
-					!wait ||
-					(error as { errcode?: number }).errcode !== 5 ||
-					attempts >= 100
-				) {
+				// Yield on SQLITE_BUSY: the current holder can share our event loop.
+				if ((error as { errcode?: number }).errcode !== 5 || attempts >= 100) {
 					db.close();
 					throw error;
 				}
@@ -209,7 +205,7 @@ export function createStorage(
 			// from the source recheck through installation, including ordinary views.
 			const locks = lockDirectory();
 			await prepare(locks);
-			const db = await acquire(locks, `${project.project}.copy`, true);
+			const db = await acquire(locks, `${project.project}.copy`);
 			try {
 				await checkMutation(copy);
 				if (!(await matches(sharedFile(project), raw)))
