@@ -4,7 +4,7 @@ set -euo pipefail
 reply="$HOME/reply"
 status=0
 node "$MODEL_CLI" resolve-launch > "$reply" || status=$?
-python3 - "$reply" "$status" > "$HOME/flags" <<'PY'
+python3 - "$reply" "$status" "$MODEL_VERSION" > "$HOME/flags" <<'PY'
 import json, re, sys
 
 def require(valid):
@@ -35,7 +35,7 @@ try:
     keys(response, 'protocolVersion', 'packageVersion', 'kind', 'role', 'model', 'thinking', 'actions')
     require(response['kind'] == 'allowed' and response['role'] == 'architect')
     require(type(response['protocolVersion']) is int and response['protocolVersion'] == 1)
-    require(response['packageVersion'] == '0.1.0')
+    require(response['packageVersion'] == sys.argv[3])
     keys(response['actions'], 'model', 'thinking')
     for name in ('model', 'thinking'):
         field = response[name]

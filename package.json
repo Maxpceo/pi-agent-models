@@ -21,8 +21,8 @@
 		"lint": "biome check src tests scripts package.json tsconfig*.json vitest.config.ts",
 		"test": "npm run build && vitest run",
 		"test:launch": "npm run build && vitest run tests/launch.test.ts",
-		"coverage": "npm run build && vitest run --coverage && node scripts/coverage.mjs",
-		"check": "npm run lint && npm run typecheck && npm run boundaries && npm run coverage"
+		"coverage": "npm run build && node scripts/coverage.mjs --run",
+		"check": "node scripts/check-dependencies.mjs && npm run lint && npm run typecheck && npm run boundaries && npm run coverage"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.6.11",

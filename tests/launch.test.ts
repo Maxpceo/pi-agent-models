@@ -11,10 +11,12 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test, vi } from "vitest";
+import pkg from "../package.json" with { type: "json" };
 import type { DiscoveryInput, Input } from "../src/startup/index.js";
 import { wire } from "../src/startup/wire.js";
 import { fixtureFacts } from "./facts.js";
@@ -97,6 +99,7 @@ const lab = (marked = true) => {
 		PI_OFFLINE: "1",
 		PI_BIN: bin,
 		MODEL_CLI: resolve("tests/cli.mjs"),
+		MODEL_VERSION: pkg.version,
 		CHILD_TRUST: "confirmed",
 		WRONG_FACT: "",
 		OFFLINE_MODEL: "",
@@ -186,6 +189,7 @@ const lab = (marked = true) => {
 		}
 	}
 	return {
+		run,
 		read,
 		write,
 		cwd,
@@ -385,7 +389,7 @@ test.each(cases)(
 			const common = {
 				role: "architect",
 				protocolVersion: 1,
-				packageVersion: "0.1.0",
+				packageVersion: pkg.version,
 			};
 			const preview = {
 				...common,
@@ -474,7 +478,7 @@ test("refused attempts neither substitute flags nor start Pi", async () => {
 			expect(JSON.parse(t.read("reply"))).toEqual(answer);
 		}
 		expect(t.read("checks")).toBe("verify\nverify\n");
-		t.env.MODEL_CLI = resolve("dist/startup/bin.js");
+		t.env.MODEL_CLI = resolve(pkg.bin["pi-agent-models"]);
 		expect(t.bash(t.data).status).toBe(1);
 		expect(JSON.parse(t.read("reply")).kind).toBe("denied");
 		expect(t.starts()).toEqual([]);
@@ -486,8 +490,7 @@ test("refused attempts neither substitute flags nor start Pi", async () => {
 test("Bash rejects malformed, ambiguous or unsuccessful responses before execution", () => {
 	const t = lab();
 	try {
-		const raw =
-			'{"kind":"allowed","protocolVersion":1,"packageVersion":"0.1.0","role":"architect","model":{"source":"group","scope":"project","preset":null,"value":"demo/alpha"},"thinking":{"source":"role","scope":"project","preset":null,"value":"high"},"actions":{"model":{"action":"send","value":"demo/alpha"},"thinking":{"action":"send","value":"high"}}}';
+		const raw = `{"kind":"allowed","protocolVersion":1,"packageVersion":${JSON.stringify(pkg.version)},"role":"architect","model":{"source":"group","scope":"project","preset":null,"value":"demo/alpha"},"thinking":{"source":"role","scope":"project","preset":null,"value":"high"},"actions":{"model":{"action":"send","value":"demo/alpha"},"thinking":{"action":"send","value":"high"}}}`;
 		const unset = raw.replace(
 			'"source":"role","scope":"project"',
 			'"source":"unset","scope":null',
@@ -497,7 +500,10 @@ test("Bash rejects malformed, ambiguous or unsuccessful responses before executi
 			raw.slice(0, -1),
 			raw + raw,
 			raw.replace(":1,", ":2,"),
-			raw.replace("0.1.0", "0.2.0"),
+			raw.replace(
+				JSON.stringify(pkg.version),
+				JSON.stringify(`${pkg.version}-wrong`),
+			),
 			raw.replace("allowed", "denied"),
 			raw.replace("{", '{"kind":"denied",'),
 			raw.replace('"source"', '"s\\u006furce":"role","source"'),
@@ -547,6 +553,9 @@ test("narrow Pi menu, keyboard, and live process isolation", () => {
 		);
 		expect(result.error).toBeUndefined();
 		expect(result.status, result.stderr).toBe(0);
+		const trace = JSON.parse(t.read("menu-build"));
+		expect(trace.version).toBe(pkg.version);
+		expect(trace.path).toBe(buildPath(".", "dist/startup/wire.js", "wire.js"));
 		console.log(result.stdout.trim());
 		expect(t.settings()).toEqual(before);
 	} finally {
@@ -554,30 +563,164 @@ test("narrow Pi menu, keyboard, and live process isolation", () => {
 	}
 }, 70000);
 
-test("baseline: identical previews and fresh decisions without a model request", async () => {
+function buildPath(root: string, entry: string, file: string) {
+	const path = realpathSync(resolve(root, entry));
+	expect(path).toBe(join(realpathSync(root), "dist/startup", file));
+	return path;
+}
+
+test("local compiled menu, public API and declared bin agree without child facts", () => {
 	const t = lab();
 	try {
-		const { menu, api } = wire(fixtureFacts(t.cwd, t.env));
-		const samples = [];
-		for (let i = 0; i < 5; i++) {
-			const start = performance.now();
-			const { component } = await menu(t.data, "en");
-			const lines = component(
-				() => {},
-				() => {},
-			).render(38);
-			const shown = performance.now();
-			const decision = await api.resolveLaunch(t.data);
-			const checked = performance.now();
-			expect(lines).toContain("Model: demo/alpha");
-			expect(decision.kind).toBe("allowed");
-			samples.push([shown - start, checked - shown].map((x) => x.toFixed(3)));
-		}
-		console.log("Baseline ms [render, resolve]", samples);
+		const entry = buildPath(".", pkg.exports, "index.js");
+		const cli = buildPath(".", pkg.bin["pi-agent-models"], "bin.js");
+		buildPath(".", "dist/startup/wire.js", "wire.js");
+		const result = t.run(
+			process.execPath,
+			[resolve("tests/compiled.mjs")],
+			JSON.stringify(t.data),
+		);
+		expect(result.status, result.stderr).toBe(0);
+		const compiled = JSON.parse(result.stdout);
+		expect(compiled.entry).toBe(entry);
+		const common = {
+			packageVersion: pkg.version,
+			protocolVersion: 1,
+			role: "architect",
+		};
+		const current = {
+			model: { value: alpha, scope: "project", source: "group", preset: null },
+			thinking: {
+				value: "high",
+				scope: "project",
+				source: "role",
+				preset: null,
+			},
+			reason: "Unverified child pair",
+			fix: "Verify the child model and Thinking.",
+		};
+		expect(compiled.preview).toEqual({
+			...common,
+			kind: "preview",
+			current,
+			proposed: null,
+		});
+		expect(compiled.menu).toEqual(compiled.preview);
+		expect(compiled.decision).toEqual({
+			...common,
+			kind: "denied",
+			...current,
+		});
+		t.env.MODEL_CLI = cli;
+		const preview = t.preview(t.data);
+		expect(preview.status).toBe(0);
+		expect(JSON.parse(preview.stdout)).toEqual(compiled.preview);
+		const resolved = t.run(
+			process.execPath,
+			[cli, "resolve-launch"],
+			JSON.stringify(t.data),
+		);
+		expect(resolved.status).toBe(1);
+		expect(JSON.parse(resolved.stdout)).toEqual(compiled.decision);
+		const denied = t.bash(t.data);
+		expect(denied.status).toBe(1);
+		expect(denied.stderr).toContain(current.reason);
+		expect(denied.stdout).toBe("");
+		expect(JSON.parse(t.read("reply"))).toEqual(compiled.decision);
+		expect(counts(t)).toEqual({ starts: 0, requests: 0, network: "" });
+		console.log(
+			`Local build: menu dist/startup/wire.js ${compiled.menu.packageVersion}, API ${pkg.exports} ${compiled.preview.packageVersion}, CLI ${pkg.bin["pi-agent-models"]} ${JSON.parse(preview.stdout).packageVersion}`,
+		);
 	} finally {
 		t.cleanup();
 	}
 });
+
+async function measure(t: Lab, root: string) {
+	const module = buildPath(root, "dist/startup/wire.js", "wire.js");
+	const compiled: typeof import("../src/startup/wire.js") = await import(
+		pathToFileURL(module).href
+	);
+	const { menu, api } = compiled.wire(fixtureFacts(t.cwd, t.env));
+	const { role, ...list } = t.data;
+	const samples = { list: [] as number[], resolve: [] as number[] };
+	for (let i = 0; i < 5; i++) {
+		const start = performance.now();
+		const { component, response } = await menu(list, "en");
+		const lines = component(
+			() => {},
+			() => {},
+		).render(38);
+		const shown = performance.now();
+		const decision = await api.resolveLaunch(t.data);
+		const checked = performance.now();
+		expect(response).toMatchObject({
+			kind: "list",
+			groups: [{ name: "strong", roles: [{ role }] }],
+		});
+		expect(lines).toContain(`› ${role}`);
+		expect(lines).toContain("Model: demo/alpha");
+		expect(decision).toMatchObject({
+			kind: "allowed",
+			role,
+			model: { value: alpha },
+			thinking: { value: "high" },
+		});
+		samples.list.push(shown - start);
+		samples.resolve.push(checked - shown);
+	}
+	return samples;
+}
+
+function comparison(current: number[], base?: number[]) {
+	const median = (values: number[]) => {
+		expect(values).toHaveLength(5);
+		return values.toSorted((a, b) => a - b)[2] as number;
+	};
+	const value = median(current);
+	return base
+		? `median change ${(value - median(base)).toFixed(3)} ms`
+		: "initial baseline";
+}
+
+test("timing deltas use candidate minus base medians", () => {
+	const a = [5, 1, 2, 4, 3];
+	const b = [12, 4, 1, 5, 9];
+	expect(comparison(a)).toBe("initial baseline");
+	expect(comparison(a, b)).toBe("median change -2.000 ms");
+	expect(comparison(b, a)).toBe("median change 2.000 ms");
+});
+
+test("five offline samples: first agent list render and fresh launch decision", async () => {
+	const t = lab();
+	const block = vi.fn((): never => {
+		throw new Error("Offline test");
+	});
+	const connect = vi
+		.spyOn(Socket.prototype, "connect")
+		.mockImplementation(block);
+	const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(block);
+	try {
+		const base = process.env.BASE_BUILD
+			? await measure(t, process.env.BASE_BUILD)
+			: null;
+		const current = await measure(t, ".");
+		const report = (values: number[]) =>
+			values.map((v) => v.toFixed(3)).join(", ");
+		for (const name of ["list", "resolve"] as const) {
+			const prior = base ? `base [${report(base[name])}], ` : "";
+			console.log(
+				`${name} ms: [${report(current[name])}]; ${prior}${comparison(current[name], base?.[name])}`,
+			);
+		}
+		expect(block).not.toHaveBeenCalled();
+		expect(counts(t)).toEqual({ starts: 0, requests: 0, network: "" });
+	} finally {
+		connect.mockRestore();
+		fetch.mockRestore();
+		t.cleanup();
+	}
+}, 15000);
 
 test("custom catalog without project markers: root and subdirectory launch the same declared role", async () => {
 	const t = lab(false);
