@@ -3,6 +3,7 @@ import { defineConfig } from "vitest/config";
 export const project = { lines: 90, branches: 85 };
 export const areas = {
 	domain: { glob: "src/domain/**", lines: 95, branches: 95 },
+	storage: { glob: "src/infrastructure/storage.ts", lines: 95, branches: 90 },
 	application: { glob: "src/application/**", lines: 90, branches: 85 },
 	interfaces: { glob: "src/{api,cli}/**", lines: 90, branches: 85 },
 	infrastructure: {

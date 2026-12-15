@@ -28,6 +28,12 @@ function projectSettings(cwd: string): Settings {
 		throw error;
 	}
 }
+export const fixtureModels = async () => [
+	"demo/alpha",
+	"demo/beta",
+	"demo/extended",
+];
+
 // Deliberately limited to the lab's synthetic providers, exact enabledModels
 // entries and new sessions. Never ask RPC to predict its own result.
 export function fixtureFacts(cwd: string, env: Fixture): Facts {
@@ -39,7 +45,9 @@ export function fixtureFacts(cwd: string, env: Fixture): Facts {
 			target.profile !== profile ||
 			target.user !== "demo" ||
 			target.session !== "sample" ||
-			target.role !== "architect"
+			(target.role !== null &&
+				target.role !== "architect" &&
+				target.role !== "code-reviewer")
 		)
 			return null;
 		const trusted = env.CHILD_TRUST === "confirmed";
@@ -60,14 +68,34 @@ export function fixtureFacts(cwd: string, env: Fixture): Facts {
 			string,
 			{ apiKey?: string; models: { id: string; reasoning: boolean }[] }
 		> = read(join(profile, "models.json")).providers;
-		const available = new Map<string, boolean>();
+		const available = new Map<string, string[]>();
 		for (const [provider, config] of Object.entries(providers)) {
 			if (config.apiKey !== "synthetic") continue;
 			if ("modelOverrides" in config) return null;
 			for (const model of config.models) {
-				if (typeof model.reasoning !== "boolean" || "thinkingLevelMap" in model)
+				const max =
+					"thinkingLevelMap" in model &&
+					provider === "demo" &&
+					model.id === "extended" &&
+					JSON.stringify(model.thinkingLevelMap) === '{"max":"max"}';
+				if (
+					typeof model.reasoning !== "boolean" ||
+					("thinkingLevelMap" in model && !max)
+				)
 					return null;
-				available.set(`${provider}/${model.id}`, model.reasoning);
+				available.set(
+					`${provider}/${model.id}`,
+					model.reasoning
+						? [
+								"off",
+								"minimal",
+								"low",
+								"medium",
+								"high",
+								...(max ? ["max"] : []),
+							]
+						: ["off"],
+				);
 			}
 		}
 		const saved = settings.defaultModel
@@ -118,10 +146,7 @@ export function fixtureFacts(cwd: string, env: Fixture): Facts {
 					: model && available.has(model)
 						? "available"
 						: "unavailable",
-			supported:
-				model && available.get(model)
-					? ["off", "minimal", "low", "medium", "high"]
-					: ["off"],
+			supported: model ? (available.get(model) ?? []) : [],
 		};
 		switch (env.WRONG_FACT) {
 			case "version":

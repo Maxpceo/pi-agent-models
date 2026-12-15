@@ -5,10 +5,14 @@ export default async function probe(pi) {
 	const { registerMenu, wire } = await import(entry.href);
 	const home = process.env.HOME;
 	registerMenu(pi, async (cwd) => {
-		const { request, language } = JSON.parse(
+		const { request, language, edit } = JSON.parse(
 			readFileSync(`${home}/view.json`, "utf8"),
 		);
-		const view = await wire().menu({ ...request, cwd }, language);
+		const { fixtureFacts, fixtureModels } = await import("./facts.ts");
+		const app = edit
+			? wire(fixtureFacts(cwd, process.env), fixtureModels)
+			: wire();
+		const view = await app.menu({ ...request, cwd }, language);
 		writeFileSync(
 			`${home}/menu-build`,
 			JSON.stringify({

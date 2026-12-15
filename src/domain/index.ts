@@ -86,3 +86,38 @@ export function assess(
 	if (!thinking || !access.supported.length) return "unverified";
 	return access.supported.includes(thinking) ? null : "incompatible";
 }
+
+export type Personal = NonNullable<Assignments["personal"]>;
+
+// Absence is a value here: removing an override must survive a concurrent
+// change to its neighbour, but may not overwrite a change to the same field.
+export function reconcile(
+	base: Personal,
+	saved: Personal,
+	draft: Personal,
+): Required<Personal> | null {
+	const merged: Required<Personal> = { roles: {}, groups: {} };
+	for (const kind of ["roles", "groups"] as const) {
+		const names = new Set(
+			[base, saved, draft].flatMap((layer) => Object.keys(layer[kind] ?? {})),
+		);
+		for (const name of names) {
+			const pair: Pair<string> = {};
+			for (const field of ["model", "thinking"] as const) {
+				const before = base[kind]?.[name]?.[field];
+				const current = saved[kind]?.[name]?.[field];
+				const next = draft[kind]?.[name]?.[field];
+				if (before !== next && before !== current && current !== next)
+					return null;
+				const value = before === next ? current : next;
+				if (value !== undefined) pair[field] = value;
+			}
+			if (Object.keys(pair).length)
+				Object.defineProperty(merged[kind], name, {
+					value: pair,
+					enumerable: true,
+				});
+		}
+	}
+	return merged;
+}

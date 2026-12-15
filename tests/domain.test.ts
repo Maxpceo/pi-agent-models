@@ -170,3 +170,27 @@ test("only an explicitly compatible pair passes; no implicit downgrade", () => {
 	);
 	expect(assess("demo/plain", "off", plain, unrestricted)).toBeNull();
 });
+
+test("personal reconciliation merges sparse pairs without restoring a removed field", async () => {
+	const { reconcile } = await import("../src/domain/index.js");
+	const group = { groups: { strong: { model: "demo/beta" } } };
+	const base = { roles: { architect: { model: "pi", thinking: "high" } } };
+	const draft = { roles: { architect: { thinking: "high" } } };
+	const disk = {
+		roles: { architect: { model: "pi", thinking: "off" } },
+		...group,
+	};
+	expect(reconcile(base, disk, draft)).toEqual({
+		roles: { architect: { thinking: "off" } },
+		...group,
+	});
+	expect(reconcile(base, {}, {})).toEqual({ roles: {}, groups: {} });
+	expect(
+		reconcile(base, { roles: { architect: { model: "demo/alpha" } } }, draft),
+	).toBeNull();
+	expect(reconcile(base, {}, disk)).toBeNull();
+	expect(reconcile({}, group, group)).toEqual({ roles: {}, ...group });
+	expect(
+		reconcile({}, {}, JSON.parse('{"roles":{"__proto__":{"model":"pi"}}}')),
+	).toEqual(JSON.parse('{"roles":{"__proto__":{"model":"pi"}},"groups":{}}'));
+});

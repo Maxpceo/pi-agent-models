@@ -1,5 +1,6 @@
 """Exercise the visible narrow Pi terminal and two live sessions, never a prompt."""
 import copy
+import hashlib
 import fcntl
 import json
 import os
@@ -204,6 +205,83 @@ def verify_catalog():
     assert not (home / 'profile' / 'agent-models').exists()
 
 
+def verify_personal():
+    root = Path.cwd().resolve()
+    digest = hashlib.sha256(str(root).encode('utf-8')).hexdigest()
+    path = home / 'profile' / 'agent-models' / 'projects' / (digest+'.json')
+    data = {**request, 'catalog': {'architect':'strong', 'code-reviewer':'strong'},
+            'assignments': {'project': {'groups': {'strong': {'model':'demo/extended', 'thinking':'max'}},
+                                         'roles': {'architect': {'thinking':'max'}}}}}
+    def key(seq, *expected):
+        os.write(master, seq)
+        visible(list(expected))
+    def choose(field, options):
+        key(field, '› '+options[0])
+        for option in options[1:]: key(b'\x1b[B', '› '+option)
+    for language, role in [('ru','architect'), ('en','code-reviewer')]:
+        ru = language == 'ru'
+        title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
+        label = 'Модель' if ru else 'Model'
+        mine = 'Мои настройки' if ru else 'My settings'
+        save = 's Сохранить · Esc Отмена' if ru else 's Save · Esc Cancel'
+        previous = path.read_bytes() if path.exists() else None
+        view = {'request': {**data,'role':role},'language':language,'edit':True}
+        (home / 'view.json').write_text(json.dumps(view))
+        command('agent-models')
+        visible([title,'› '+role,label+': demo/extended'])
+        key(b'\r', ('Агент' if ru else 'Agent')+': '+role, 'Сейчас' if ru else 'Current')
+        visible([mine])
+        choose(b'm',['demo/alpha'])
+        key(b'\r','Несовместимый Thinking' if ru else 'Incompatible Thinking')
+        visible(['Сохранение недоступно · Esc Отмена' if ru else 'Save disabled · Esc Cancel'])
+        visible([label+': demo/alpha'])
+        visible(['Thinking: max'])
+        assert 'high' in ''.join(screen(terminal))
+        key(b's',mine)
+        assert (path.read_bytes() if path.exists() else None) == previous
+        if ru:
+            choose(b't',['off','minimal','low','medium','high'])
+            assert not any(line.strip()=='max' for line in screen(terminal))
+        else:
+            choose(b'm',['demo/alpha','demo/beta','demo/extended'])
+        key(b'\r',save)
+        key(b's',('Сохранено' if ru else 'Saved')+' · '+mine)
+        key(b'\x1b',title)
+        os.write(master,b'\x1b')
+        wait_for(lambda: title not in screen(terminal), 'closed personal card')
+        expected = ['demo/alpha','high'] if ru else ['demo/extended','max']
+        previous_count = len(starts())
+        result = subprocess.run(['/bin/bash',launcher,*flags],input=json.dumps(view['request']),text=True,
+                                capture_output=True,timeout=12,check=True)
+        reply = json.loads((home / 'reply').read_text())
+        assert reply['role']==role and reply['model']['scope']=='personal'
+        assert reply['thinking']['source']==('role' if ru else 'group')
+        assert starts()[previous_count:]==[flags+['--model',expected[0],'--thinking',expected[1]]]
+        state = next(v['data'] for v in map(json.loads,result.stdout.splitlines()) if v.get('command')=='get_state')
+        assert [state['model']['provider']+'/'+state['model']['id'],state['thinkingLevel']]==expected
+    assert json.loads(path.read_text()) == {'version':1,'groups':{},'roles':{
+        'architect':{'model':'demo/alpha','thinking':'high'},'code-reviewer':{'model':'demo/extended'}}}
+    # A filtered list still opens the full group. Cancel without rotating either version.
+    snapshot = path.read_bytes()
+    backup = Path(str(path)+'.bak')
+    previous_copy = backup.read_bytes()
+    del data['role']
+    (home / 'view.json').write_text(json.dumps({'request':data,'language':'en','edit':True}))
+    command('agent-models')
+    visible(['strong · 2'])
+    key(b'arch','strong · 1 / 2')
+    key(b'\x1b[C','Group: strong','Current')
+    visible(['code-reviewer'])
+    choose(b'm',['demo/alpha'])
+    key(b'\r','Incompatible Thinking')
+    key(b'\x1b','strong · 1 / 2')
+    os.write(master,b'\x1b')
+    wait_for(lambda: title not in screen(terminal),'closed group')
+    assert path.read_bytes()==snapshot
+    assert backup.read_bytes()==previous_copy
+    unchanged()
+
+
 def state_timeout(_signum, _frame):
     raise TimeoutError('Live agent did not answer get_state')
 
@@ -272,7 +350,9 @@ try:
     assert (home / 'requests').read_text() == ''
     assert json.loads((home / 'request.json').read_text()) == request
     assert (home / 'checks').read_text() == 'verify\nverify\n'
-    print('38 columns: RU/EN sources, catalog, filter, reset, details, errors, back, close; main, agent and unrelated argv unchanged')
+    verify_personal()
+    assert (home / 'requests').read_text() == ''
+    print('38 columns: RU/EN sources, catalog, keyboard, errors, personal saves, group cancellation, high/max repairs; main, agent and unrelated argv unchanged')
 finally:
     for child in children:
         child.terminate()

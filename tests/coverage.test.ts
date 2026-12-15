@@ -19,6 +19,7 @@ const floors = {
 	application: [90, 85],
 	interfaces: [90, 85],
 	infrastructure: [85, 80],
+	storage: [95, 90],
 	ui: [80, 75],
 } as const;
 function report(
@@ -73,13 +74,16 @@ function report(
 				application: path("application"),
 				interfaces: path("cli"),
 				infrastructure: path("startup"),
+				storage: join(cwd, "src/infrastructure/storage.ts"),
 				ui: path("menu"),
 			})) {
-				const value = (key: string) => ({
-					total: 100,
-					covered: score(id, key),
-					pct: score(id, key),
-				});
+				const value = (key: string) => {
+					// Infrastructure averages this sample with the equally sized storage
+					// sample. Keep storage green while varying only the aggregate floor.
+					const target = score(id, key);
+					const covered = id === "infrastructure" ? 2 * target - 100 : target;
+					return { total: 100, covered, pct: covered };
+				};
 				summary[file] = { lines: value("lines"), branches: value("branches") };
 			}
 			const rows = Array.from({ length: 200 }, (_, i) => i + 1);

@@ -2,6 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type {
 	Description,
 	DiscoveryInput,
+	Editor,
 	Fields,
 	Group,
 	Input,
@@ -58,6 +59,10 @@ export function bindMenu(operations: Operations) {
 	) => {
 		const t = language === "ru" ? ru : en;
 		const warnings: Record<string, string[]> = {
+			[errors.invalidPersonal[0]]: [t.invalidPersonal, t.repairPersonal],
+			[errors.personalType[0]]: [t.personalType, t.repairPersonal],
+			[errors.personalVersion[0]]: [t.personalVersion, t.repairPersonal],
+			[errors.unreadablePersonal[0]]: [t.unreadablePersonal, t.repairPersonal],
 			[errors.invalidModel[0]]: [t.invalidModel, t.fixModel],
 			[errors.invalidThinking[0]]: [t.invalidThinking, t.fixThinking],
 			[errors.failed[0]]: [t.verificationFailed, t.checkProfile],
@@ -80,6 +85,8 @@ export function bindMenu(operations: Operations) {
 			[errors.project[0]]: [t.projectError, t.checkProject],
 			[errors.main[0]]: [t.mainError, t.checkProject],
 			[errors.git[0]]: [t.gitError, t.checkProject],
+			[errors.catalog[0]]: [t.catalogError],
+			[errors.changed[0]]: [t.changed],
 		};
 		function warning({ reason, fix }: Description, card: boolean) {
 			if (!reason) return [];
@@ -91,10 +98,11 @@ export function bindMenu(operations: Operations) {
 			const message = warnings[reason] ?? [t.unverified, t.verifyChild];
 			return card ? message : message.slice(0, 1);
 		}
-		const { response, group } =
+		const load = async () =>
 			input && typeof input === "object" && "role" in input
 				? await operations.selected(input)
 				: { response: await operations.list(input), group: null };
+		const initial = await load();
 		function values(
 			fields: Description,
 			name: string | null,
@@ -135,12 +143,183 @@ export function bindMenu(operations: Operations) {
 			let details = false,
 				query = "",
 				cursor = 0;
+			let { response, group } = initial;
+			let editor: Editor | undefined;
+			let affected: string[] = [];
+			let busy = false,
+				notice = "",
+				offset = 0,
+				choice = 0;
+			type Option = {
+				label: string;
+				apply: () => Promise<Editor>;
+				member?: string;
+			};
+			let restore: Description | undefined;
+			async function previewMember(option?: Option) {
+				restore = option?.member
+					? (await option.apply()).members[choice]?.proposed
+					: undefined;
+			}
+			let picker: Option[] | undefined;
+			async function open(subject: { role: string } | { group: string }) {
+				if (!operations.open) return;
+				const { role: _, ...request } = { role: null, ...input };
+				const result = await operations.open(request, subject);
+				if ("kind" in result) {
+					affected = result.affected ?? [];
+					response = result;
+					editor = undefined;
+				} else editor = result;
+			}
+			async function change(card: Editor, key: string) {
+				const delta = key === "\x1b[A" ? -1 : key === "\x1b[B" ? 1 : 0;
+				if (picker) {
+					choice = Math.max(0, Math.min(choice + delta, picker.length - 1));
+					const option = picker[choice];
+					if (delta) await previewMember(option);
+					if (key === "\r" && option) editor = await option.apply();
+					if (key === "\r" || key === "\x1b") picker = undefined;
+					return;
+				}
+				if (delta) {
+					offset = Math.max(0, offset + delta);
+					return;
+				}
+				choice = offset = 0;
+				restore = undefined;
+				if (key === "\x1b") {
+					editor = undefined;
+					notice = "";
+					({ response, group } = await load());
+					rows = filter(response.kind === "list" ? response.groups : [], query);
+					cursor = Math.min(cursor, Math.max(0, rows.length - 1));
+					return;
+				}
+				if (key === "s" && card.canSave) {
+					const result = await card.save();
+					if (typeof result !== "string") {
+						if ("kind" in result) {
+							notice = [
+								...(result.role ? [result.role] : []),
+								...warning(result, true),
+							].join(" · ");
+							return;
+						}
+						editor = result;
+						notice = t.review;
+						return;
+					}
+					notice =
+						result === "conflict"
+							? t.collision
+							: result === "saved"
+								? `${t.saved} · ${t.mine}`
+								: t[result];
+					if (result === "saved")
+						await open(
+							card.members.length ? { group: card.name } : { role: card.name },
+						);
+					return;
+				}
+				notice = "";
+				if (key === "r") editor = await card.edit({});
+				if (key === "u" && card.members.length) {
+					picker = card.members.map(({ role }) => ({
+						label: `${t.resetField} · ${role}`,
+						member: role,
+						apply: () => card.edit({ member: role }),
+					}));
+					await previewMember(picker[0]);
+				}
+				if (key === "m" || key === "t") {
+					const field = key === "m" ? "model" : "thinking";
+					const reset = await card.edit({ field });
+					const fallback = values(
+						reset.proposed,
+						card.group,
+						null,
+						undefined,
+						true,
+					)[key === "m" ? 0 : 1];
+					picker = [
+						...(key === "m" ? card.models : card.levels).map((value) => ({
+							label: value,
+							apply: () => card.edit({ field, value }),
+						})),
+						{ label: t.follow, apply: () => card.edit({ field, value: "pi" }) },
+						{
+							label: `${t.resetField} · ${fallback}`,
+							apply: async () => reset,
+						},
+					];
+				}
+			}
 			let rows = filter(response.kind === "list" ? response.groups : [], query);
 			function render(width: number) {
 				const limit = height?.() ?? Infinity;
 				if (limit <= 0) return [];
 				const lines = (...labels: string[]) =>
 					labels.flatMap((label) => wrap(label, width));
+				if (editor) {
+					const card = editor;
+					const title = `${card.members.length ? t.group : t.card}: ${card.name}`;
+					if (picker) {
+						const hints = lines(t.pick);
+						const preview = restore
+							? lines(...values(restore, card.group), ...warning(restore, true))
+							: [];
+						const room = Math.max(1, limit - hints.length - 1 - preview.length);
+						const choices = picker.map(({ label }, i) =>
+							lines(`${i === choice ? "›" : " "} ${label}`),
+						);
+						const before = choices.slice(0, choice).flat();
+						const start = Math.max(
+							0,
+							before.length + (choices[choice]?.length ?? 0) - room,
+						);
+						return [
+							ellipsize(title, width),
+							...choices
+								.flat()
+								.slice(
+									Math.min(start, before.length),
+									Math.min(start, before.length) + room,
+								),
+							...preview,
+							...hints,
+						].slice(0, limit);
+					}
+					const labels = lines(
+						title,
+						...(notice ? [notice] : []),
+						t.current,
+						...values(card.current, card.group),
+						...warning(card.current, true),
+						t.mine,
+						t.audience,
+						t.forecast,
+						...values(card.proposed, card.group),
+						...warning(card.proposed, true),
+						...card.members.flatMap(({ role, proposed }) => [
+							role,
+							...values(proposed, card.group, card.proposed, undefined, true),
+							...warning(proposed, true),
+						]),
+					);
+					const hints = lines(
+						t.fields,
+						...(card.members.length ? [t.member] : []),
+						`${card.canSave ? t.save : t.disabled} · ${t.cancel}`,
+						t.scroll,
+					);
+					const room = Math.max(1, limit - hints.length);
+					offset = Math.max(0, Math.min(offset, labels.length - room));
+					return [...labels.slice(offset, offset + room), ...hints].slice(
+						0,
+						limit,
+					);
+				}
 				function shortPanel(
 					labels: string[],
 					fields: Description,
@@ -157,14 +336,20 @@ export function bindMenu(operations: Operations) {
 				}
 				if (response.kind === "denied") {
 					const messages: Record<string, string> = {
-						"Catalog read failed": t.catalogError,
 						"Ambiguous launch name": `${t.conflict}: ${response.role}`,
 						"Unknown launch name": t.unknownRole,
 					};
 					const message = warnings[response.reason] ?? [
 						messages[response.reason] ?? t.invalid,
 					];
-					return lines(...message, t.dismiss).slice(0, limit);
+					return lines(
+						...(notice ? [notice] : []),
+						...message,
+						...(affected.length
+							? [`${t.affected}: ${affected.join(", ")}`]
+							: []),
+						t.dismiss,
+					).slice(0, limit);
 				}
 				const item = response.kind === "preview" ? response : rows[cursor];
 				if (item && (details || response.kind === "preview")) {
@@ -281,7 +466,7 @@ export function bindMenu(operations: Operations) {
 						),
 					};
 				}
-				const footer = lines(t.navigate);
+				const footer = lines(operations.open ? t.editKeys : t.navigate);
 				const room = limit - footer.length;
 				let { heading, body } = entry(selected, true);
 				// Compact the selection before dropping an active filter or the first notice.
@@ -349,8 +534,34 @@ export function bindMenu(operations: Operations) {
 				return [...intro, ...page, ...footer];
 			}
 			return {
-				render,
+				render(width: number) {
+					const rows = render(width);
+					if (busy && rows.length) rows[0] = ellipsize(t.busy, width);
+					return rows;
+				},
 				handleInput(key: string) {
+					if (busy) return;
+					const active = response.kind === "preview" ? response : rows[cursor];
+					const named = active && "group" in active ? active.group.name : group;
+					let pending: Promise<void> | undefined;
+					if (editor) pending = change(editor, key);
+					else if (operations.open && active && response.kind !== "denied") {
+						if (key === "\r") pending = open({ role: active.role });
+						else if (key === "\x1b[C" && named)
+							pending = open({ group: named });
+					}
+					if (pending) {
+						busy = true;
+						redraw();
+						return pending
+							.catch(() => {
+								notice = t.writeFailed;
+							})
+							.finally(() => {
+								busy = false;
+								redraw();
+							});
+					}
 					if (key === "\x1b" && !details) return close();
 					if (response.kind === "denied") return;
 					if (key === "\x1b") details = false;
@@ -381,7 +592,7 @@ export function bindMenu(operations: Operations) {
 				invalidate() {},
 			};
 		}
-		return { response, component };
+		return { response: initial.response, component };
 	};
 }
 export function registerMenu(

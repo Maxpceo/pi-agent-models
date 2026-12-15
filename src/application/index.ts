@@ -5,7 +5,9 @@ import {
 	buildCatalog,
 	type CatalogEntry,
 	type Field,
+	type Personal,
 	type Rules,
+	reconcile,
 	type Selection,
 	select,
 } from "../domain/index.js";
@@ -101,8 +103,55 @@ export type List = Version & {
 	malformed: string[];
 	conflicts: string[];
 };
+type OpenResult = Editor | (Denied & { affected?: string[] });
+type SaveResult = SaveStatus | Editor | Denied;
+type PersonalError =
+	| "changed"
+	| "unreadablePersonal"
+	| "invalidPersonal"
+	| "personalVersion"
+	| "personalType";
+type Read =
+	{ raw: string; document: unknown } | { error: PersonalError } | null;
+export type Storage = {
+	read: (file: string) => Promise<Read>;
+	lock: <T>(
+		project: Project,
+		run: () => Promise<T>,
+	) => Promise<T | "unsafeLocation" | "locked" | "permission">;
+	replace: (
+		project: Project,
+		previous: string | null,
+		next: Required<Personal>,
+	) => Promise<"saved" | "changed" | "permission" | "backupFailed">;
+};
+export type Models = () => Promise<string[]>;
+type Subject = { role: string } | { group: string };
+type Edit = { member?: string; field?: Field; value?: string };
+type SaveStatus =
+	| "saved"
+	| "conflict"
+	| "writeFailed"
+	| "locked"
+	| "unsafeLocation"
+	| "permission"
+	| "backupFailed"
+	| PersonalError;
+export type Editor = {
+	name: string;
+	group: string | null;
+	current: Description;
+	proposed: Description;
+	members: { role: string; proposed: Description }[];
+	models: string[];
+	levels: string[];
+	canSave: boolean;
+	edit: (edit: Edit) => Promise<Editor>;
+	save: () => Promise<SaveResult>;
+};
 type Selected = { response: Preview | Denied; group: string | null };
 export type Operations = {
+	open?: (input: ListInput, subject: Subject) => Promise<OpenResult>;
 	list: (input: unknown) => Promise<List | Denied>;
 	selected: (input: unknown) => Promise<Selected>;
 	preview: (input: unknown) => Promise<Preview | Denied>;
@@ -194,6 +243,9 @@ function valid<M extends Mode>(o: unknown, mode: M): o is Request<M> {
 	return text(o.project) && !custom && "catalog" in o;
 }
 type Snapshot = ReturnType<typeof buildCatalog> & {
+	location: Project | null;
+	previous: string | null;
+	personalError: PersonalError | null;
 	context: Omit<Context, "role">;
 	verification: ProjectError | { profile: string; rules: Rules };
 	malformed: string[];
@@ -203,6 +255,26 @@ export const rulePath = ".pi/agent-models.rules.json";
 const restoreModel =
 	"Restore access and retry or explicitly choose another model.";
 export const errors = {
+	changed: [
+		"Personal settings changed during read",
+		"Retry with a stable personal file.",
+	],
+	unreadablePersonal: [
+		"Cannot read personal settings",
+		"Check file permissions and retry.",
+	],
+	invalidPersonal: [
+		"Invalid personal settings JSON",
+		"Repair the personal settings file.",
+	],
+	personalVersion: [
+		"Unsupported personal settings version",
+		"Check the personal settings version.",
+	],
+	personalType: [
+		"Invalid personal assignment or file structure",
+		"Check all personal role and group assignments.",
+	],
 	invalidRules: [
 		`Invalid project rules: ${rulePath}`,
 		"Repair the main worktree rules and retry.",
@@ -253,6 +325,8 @@ export const errors = {
 		"Provide one catalog role and protocol v1 input. Use drafts only for preview.",
 	],
 } as const;
+const blockedByPersonal = ({ model, thinking }: Fields) =>
+	model.scope !== "session" || thinking.scope !== "session";
 const modelId = (id: string) =>
 	/^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+$/.test(id);
 const level = (v: string) =>
@@ -290,10 +364,40 @@ function bound(proof: Proof, target: Target, actions: Actions) {
 		proof.supported.every(level)
 	);
 }
+function validPersonal(data: unknown): data is Personal {
+	if (!assignments({ personal: data })) return false;
+	for (const map of Object.values(data as Personal))
+		for (const { model, thinking } of Object.values(map)) {
+			if (model !== undefined && model !== "pi" && !modelId(model))
+				return false;
+			if (thinking !== undefined && thinking !== "pi" && !level(thinking))
+				return false;
+		}
+	return true;
+}
+function loadPersonal(read: Read, options: Assignments): PersonalError | null {
+	if (read === null) return null;
+	if ("error" in read) return read.error;
+	const doc = read.document;
+	if (
+		!record(doc) ||
+		!only(doc, ["version", "roles", "groups"]) ||
+		!record(doc.roles) ||
+		!record(doc.groups)
+	)
+		return "personalType";
+	if (doc.version !== 1) return "personalVersion";
+	const data = { roles: doc.roles, groups: doc.groups };
+	if (!validPersonal(data)) return "personalType";
+	options.personal = data;
+	return null;
+}
 export function createOperations(
 	packageVersion: string,
 	facts?: Facts,
 	ports?: DiscoveryPorts,
+	storage?: Storage,
+	models?: Models,
 ): Operations {
 	const version = { protocolVersion: 1 as const, packageVersion };
 	async function prepare<M extends Mode, T>(
@@ -316,7 +420,8 @@ export function createOperations(
 			fix: errors[code][1],
 		});
 		if (!valid(data, mode)) return deny("invalid");
-		const { cwd, user, session, role, catalog, assignments } = data;
+		const { cwd, user, session, role, catalog } = data;
+		const assignments = { ...data.assignments };
 		let entries: CatalogEntry[] = [];
 		let malformed: string[] = [];
 		if (!ports) return deny("project");
@@ -348,9 +453,20 @@ export function createOperations(
 		if (role && membership.conflicts.has(role)) return deny("conflict");
 		if (role && !membership.members.has(role))
 			return deny("discovery" in data ? "unknown" : "invalid");
+		const location = "error" in found ? null : found;
+		const read =
+			location && storage ? await storage.read(location.personalFile) : null;
+		const personalError = loadPersonal(read, assignments);
+		if (personalError) {
+			delete assignments.personal;
+			delete assignments.project;
+		}
 		return run(
 			{
 				...membership,
+				location,
+				personalError,
+				previous: read && "raw" in read ? read.raw : null,
 				verification:
 					"error" in found
 						? found
@@ -371,6 +487,7 @@ export function createOperations(
 		snapshot: Snapshot,
 		role: string | null,
 		fields: Fields,
+		levels?: string[],
 	) {
 		const deny = (code: keyof typeof errors, known = fields, suffix = "") => ({
 			...known,
@@ -378,6 +495,8 @@ export function createOperations(
 			fix: errors[code][1] + suffix,
 		});
 		const { model, thinking } = fields;
+		if (snapshot.personalError && blockedByPersonal(fields))
+			return deny(snapshot.personalError);
 		if (model.value !== null && !modelId(model.value))
 			return deny("invalidModel");
 		if (thinking.value !== null && !level(thinking.value))
@@ -402,6 +521,7 @@ export function createOperations(
 			model: { ...model, value: proof?.model ?? model.value },
 			thinking: { ...thinking, value: proof?.thinking ?? thinking.value },
 		};
+		if (proof) levels?.push(...proof.supported);
 		const issue = assess(known.model.value, known.thinking.value, proof, rules);
 		if (issue === "incompatible")
 			return deny(issue, known, proof?.supported.join(", "));
@@ -437,9 +557,19 @@ export function createOperations(
 						...version,
 						kind: "preview",
 						role,
-						current: await describe(snapshot, role, input.assignments, group),
+						current: await describe(
+							snapshot,
+							role,
+							snapshot.assignments,
+							group,
+						),
 						proposed: input.draft
-							? await describe(snapshot, role, input.draft, group)
+							? await describe(
+									{ ...snapshot, personalError: null },
+									role,
+									input.draft,
+									group,
+								)
 							: null,
 					},
 				};
@@ -447,8 +577,193 @@ export function createOperations(
 		);
 		return "kind" in result ? { response: result, group: null } : result;
 	}
+	async function open(
+		raw: ListInput,
+		subject: Subject,
+		store: Storage,
+		choices: Models,
+	) {
+		const input = structuredClone(raw);
+		const role = "role" in subject ? subject.role : null;
+		const name = "group" in subject ? subject.group : subject.role;
+		const affected = (s: Snapshot) =>
+			[...s.members].filter(([id, group]) =>
+				role === null ? group === name : id === role,
+			);
+		return prepare(input, "list", async (initial): Promise<OpenResult> => {
+			const membership = affected(initial);
+			const refuse = (code: keyof typeof errors): Denied => ({
+				...version,
+				kind: "denied",
+				role,
+				...select({}, role, null),
+				reason: errors[code][0],
+				fix: errors[code][1],
+			});
+			if ("error" in initial.verification)
+				return refuse(initial.verification.error);
+			if (!initial.location) return refuse("project");
+			const project = initial.location;
+			if (!membership.length) return refuse("unknown");
+			if (initial.personalError)
+				return {
+					...refuse(initial.personalError),
+					affected: membership
+						.filter(([id, group]) =>
+							blockedByPersonal(select(initial.assignments, id, group)),
+						)
+						.map(([id]) => id),
+				};
+			if (!validPersonal(initial.assignments.personal ?? {}))
+				return refuse("personalType");
+			const group = role === null ? name : (initial.members.get(role) ?? null);
+			let ids: string[];
+			try {
+				ids = (await choices()).filter((id) => text(id) && modelId(id));
+			} catch {
+				return refuse("failed");
+			}
+			async function commit(
+				base: Personal,
+				draft: Personal,
+			): Promise<SaveResult> {
+				return prepare(input, "list", async (fresh): Promise<SaveResult> => {
+					if ("error" in fresh.verification)
+						return refuse(fresh.verification.error);
+					if (
+						fresh.location?.personalFile !== project.personalFile ||
+						affected(fresh).length !== membership.length ||
+						membership.some(([id, group]) => fresh.members.get(id) !== group)
+					)
+						return "conflict";
+					if (fresh.personalError) return fresh.personalError;
+					const merged = reconcile(
+						base,
+						fresh.assignments.personal ?? {},
+						draft,
+					);
+					if (!merged) return "conflict";
+					if (!validPersonal(merged)) return "personalType";
+					const checked = await forecast(fresh, merged);
+					const transient = [
+						"failed",
+						"untrusted",
+						"unverified",
+						"offline",
+						"unavailable",
+						"invalidRules",
+						"unreadableRules",
+					] as const;
+					let retry: Denied | undefined;
+					for (const row of [
+						{ role, proposed: checked.proposed },
+						...checked.members,
+					]) {
+						if (!row.proposed.reason) continue;
+						const code = transient.find(
+							(code) => errors[code][0] === row.proposed.reason,
+						);
+						if (!code) return checked;
+						retry ??= { ...refuse(code), ...row.proposed, role: row.role };
+					}
+					if (retry) return retry;
+					// A lost acknowledgement must not rotate the backup on retry.
+					if (!checked.canSave && fresh.previous !== null) return "saved";
+					return store.replace(project, fresh.previous, merged);
+				});
+			}
+			async function forecast(
+				snapshot: Snapshot,
+				draft: Personal,
+			): Promise<Editor> {
+				const base = snapshot.assignments.personal ?? {};
+				const options = { ...snapshot.assignments, personal: draft };
+				const levels: string[] = [];
+				const current = await describe(
+					snapshot,
+					role,
+					snapshot.assignments,
+					group,
+				);
+				const result = await check(
+					snapshot,
+					role,
+					select(options, role, group),
+					levels,
+				);
+				const proposed: Description =
+					"reason" in result
+						? result
+						: { model: result.model, thinking: result.thinking };
+				const members =
+					role === null
+						? await Promise.all(
+								membership.map(async ([id]) => ({
+									role: id,
+									proposed: await describe(snapshot, id, options, group),
+								})),
+							)
+						: [];
+				const valid =
+					!proposed.reason &&
+					members.every((m) => !m.proposed.reason) &&
+					validPersonal(draft);
+				const changed =
+					JSON.stringify(reconcile(base, base, draft)) !==
+					JSON.stringify(reconcile(base, base, base));
+				return {
+					name,
+					group,
+					current,
+					proposed,
+					members,
+					levels,
+					models: ids,
+					canSave: valid && changed,
+					async edit({ member, field, value }) {
+						if (
+							member !== undefined &&
+							!members.some((row) => row.role === member)
+						)
+							throw Error("Unknown group member");
+						const kind = role !== null || member ? "roles" : "groups";
+						const id = member ?? name;
+						const pair = { ...draft[kind]?.[id] };
+						if (field) {
+							if (value === undefined) delete pair[field];
+							else pair[field] = value;
+						}
+						const map = { ...draft[kind], [id]: pair };
+						if (!field || !Object.keys(pair).length) delete map[id];
+						return forecast(snapshot, { ...draft, [kind]: map });
+					},
+					async save() {
+						if (!valid || !changed) return "changed";
+						try {
+							return await store.lock(project, async () => {
+								for (let attempts = 0; attempts < 3; attempts++) {
+									const outcome = await commit(base, draft);
+									if (outcome !== "changed") return outcome;
+								}
+								return "changed";
+							});
+						} catch {
+							return "writeFailed";
+						}
+					},
+				};
+			}
+			return forecast(initial, initial.assignments.personal ?? {});
+		});
+	}
 	return {
 		selected,
+		...(storage && models
+			? {
+					open: (raw: ListInput, subject: Subject) =>
+						open(raw, subject, storage, models),
+				}
+			: {}),
 		async preview(raw) {
 			return (await selected(raw)).response;
 		},
@@ -456,12 +771,12 @@ export function createOperations(
 			return prepare(
 				raw,
 				"launch",
-				async (snapshot, { role, assignments }): Promise<Launch> => {
+				async (snapshot, { role }): Promise<Launch> => {
 					const group = snapshot.members.get(role) ?? null;
 					const result = await check(
 						snapshot,
 						role,
-						select(assignments, role, group),
+						select(snapshot.assignments, role, group),
 					);
 					return "reason" in result
 						? { ...version, role, kind: "denied", ...result }

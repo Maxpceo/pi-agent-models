@@ -64,11 +64,11 @@ No global package, provider key or private tools are needed.
 
 - `npm run lint`, `npm run typecheck`, `npm run boundaries`, `npm run build`
 - `npm test -- tests/domain.test.ts` (substitute `application`, `contracts`,
-  `boundaries`, `hooks`, `readme` or `coverage` for a focused run);
+  `storage`, `boundaries`, `hooks`, `readme` or `coverage` for a focused run);
   `npm run test:launch` for offline Pi and PTY.
 - `npm test` builds and runs all tests. `npm run check` also reports line and
   branch coverage for selection and restrictions independently (and the combined
-  domain), application, API/CLI, infrastructure (including
+  domain), application, API/CLI, storage (95% lines / 90% branches) and infrastructure (including
   startup), UI and the project. Unloaded product files count. Separate process
   runs do not count as in-process coverage. CI compares with the base revision
   when it has a suite. For local comparison set `BASE_REVISION` to its commit
@@ -84,11 +84,21 @@ No global package, provider key or private tools are needed.
 
 `startup` wires the three independent entry points (menu, ESM API and JSON
 CLI) to the same application operations. Infrastructure finds the project,
-reads the catalog and checks the rules file. It does not choose a model.
+reads the catalog and rules, and manages personal files. It does not choose a model.
 The pure domain builds membership, selects model and Thinking separately and
-assesses restrictions, availability and compatibility. The application uses
-those decisions for both display and fresh authorization. Assignments are
-inputs: this example does not persist settings.
+assesses restrictions, availability and compatibility. It reconciles edits
+field by field, including removal. Application operations load one snapshot
+for display or launch and recheck all affected pairs under the project lock
+on save. Only the editor gets a model list; launch still requires fresh evidence.
+See [personal settings](README.md#personal-settings) for the format and rollback.
+
+Use `npm test -- tests/{domain,application,contracts,storage}.test.ts` in Bash
+for focused checks. Storage tests use temporary profiles and Node 24’s built-in
+SQLite exclusive transaction as a local interprocess lock keyed by project ID.
+Check interruption before and after each rename and lock release after SIGKILL
+on macOS and Ubuntu. Do not remove the lock file during use. The lock coordinates
+local editors, not external tools or remote filesystems. Tests do not simulate
+power loss; a killed process can leave private staging files outside Git.
 
 To model another project, supply its role catalog or use discovery, and pass
 the target working directory and context to the same operations. A launcher

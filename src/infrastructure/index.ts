@@ -224,7 +224,11 @@ export async function findProject(
 			taskRoot,
 			catalogDir,
 			profile,
-			personalFile: join(profile, "agent-models/projects", `${project}.json`),
+			personalFile: join(
+				profileDir,
+				"agent-models/projects",
+				`${project}.json`,
+			),
 		};
 	} catch {
 		return { error };
@@ -233,3 +237,6 @@ export async function findProject(
 
 export { readCatalog } from "./catalog.js";
 export { readRules } from "./rules.js";
+
+import { createStorage } from "./storage.js";
+export const storage = createStorage(gitRead);
