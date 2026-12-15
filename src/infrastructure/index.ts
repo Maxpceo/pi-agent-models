@@ -69,6 +69,15 @@ function profilePath() {
 async function canonicalIfPresent(path: string) {
 	return (await metadata(path)) ? realpath(path) : path;
 }
+// Keep the same identity when a lock creates a missing profile below a link.
+async function canonicalProfile(root: string) {
+	const suffix: string[] = [];
+	while (!(await metadata(root))) {
+		suffix.unshift(basename(root));
+		root = dirname(root);
+	}
+	return join(await realpath(root), ...suffix);
+}
 async function nearest(cwd: string, personal: string[], stopBefore?: string) {
 	let marker: string | null = null;
 	for (let root = cwd; ; root = dirname(root)) {
@@ -161,7 +170,7 @@ export async function findProject(
 		if (!isAbsolute(request.cwd)) return { error };
 		const cwd = await realpath(request.cwd);
 		const profile = profilePath();
-		const profileDir = await canonicalIfPresent(profile);
+		const profileDir = await canonicalProfile(profile);
 		if ((await metadata(profileDir))?.isDirectory() === false) return { error };
 		const personal = [profileDir];
 		error = "git";
@@ -247,14 +256,10 @@ export const languageStorage: LanguageStorage = {
 	...storage.language,
 	read: storage.read,
 	async file() {
-		// Resolve existing ancestors before the lock can create a missing profile.
-		let root = profilePath();
-		const suffix = ["agent-models/settings.json"];
-		while (!(await metadata(root))) {
-			suffix.unshift(basename(root));
-			root = dirname(root);
-		}
-		return join(await realpath(root), ...suffix);
+		return join(
+			await canonicalProfile(profilePath()),
+			"agent-models/settings.json",
+		);
 	},
 	auto() {
 		const { LC_ALL, LC_MESSAGES, LANG } = process.env;

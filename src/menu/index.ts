@@ -239,6 +239,7 @@ export function bindMenu(operations: Operations) {
 			let { response, group, fileNotice } = initial;
 			let dialog: "scope" | "discard" | "confirm" | Conflict | undefined;
 			let requiredHeight: number | undefined;
+			let conflictOffset = 0;
 			const choiceVisible = () =>
 				requiredHeight !== undefined &&
 				(height?.() ?? Infinity) >= requiredHeight;
@@ -468,6 +469,14 @@ export function bindMenu(operations: Operations) {
 				}
 				const conflict = typeof dialog === "object" ? dialog : undefined;
 				if (conflict) {
+					if (key === "\x1b[D" || key === "\x1b[C") {
+						requiredHeight = undefined;
+						conflictOffset = Math.max(
+							0,
+							conflictOffset + (key === "\x1b[D" ? -1 : 1),
+						);
+						return;
+					}
 					if (delta) requiredHeight = undefined;
 					choice = Math.max(0, Math.min(choice + delta, 1));
 					if (key === "\x1b") dialog = undefined;
@@ -508,6 +517,7 @@ export function bindMenu(operations: Operations) {
 						if ("resolve" in result) {
 							requiredHeight = undefined;
 							dialog = result;
+							conflictOffset = 0;
 							notice = undefined;
 							return;
 						}
@@ -634,13 +644,60 @@ export function bindMenu(operations: Operations) {
 						const { kind, name, field, saved, draft } = dialog;
 						const describe = (value: string | undefined) =>
 							value === "pi" ? t.follow : (value ?? t.resetField);
-						return visibleChoices(
+						const subject = kind === "groups" ? t.group : t.card;
+						const label = field === "model" ? t.model : "Thinking";
+						const current = `${choice === 0 ? "›" : " "} ${t.alreadySaved}`;
+						const mine = `${choice === 1 ? "›" : " "} ${t.myDraft}`;
+						const question = [
 							t.which,
 							scopeName(card.scope),
-							`${kind === "groups" ? t.group : t.card}: ${name} · ${field === "model" ? t.model : "Thinking"}`,
-							`${choice === 0 ? "›" : " "} ${t.alreadySaved}: ${describe(saved)}`,
-							`${choice === 1 ? "›" : " "} ${t.myDraft}: ${describe(draft)}`,
+							`${subject}: ${name} · ${label}`,
+							`${current}: ${describe(saved)}`,
+							`${mine}: ${describe(draft)}`,
 							t.conflictKeys,
+						];
+						if (lines(...question).length <= limit)
+							return visibleChoices(...question);
+
+						// Scroll the three names together, never the selection or action labels.
+						const heading = [
+							t.which,
+							scopeName(card.scope),
+							`${subject} · ${label}`,
+						];
+						const hints = [t.longModel, t.conflictKeys];
+						const who = lines(name);
+						const before = lines(describe(saved));
+						const after = lines(describe(draft));
+						const progress = (title: string, value: string[], end: number) =>
+							`${title} ${Math.min(end, value.length)}/${value.length}`;
+						const fixed = lines(
+							...heading,
+							progress(current, before, Infinity),
+							progress(mine, after, Infinity),
+							...hints,
+						);
+						const room = Math.floor((limit - fixed.length) / 3);
+						if (room < 1) return lines(t.enlarge).slice(0, limit);
+						conflictOffset = Math.min(
+							conflictOffset,
+							Math.max(room, who.length, before.length, after.length) - room,
+						);
+						const portion = (part: string[]) => {
+							const start = Math.min(
+								conflictOffset,
+								Math.max(0, part.length - room),
+							);
+							return part.slice(start, start + room);
+						};
+						return visibleChoices(
+							...heading,
+							...portion(who),
+							progress(current, before, conflictOffset + room),
+							...portion(before),
+							progress(mine, after, conflictOffset + room),
+							...portion(after),
+							...hints,
 						);
 					}
 					if (dialog === "scope" || dialog === "discard") {

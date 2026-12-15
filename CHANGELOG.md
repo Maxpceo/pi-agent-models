@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Scroll long names in assignment conflicts without resizing the terminal.
+- Fix a false first-save conflict when a new profile has a symlinked parent.
 - Navigate and fold groups, search agents and provider/model IDs independently
   and return to each cursor with the keyboard. The group editor now opens with
   Enter on its heading (or `g` in a single-agent preview), not →. Choose Auto,

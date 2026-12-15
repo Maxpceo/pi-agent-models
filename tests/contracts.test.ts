@@ -2690,6 +2690,91 @@ test.each(["ru", "en"] as const)(
 	},
 );
 
+test.each([false, true])(
+	"first personal save to a missing profile, linked parent=%s",
+	async (linked) => {
+		const { app } = editing();
+		const real = mkdtempSync(join(sandbox, "parent-"));
+		const alias = `${real}-link`;
+		symlinkSync(real, alias);
+		vi.stubEnv("PI_CODING_AGENT_DIR", join(linked ? alias : real, "new"));
+		const sub = mkdtempSync(join(cwd, "sub-"));
+		const panel = (await app.menu({ ...input, cwd: sub }, "en")).component(
+			vi.fn(),
+			vi.fn(),
+		);
+		for (const key of ["\r", ...selectBeta, "s"]) await panel.handleInput(key);
+		expect(panel.render(80).join("\n")).toContain("Saved");
+		expect(await app.api.preview(input)).toMatchObject({
+			current: { model: { scope: "personal", value: "demo/beta" } },
+		});
+	},
+);
+
+test.each(["ru", "en"] as const)(
+	"%s long assignment conflict stays readable and actionable at 38 columns",
+	async (lang) => {
+		const { file } = editing();
+		const role = `review-${"x".repeat(250)}-end`;
+		const draft = `demo/${"a".repeat(337)}`;
+		const saved = `${draft}${"a".repeat(38)}`;
+		const app = wire(
+			(actions, target) =>
+				mockFacts({
+					model:
+						actions.model.action === "send"
+							? actions.model.value
+							: "demo/alpha",
+					thinking: "off",
+				})(actions, target),
+			async () => [draft, saved],
+		);
+		const panel = (
+			await app.menu(
+				{ ...input, role, catalog: { [role]: null }, assignments: {} },
+				lang,
+			)
+		).component(vi.fn(), vi.fn(), () => 27);
+		const press = async (...keys: string[]) => {
+			for (const key of keys) await panel.handleInput(key);
+			const lines = panel.render(38);
+			expect(lines.length).toBeLessThanOrEqual(27);
+			for (const line of lines)
+				expect(visibleWidth(line)).toBeLessThanOrEqual(38);
+			return lines.join("");
+		};
+		await press("\r", "m", "\r");
+		const external = JSON.stringify({
+			...emptyPersonal,
+			roles: { [role]: { model: saved } },
+		});
+		writeFileSync(file, external);
+		const start = await press("s");
+		expect(start).toContain(
+			lang === "ru" ? "› Уже сохранено" : "› Already saved",
+		);
+		expect(start).toContain("review-");
+		expect(start.match(/demo\/a+/g)).toHaveLength(2);
+		const end = await press(...Array(12).fill("\x1b[C"));
+		expect(end).toContain("-end");
+		expect(end).toContain(
+			lang === "ru" ? "Уже сохранено 10/10" : "Already saved 10/10",
+		);
+		expect(end).toContain(lang === "ru" ? "Мой черновик 9/9" : "My draft 9/9");
+		expect(await press(...Array(12).fill("\x1b[D"))).toBe(start);
+		await press("\x1b");
+		expect(readFileSync(file, "utf8")).toBe(external);
+		await press("s");
+		await press("\x1b[B", "\r"); // Enter before the new selection was rendered
+		expect(readFileSync(file, "utf8")).toBe(external);
+		if (lang === "en") await press("\x1b[A");
+		expect(await press("\r")).toContain(lang === "ru" ? "Сохранено" : "Saved");
+		expect(JSON.parse(readFileSync(file, "utf8")).roles[role].model).toBe(
+			lang === "ru" ? draft : saved,
+		);
+	},
+);
+
 test.each(["permission", "lost reply"] as const)(
 	"retry after %s rechecks the saved choice even if the original model returns",
 	async (failure) => {

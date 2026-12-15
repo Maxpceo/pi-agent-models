@@ -198,6 +198,7 @@ changes and identical choices merge automatically. If two edits disagree
 on one field, compare **Already saved** and **My draft**. Removing an
 override is different from following Pi. Use ↑/↓ and Enter to keep a value
 and retry the save, or Esc to keep editing the entire draft without writing.
+If the names do not fit, use ←/→ to scroll through them together.
 The question holds no lock. The editor rereads both files, asks again if
 there is a new conflict and checks compatibility before writing.
 
