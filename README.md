@@ -159,8 +159,17 @@ Group changes include members hidden by search. Scroll the card with ↑/↓.
   Reading a valid shared file does refresh its private copy (see below).
 - Press `s` once to save for your profile in this project until reset. Fix
   incompatible pairs explicitly by changing the level or model. No downgrade
-  is automatic. On failure keep editing, or reopen after a conflicting edit.
+  is automatic. On failure you can keep editing the draft.
   Reopening the menu and every new launch read the file again, without restart.
+
+In both **My settings** and **Project settings**, saves briefly wait for
+other editors in the same project, including linked worktrees. Independent
+changes and identical choices merge automatically. If two edits disagree
+on one field, compare **Already saved** and **My draft**. Removing an
+override is different from following Pi. Use ↑/↓ and Enter to keep a value
+and retry the save, or Esc to keep editing the entire draft without writing.
+The question holds no lock. The editor rereads both files, asks again if
+there is a new conflict and checks compatibility before writing.
 
 Both protocol inputs locate `agent-models/projects/<id>.json` under the Pi
 profile (`PI_CODING_AGENT_DIR`, normally `~/.pi/agent`) using `cwd`, not the

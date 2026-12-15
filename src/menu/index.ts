@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type {
+	Conflict,
 	Description,
 	DiscoveryInput,
 	Editor,
@@ -172,7 +173,7 @@ export function bindMenu(operations: Operations) {
 				query = "",
 				cursor = 0;
 			let { response, group, fileNotice } = initial;
-			let dialog: "scope" | "discard" | "confirm" | undefined;
+			let dialog: "scope" | "discard" | "confirm" | Conflict | undefined;
 			let requiredHeight: number | undefined;
 			const choiceVisible = () =>
 				requiredHeight !== undefined &&
@@ -250,6 +251,16 @@ export function bindMenu(operations: Operations) {
 					if (key === "\r" || key === "\x1b") picker = undefined;
 					return;
 				}
+				const conflict = typeof dialog === "object" ? dialog : undefined;
+				if (conflict) {
+					if (delta) requiredHeight = undefined;
+					choice = Math.max(0, Math.min(choice + delta, 1));
+					if (key === "\x1b") dialog = undefined;
+					if (key !== "\r" || !choiceVisible()) return;
+					requiredHeight = undefined;
+					dialog = undefined;
+				}
+				const keep = choice ? "draft" : "saved";
 				if (delta) {
 					offset = Math.max(0, offset + delta);
 					return;
@@ -272,14 +283,22 @@ export function bindMenu(operations: Operations) {
 					cursor = Math.min(cursor, Math.max(0, rows.length - 1));
 					return;
 				}
-				if ((confirming || key === "s") && card.canSave) {
-					if (card.scope === "project" && !confirming) {
+				if ((conflict || confirming || key === "s") && card.canSave) {
+					if (card.scope === "project" && !confirming && !conflict) {
 						requiredHeight = undefined;
 						dialog = "confirm";
 						return;
 					}
-					const result = await card.save({ describeSharedChange: true });
+					const result = conflict
+						? await conflict.resolve(keep)
+						: await card.save({ describeSharedChange: true });
 					if (typeof result !== "string") {
+						if ("resolve" in result) {
+							requiredHeight = undefined;
+							dialog = result;
+							notice = "";
+							return;
+						}
 						if ("kind" in result) {
 							notice = [
 								...(result.role ? [result.role] : []),
@@ -349,6 +368,23 @@ export function bindMenu(operations: Operations) {
 					const card = editor;
 					const title = `${card.members.length ? t.group : t.card}: ${card.name}`;
 					const shared = card.scope === "project";
+					if (typeof dialog === "object") {
+						const { kind, name, field, saved, draft } = dialog;
+						const describe = (value: string | undefined) =>
+							value === "pi" ? t.follow : (value ?? t.resetField);
+						const question = lines(
+							t.which,
+							scopeName(card.scope),
+							`${kind === "groups" ? t.group : t.card}: ${name} · ${field === "model" ? t.model : "Thinking"}`,
+							`${choice === 0 ? "›" : " "} ${t.alreadySaved}: ${describe(saved)}`,
+							`${choice === 1 ? "›" : " "} ${t.myDraft}: ${describe(draft)}`,
+							t.conflictKeys,
+						);
+						if (question.length > limit)
+							return lines(t.enlarge).slice(0, limit);
+						if (!busy) requiredHeight = question.length;
+						return question;
+					}
 					if (dialog === "scope" || dialog === "discard") {
 						const options =
 							dialog === "scope"

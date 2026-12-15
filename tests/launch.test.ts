@@ -2186,3 +2186,66 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 		t.cleanup();
 	}
 }, 60000);
+
+test.each(["personal", "project"] as const)(
+	"both %s conflict decisions reach Pi from disk, including omitted flags and a fresh refusal",
+	async (scope) => {
+		const t = lab();
+		try {
+			const input = t.data;
+			const path =
+				scope === "project"
+					? join(t.cwd, ".pi/agent-models.json")
+					: settingsPath(t, digest(t.cwd));
+			const switchScope = scope === "project" ? ["p", down, enter] : [];
+			const save = scope === "project" ? ["s", enter] : ["s"];
+			for (const mine of [false, true]) {
+				rmSync(path, { force: true });
+				const writer = await editCard(t, input),
+					other = await editCard(t, input);
+				await writer(...switchScope, "m", down, enter);
+				await other(...switchScope, "m", down, down, down, enter, "t", enter);
+				expect(await writer(...save)).toContain("Saved");
+				const before = readFileSync(path);
+				expect(await other(...save)).toContain("My draft: Follow Pi");
+				expect(readFileSync(path)).toEqual(before);
+				const third = await editCard(t, input, true);
+				expect(
+					await third(...switchScope, "m", down, down, enter, ...save),
+				).toContain("Saved");
+				expect(await other(...(mine ? [down] : []), enter)).toContain("Saved");
+				const disk = JSON.parse(readFileSync(path, "utf8"));
+				expect(disk.groups.strong.model).toBe("demo/extended");
+				expect(disk.roles.architect).toEqual({
+					model: mine ? "pi" : beta,
+					thinking: "off",
+				});
+				await assignmentLaunch(
+					t,
+					input,
+					expectedField(mine ? alpha : beta, mine ? "role-pi" : "role", scope),
+					expectedField("off", "role", scope),
+					mine ? ["--thinking", "off"] : ["--model", beta, "--thinking", "off"],
+				);
+			}
+			t.env.OFFLINE_MODEL = alpha;
+			const before = counts(t);
+			const { answer, child } = await t.launch(
+				wire(fixtureFacts(t.cwd, t.env)).api,
+				input,
+			);
+			expect(answer).toMatchObject({
+				kind: "denied",
+				model: expectedField(alpha, "role-pi", scope),
+				thinking: expectedField("off", "role", scope),
+			});
+			expect(child).toBeNull();
+			expect(t.bash(input).status).toBe(1);
+			expect(JSON.parse(t.read("reply"))).toEqual(answer);
+			expect(counts(t)).toEqual(before);
+		} finally {
+			t.cleanup();
+		}
+	},
+	30000,
+);

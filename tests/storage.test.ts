@@ -125,6 +125,57 @@ test("a changed on-disk revision is detected before rotating the backup", async 
 	expect(readFileSync(`${file}.bak`, "utf8")).toBe("previous");
 });
 
+async function pendingSave(cwd: string, shared: boolean) {
+	const { wire } = await import("../src/startup/wire.js");
+	const { mockFacts } = await import("./facts.js");
+	const app = wire(
+		async (actions, target) =>
+			mockFacts({
+				model: "demo/alpha",
+				thinking:
+					actions.thinking.action === "send" ? actions.thinking.value : "low",
+			})(actions, target),
+		async () => [],
+	);
+	const panel = (
+		await app.menu(
+			{
+				protocolVersion: 1,
+				discovery: true,
+				cwd,
+				user: "demo",
+				session: "retry",
+				catalog: { architect: "strong" },
+				role: "architect",
+				assignments: {},
+			},
+			"en",
+		)
+	).component(vi.fn(), vi.fn());
+	const press = async (...keys: string[]) => {
+		for (const key of keys) {
+			await panel.handleInput(key);
+			panel.render(120);
+		}
+		return panel.render(120).join("\n");
+	};
+	const draft = shared
+		? await press("\r", "p", "\x1b[B", "\r", "t", "\r")
+		: await press("\x1b[C", "u", "\r", "m", "\r");
+	expect(draft).toContain("s Save");
+	return async (installed: boolean) => {
+		const writes = vi.spyOn(storage, "replace");
+		try {
+			expect(await press(...(shared ? ["s", "\r"] : ["s"]))).toContain(
+				"Saved ·",
+			);
+			expect(writes).toHaveBeenCalledTimes(installed ? 0 : 1);
+		} finally {
+			writes.mockRestore();
+		}
+	};
+}
+
 test.each(["backup", "install", "acknowledge"])(
 	"process death at %s: lock is exclusive, then reusable; both versions remain whole",
 	async (point) => {
@@ -132,6 +183,7 @@ test.each(["backup", "install", "acknowledge"])(
 		writeFileSync(file, raw);
 		const previous = JSON.stringify({ version: 1, roles: {}, groups: {} });
 		writeFileSync(`${file}.bak`, previous);
+		const retry = await pendingSave(project.taskRoot, false);
 		const child = spawn(
 			process.execPath,
 			[
@@ -183,6 +235,13 @@ test.each(["backup", "install", "acknowledge"])(
 		expect(readFileSync(`${file}.bak`, "utf8")).toBe(
 			point === "backup" ? previous : raw,
 		);
+		await retry(point === "acknowledge");
+		expect(readFileSync(`${file}.bak`, "utf8")).toBe(raw);
+		expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+			version: 1,
+			roles: {},
+			groups: { strong: { model: "pi" } },
+		});
 	},
 	12000,
 );
@@ -613,6 +672,7 @@ test.each(["prepare", "install", "acknowledge"])(
 		const before = snapshot();
 		expect(await storage.remember(location, raw)).toBe(true);
 		const next = { roles: { architect: { thinking: "off" } }, groups: {} };
+		const retry = await pendingSave(cwd, true);
 		const child = spawn(
 			process.execPath,
 			[
@@ -675,10 +735,13 @@ test.each(["prepare", "install", "acknowledge"])(
 				"utf8",
 			),
 		).toBe(raw);
-		const bytes = installed
-			? `${JSON.stringify({ version: 1, ...next }, null, 2)}\n`
-			: raw;
+		const bytes = `${JSON.stringify({ version: 1, ...next }, null, 2)}\n`;
+		expect(readFileSync(path, "utf8")).toBe(installed ? bytes : raw);
+		await retry(installed);
 		expect(readFileSync(path, "utf8")).toBe(bytes);
+		if (!installed && before[0])
+			before[0].status = ` M .pi/agent-models.json\n${before[0].status}`;
+		expect(snapshot()).toEqual(before);
 		expect(
 			await storage.lock(location, () =>
 				storage.replace(location, bytes, data, "project"),

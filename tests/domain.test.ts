@@ -187,8 +187,20 @@ test("personal reconciliation merges sparse pairs without restoring a removed fi
 	expect(reconcile(base, {}, {})).toEqual({ roles: {}, groups: {} });
 	expect(
 		reconcile(base, { roles: { architect: { model: "demo/alpha" } } }, draft),
-	).toBeNull();
-	expect(reconcile(base, {}, disk)).toBeNull();
+	).toStrictEqual({
+		kind: "roles",
+		name: "architect",
+		field: "model",
+		saved: "demo/alpha",
+		draft: undefined,
+	});
+	expect(reconcile(base, {}, disk)).toStrictEqual({
+		kind: "roles",
+		name: "architect",
+		field: "thinking",
+		saved: undefined,
+		draft: "off",
+	});
 	expect(reconcile({}, group, group)).toEqual({ roles: {}, ...group });
 	expect(
 		reconcile({}, {}, JSON.parse('{"roles":{"__proto__":{"model":"pi"}}}')),
@@ -207,7 +219,7 @@ test("shared removal merges with an independent Thinking change while a personal
 		roles: { architect: { thinking: "off" } },
 		groups: {},
 	});
-	if (!merged) throw Error();
+	if ("field" in merged) throw Error();
 	expect(
 		pick({
 			project: merged,
@@ -218,3 +230,43 @@ test("shared removal merges with an independent Thinking change while a personal
 		thinking: { ...role, value: "off" },
 	});
 });
+
+test.each(["saved", "draft"] as const)(
+	"reconcile binds %s to the shown field and persisted assignment, not the original base",
+	async (keep) => {
+		const { reconcile } = await import("../src/domain/index.js");
+		const base = { groups: { strong: { model: "demo/alpha" } } };
+		const draft = { groups: { strong: { model: "pi", thinking: "high" } } };
+		const conflict = {
+			kind: "groups",
+			name: "strong",
+			field: "model",
+			saved: undefined,
+			draft: "pi",
+		} as const;
+		expect(reconcile(base, {}, draft)).toStrictEqual(conflict);
+		const answers = [{ ...conflict, keep }];
+		expect(reconcile(base, {}, draft, answers)).toEqual({
+			roles: {},
+			groups: {
+				strong: keep === "saved" ? { thinking: "high" } : draft.groups.strong,
+			},
+		});
+		expect(reconcile(base, base, draft, answers)).toEqual({
+			...conflict,
+			saved: "demo/alpha",
+		});
+		expect(reconcile(base, draft, draft, answers)).toEqual({
+			roles: {},
+			...draft,
+		});
+		expect(
+			reconcile(
+				base,
+				{ groups: { strong: { thinking: "off" } } },
+				draft,
+				answers,
+			),
+		).toEqual({ ...conflict, field: "thinking", saved: "off", draft: "high" });
+	},
+);

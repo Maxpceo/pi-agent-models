@@ -340,6 +340,48 @@ def verify_shared():
     unchanged()
 
 
+def verify_conflicts():
+    digest = hashlib.sha256(str(Path.cwd().resolve()).encode('utf-8')).hexdigest()
+    path = home / 'profile' / 'agent-models' / 'projects' / (digest+'.json')
+    before = starts()
+    def key(seq, *expected):
+        os.write(master, seq)
+        visible(list(expected))
+    for language in ('ru', 'en'):
+        ru = language == 'ru'
+        title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
+        mine = 'Мои настройки' if ru else 'My settings'
+        agent = 'Агент: architect · Модель' if ru else 'Agent: architect · Model'
+        saved = '› Уже сохранено: Следовать Pi' if ru else '› Already saved: Follow Pi'
+        draft = 'Мой черновик: demo/beta' if ru else 'My draft: demo/alpha'
+        edit = 's Сохранить · Esc Отмена' if ru else 's Save · Esc Cancel'
+        view = {'request':request, 'language':language, 'edit':True}
+        (home / 'view.json').write_text(json.dumps(view))
+        command('agent-models')
+        visible([title, '› architect'])
+        key(b'\r', mine)
+        key(b'm', '› demo/alpha')
+        if ru: key(b'\x1b[B', '› demo/beta')
+        key(b'\r', edit)
+        external = json.loads(path.read_text())
+        external['roles']['architect']['model'] = 'pi'
+        path.write_text(json.dumps(external))
+        current = path.read_bytes()
+        key(b's', mine, agent, saved, draft)
+        key(b'\x1b', edit)
+        assert path.read_bytes() == current
+        key(b's', mine, agent, saved, draft)
+        if ru: key(b'\x1b[B', '› '+draft)
+        key(b'\r', ('Сохранено' if ru else 'Saved')+' · '+mine)
+        if ru: external['roles']['architect']['model'] = 'demo/beta'
+        assert json.loads(path.read_text()) == external
+        key(b'\x1b', title)
+        os.write(master, b'\x1b')
+        wait_for(lambda: title not in screen(terminal), 'closed conflict card')
+    assert starts() == before
+    unchanged()
+
+
 def state_timeout(_signum, _frame):
     raise TimeoutError('Live agent did not answer get_state')
 
@@ -410,8 +452,9 @@ try:
     assert (home / 'checks').read_text() == 'verify\nverify\n'
     verify_personal()
     verify_shared()
+    verify_conflicts()
     assert (home / 'requests').read_text() == ''
-    print('38 columns: RU/EN sources, catalog, keyboard, errors, personal saves, shared scope and confirmation, group cancellation, high/max repairs; main, agent and unrelated argv unchanged')
+    print('38 columns: RU/EN sources, catalog, keyboard, errors, personal saves, shared scope and confirmation, group cancellation, conflict choices, high/max repairs; main, agent and unrelated argv unchanged')
 finally:
     for child in children:
         child.terminate()
