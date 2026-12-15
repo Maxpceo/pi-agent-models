@@ -3,8 +3,11 @@
 set -euo pipefail
 reply="$HOME/reply"
 status=0
-node "$MODEL_CLI" resolve-launch > "$reply" || status=$?
-python3 - "$reply" "$status" "$MODEL_VERSION" > "$HOME/flags" <<'PY'
+input=$(mktemp "$HOME/launch-input.XXXXXXXX")
+trap 'rm -f -- "$input"' EXIT
+cat > "$input"
+node "$MODEL_CLI" resolve-launch < "$input" > "$reply" || status=$?
+python3 - "$reply" "$status" "$MODEL_VERSION" 3< "$input" > "$HOME/flags" <<'PY'
 import json, re, sys
 
 def require(valid):
@@ -25,15 +28,17 @@ status = int(sys.argv[2])
 try:
     with open(sys.argv[1], encoding='utf8') as stream:
         response = json.load(stream, object_pairs_hook=unique)
+    with open(3, encoding='utf8') as stream:
+        role = json.load(stream, object_pairs_hook=unique)['role']
     if status:
-        if isinstance(response, dict) and response.get('kind') == 'denied' and response.get('role') == 'architect':
+        if isinstance(response, dict) and response.get('kind') == 'denied' and role in ('architect','code-reviewer') and response.get('role') == role:
             model = response['model']['value'] or '?'
             thinking = response['thinking']['value'] or '?'
             if re.fullmatch(r'[A-Za-z0-9._/?-]+', model) and re.fullmatch(r'[a-z?]+', thinking):
-                print(f'architect: Model={model}, Thinking={thinking}', file=sys.stderr)
+                print(f'{role}: Model={model}, Thinking={thinking}', file=sys.stderr)
         sys.exit(status)
     keys(response, 'protocolVersion', 'packageVersion', 'kind', 'role', 'model', 'thinking', 'actions')
-    require(response['kind'] == 'allowed' and response['role'] == 'architect')
+    require(response['kind'] == 'allowed' and role in ('architect','code-reviewer') and response['role'] == role)
     require(type(response['protocolVersion']) is int and response['protocolVersion'] == 1)
     require(response['packageVersion'] == sys.argv[3])
     keys(response['actions'], 'model', 'thinking')

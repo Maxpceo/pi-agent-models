@@ -1,11 +1,15 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+	chmodSync,
+	cpSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	statSync,
 	symlinkSync,
@@ -19,7 +23,7 @@ import { expect, test, vi } from "vitest";
 import pkg from "../package.json" with { type: "json" };
 import type { DiscoveryInput, Input } from "../src/startup/index.js";
 import { wire } from "../src/startup/wire.js";
-import { fixtureFacts } from "./facts.js";
+import { fixtureFacts, fixtureModels } from "./facts.js";
 import sample from "./fixtures/architect.json" with { type: "json" };
 
 const python = execFileSync(
@@ -86,6 +90,11 @@ const lab = (marked = true) => {
 						{ id: "beta", reasoning: true },
 						{ id: "beta-plus", reasoning: true },
 						{ id: "plain", reasoning: false },
+						{
+							id: "extended",
+							reasoning: true,
+							thinkingLevelMap: { max: "max" },
+						},
 					],
 				},
 			},
@@ -496,7 +505,17 @@ test("Bash rejects malformed, ambiguous or unsuccessful responses before executi
 			'"source":"unset","scope":null',
 		);
 		const omitted = unset.replace('"send","value":"high"', '"omit"');
+		const corrupt = JSON.stringify(t.data).replace("architect", "arch\0itect");
+		const refused = t.run(
+			"/bin/bash",
+			[resolve("tests/launch.sh"), ...service],
+			corrupt,
+		);
+		expect(refused.status).toBe(1);
+		expect(JSON.parse(t.read("reply")).kind).toBe("denied");
+		expect(t.starts()).toEqual([]);
 		const fakes = [
+			raw.replace("architect", "code-reviewer"),
 			raw.slice(0, -1),
 			raw + raw,
 			raw.replace(":1,", ":2,"),
@@ -1518,3 +1537,419 @@ test("a synthetic first request failure surfaces after a single start, without f
 		t.cleanup();
 	}
 }, 15000);
+
+const down = "\x1b[B",
+	enter = "\r",
+	cancelKey = "\x1b",
+	right = "\x1b[C";
+const expectedField = (
+	value: string,
+	source: "role" | "role-pi" | "group" | "group-pi",
+	scope: "personal" | "project" = "personal",
+) => ({ value, source, scope, preset: null });
+const inheritedModel = expectedField(alpha, "group", "project");
+const inheritedThinking = expectedField("high", "role", "project");
+const digest = (dir: string) =>
+	createHash("sha256").update(realpathSync(dir), "utf8").digest("hex");
+const settingsPath = (t: Lab, id: string) =>
+	join(t.env.PI_CODING_AGENT_DIR, "agent-models/projects", `${id}.json`);
+async function editCard(t: Lab, input: Input | DiscoveryInput, group = false) {
+	const { menu } = wire(fixtureFacts(input.cwd, t.env), fixtureModels);
+	const panel = (await menu(input, "en")).component(vi.fn(), vi.fn());
+	const press = async (...keys: string[]) => {
+		for (const key of keys) await panel.handleInput(key);
+		return panel.render(100).join("\n");
+	};
+	expect(await press(group ? right : enter)).toContain("My settings");
+	return press;
+}
+// Literal expectations supplied by each scenario, independent of the resolver.
+async function personalLaunch(
+	t: Lab,
+	input: Input | DiscoveryInput,
+	model: ReturnType<typeof expectedField>,
+	thinking: ReturnType<typeof expectedField>,
+	flags: string[],
+) {
+	const { api, menu } = wire(fixtureFacts(input.cwd, t.env));
+	const summary = await api.preview(input);
+	expect(summary).toMatchObject({
+		kind: "preview",
+		role: input.role,
+		current: { model, thinking },
+	});
+	expect((await menu(input, "en")).response).toEqual(summary);
+	expect(JSON.parse(t.preview(input).stdout)).toEqual(summary);
+	const { answer, child } = await t.launch(api, input);
+	if (!child) throw Error(JSON.stringify(answer));
+	const actions = {
+		model: flags.includes("--model") ? send(model.value) : omit,
+		thinking: flags.includes("--thinking") ? send(thinking.value) : omit,
+	};
+	expect(answer).toMatchObject({
+		kind: "allowed",
+		role: input.role,
+		model,
+		thinking,
+		actions,
+	});
+	expect(observed(child)).toEqual([model.value, thinking.value]);
+	matchArgs(t.starts().at(-1), flags);
+	expect(observed(t.bash(input, input.cwd))).toEqual([
+		model.value,
+		thinking.value,
+	]);
+	matchArgs(t.starts().at(-1), flags);
+	expect(JSON.parse(t.read("reply"))).toEqual(answer);
+	expect(t.read("requests")).toBe("");
+}
+
+test("personal group edits cross worktrees but not profiles, projects, clones or a moved common directory", async () => {
+	const t = lab(false);
+	try {
+		const git = (...args: string[]) =>
+			execFileSync("git", args, { cwd: t.home, env: t.env, encoding: "utf8" });
+		const main = (...args: string[]) => git("-C", t.cwd, ...args);
+		main("init", "-q", "-b", "primary");
+		mkdirSync(join(t.cwd, ".pi/agents"), { recursive: true });
+		for (const name of ["architect", "code-reviewer"])
+			t.write(
+				`project/.pi/agents/${name}.md`,
+				`---\nname: ${name}\ndescription: demo\ngroup: strong\n---`,
+			);
+		t.write("project/.gitignore", "private\n");
+		main("add", ".");
+		main(
+			"-c",
+			"user.name=Demo",
+			"-c",
+			"user.email=test@example.invalid",
+			"commit",
+			"-qm",
+			"Initial",
+		);
+		const linked = join(t.home, "linked"),
+			clone = join(t.home, "clone");
+		main("worktree", "add", "-q", "--detach", linked);
+		git("clone", "-q", t.cwd, clone);
+		main("remote", "add", "origin", t.cwd);
+		for (const root of [t.cwd, linked]) {
+			mkdirSync(join(root, "scripts"));
+			writeFileSync(join(root, "private"), "ignored");
+		}
+		const tree = () =>
+			[t.cwd, linked].map((root) => ({
+				index: readFileSync(
+					git(
+						"-C",
+						root,
+						"rev-parse",
+						"--path-format=absolute",
+						"--git-path",
+						"index",
+					).trim(),
+				),
+				contents: readdirSync(root, { recursive: true, encoding: "utf8" })
+					.filter((f) => !f.startsWith(".git/"))
+					.sort()
+					.map((f) => [
+						f,
+						statSync(join(root, f)).isFile()
+							? readFileSync(join(root, f))
+							: null,
+					]),
+			}));
+		const id = digest(join(t.cwd, ".git"));
+		const file = settingsPath(t, id);
+		const { project: _, catalog: __, ...base } = t.data;
+		const input = { ...base, discovery: true as const };
+		t.env.EXPECTED_PROJECT = id;
+		const current = tree();
+		const session = wire(fixtureFacts(linked, t.env));
+		const task = { ...input, cwd: linked };
+		expect(await session.api.preview(task)).toMatchObject({
+			current: { model: inheritedModel },
+		});
+		const cancel = await editCard(t, input, true);
+		await cancel("m", down, enter, cancelKey);
+		expect(existsSync(file)).toBe(false);
+		const edit = await editCard(t, input, true);
+		const forecast = await edit("m", down, enter);
+		expect(forecast).toContain("code-reviewer");
+		expect(forecast).toContain("Model: demo/beta · Personal · Group: strong");
+		expect(await edit("s")).toContain("Saved · My settings");
+		const disk = readFileSync(file, "utf8");
+		expect(JSON.parse(disk)).toEqual({
+			version: 1,
+			roles: {},
+			groups: { strong: { model: beta } },
+		});
+		const group = expectedField(beta, "group");
+		expect(await session.api.resolveLaunch(task)).toMatchObject({
+			kind: "allowed",
+			model: group,
+			thinking: inheritedThinking,
+		});
+		await personalLaunch(
+			t,
+			{ ...task, cwd: join(linked, "scripts") },
+			group,
+			inheritedThinking,
+			["--model", beta, "--thinking", "high"],
+		);
+		const reviewer = { ...task, role: "code-reviewer" };
+		await personalLaunch(
+			t,
+			reviewer,
+			group,
+			expectedField("low", "group", "project"),
+			["--model", beta, "--thinking", "low"],
+		);
+		expect(tree()).toEqual(current);
+		main("switch", "-q", "-c", "second");
+		main("remote", "set-url", "origin", clone);
+		await personalLaunch(
+			t,
+			{ ...input, cwd: join(t.cwd, "scripts") },
+			group,
+			inheritedThinking,
+			["--model", beta, "--thinking", "high"],
+		);
+		const original = t.env.PI_CODING_AGENT_DIR;
+		const other = join(t.home, "other-profile");
+		mkdirSync(other);
+		for (const f of ["models.json", "settings.json"])
+			cpSync(join(original, f), join(other, f));
+		vi.stubEnv("PI_CODING_AGENT_DIR", other);
+		t.env.PI_CODING_AGENT_DIR = other;
+		const baseline = (cwd: string) =>
+			personalLaunch(t, { ...input, cwd }, inheritedModel, inheritedThinking, [
+				"--model",
+				alpha,
+				"--thinking",
+				"high",
+			]);
+		await baseline(linked);
+		vi.stubEnv("PI_CODING_AGENT_DIR", original);
+		t.env.PI_CODING_AGENT_DIR = original;
+		const reset = await editCard(t, reviewer, true);
+		await reset("r", "s");
+		expect(await session.api.resolveLaunch(task)).toMatchObject({
+			kind: "allowed",
+			model: inheritedModel,
+		});
+		await baseline(t.cwd);
+		const again = await editCard(t, task, true);
+		await again("m", down, enter, "s");
+		main("worktree", "remove", "--force", linked);
+		const moved = join(t.home, "moved");
+		renameSync(t.cwd, moved);
+		const otherRoot = join(t.home, "other-project");
+		cpSync(join(moved, ".pi"), join(otherRoot, ".pi"), { recursive: true });
+		for (const root of [clone, moved, otherRoot]) {
+			t.env.EXPECTED_PROJECT = digest(
+				root === otherRoot ? root : join(root, ".git"),
+			);
+			await baseline(root);
+			expect(existsSync(settingsPath(t, t.env.EXPECTED_PROJECT))).toBe(false);
+		}
+		expect(readFileSync(file, "utf8")).toBe(disk);
+	} finally {
+		t.cleanup();
+	}
+}, 60000);
+
+test.each([true, false])(
+	"personal file from root is used in scripts with custom catalog=%s",
+	async (custom) => {
+		const t = lab(false);
+		try {
+			const catalogDir = join(
+				t.cwd,
+				custom ? "orchestra/agents" : ".pi/agents",
+			);
+			mkdirSync(catalogDir, { recursive: true });
+			writeFileSync(
+				join(catalogDir, "role.md"),
+				"---\nname: architect\ndescription: demo\ngroup: strong\n---",
+			);
+			mkdirSync(join(t.cwd, "scripts"));
+			if (!custom) mkdirSync(join(t.home, ".pi/agents"), { recursive: true });
+			const { catalog: _, project: __, ...base } = t.data;
+			const input = {
+				...base,
+				discovery: true as const,
+				...(custom ? { projectRoot: t.cwd, catalogDir } : {}),
+			};
+			t.env.EXPECTED_PROJECT = digest(t.cwd);
+			const edit = await editCard(t, input);
+			expect(await edit("t", enter, "s")).toContain("Saved");
+			expect(
+				JSON.parse(
+					readFileSync(settingsPath(t, t.env.EXPECTED_PROJECT), "utf8"),
+				),
+			).toEqual({
+				version: 1,
+				groups: {},
+				roles: { architect: { thinking: "off" } },
+			});
+			await personalLaunch(
+				t,
+				{ ...input, cwd: join(t.cwd, "scripts") },
+				inheritedModel,
+				expectedField("off", "role"),
+				["--model", alpha, "--thinking", "off"],
+			);
+			expect(existsSync(join(t.cwd, ".pi/agent-models.json"))).toBe(false);
+		} finally {
+			t.cleanup();
+		}
+	},
+	20000,
+);
+
+test("personal Pi and removal diverge after initially equal model and Thinking; no launch for invalid storage", async () => {
+	const t = lab();
+	try {
+		const role = "code-reviewer";
+		const input = {
+			...t.data,
+			role,
+			catalog: { architect: "strong", [role]: "strong" },
+			assignments: {
+				project: {
+					roles: { [role]: { model: "demo/extended", thinking: "max" } },
+				},
+				personal: { groups: { strong: { model: alpha, thinking: "high" } } },
+			},
+		};
+		const defaults = (defaultModel: string, defaultThinkingLevel: string) =>
+			t.write(
+				"profile/settings.json",
+				JSON.stringify({
+					defaultProvider: "demo",
+					defaultModel,
+					defaultThinkingLevel,
+				}),
+			);
+		defaults("alpha", "high");
+		const edit = await editCard(t, input);
+		const file = settingsPath(t, digest(t.cwd));
+		const modelPi = ["m", down, down, down, enter];
+		const thinkingPi = ["t", ...Array(5).fill(down), enter];
+		expect(await edit(...modelPi, "s")).toContain("Personal · Role · Pi");
+		const groupHigh = expectedField("high", "group");
+		await personalLaunch(t, input, expectedField(alpha, "role-pi"), groupHigh, [
+			"--thinking",
+			"high",
+		]);
+		const group = await editCard(t, input, true);
+		await group("m", down, enter, "s");
+		defaults("extended", "medium");
+		await personalLaunch(
+			t,
+			input,
+			expectedField("demo/extended", "role-pi"),
+			groupHigh,
+			["--thinking", "high"],
+		);
+		const clear = await editCard(t, input);
+		expect(await clear("m")).toContain(
+			"Remove override · Model: demo/beta · Personal · Group: strong",
+		);
+		await clear(...Array(4).fill(down), enter, "s");
+		const groupBeta = expectedField(beta, "group");
+		await personalLaunch(t, input, groupBeta, groupHigh, [
+			"--model",
+			beta,
+			"--thinking",
+			"high",
+		]);
+		await clear(...thinkingPi, "s");
+		await personalLaunch(
+			t,
+			input,
+			groupBeta,
+			expectedField("medium", "role-pi"),
+			["--model", beta],
+		);
+		defaults("alpha", "high");
+		const changedGroup = await editCard(t, input, true);
+		await changedGroup("t", enter, "s");
+		await personalLaunch(
+			t,
+			input,
+			groupBeta,
+			expectedField("high", "role-pi"),
+			["--model", beta],
+		);
+		const remove = await editCard(t, input);
+		expect(await remove("t")).toContain(
+			"Remove override · Thinking: off · Personal · Group: strong",
+		);
+		await remove(...Array(6).fill(down), enter, "s");
+		await personalLaunch(t, input, groupBeta, expectedField("off", "group"), [
+			"--model",
+			beta,
+			"--thinking",
+			"off",
+		]);
+		chmodSync(file, 0o400);
+		try {
+			expect(await remove("m", enter, "s")).toContain("No write access");
+		} finally {
+			chmodSync(file, 0o600);
+		}
+		await personalLaunch(
+			t,
+			input,
+			expectedField(beta, "group"),
+			expectedField("off", "group"),
+			["--model", beta, "--thinking", "off"],
+		);
+		const bad = JSON.stringify({
+			version: 1,
+			roles: { hidden: { thinking: "automatic" } },
+			groups: {},
+		});
+		const backup = readFileSync(`${file}.bak`);
+		writeFileSync(file, bad);
+		const before = counts(t);
+		const { api, menu } = wire(fixtureFacts(t.cwd, t.env));
+		const { answer, child } = await t.launch(api, input);
+		expect(answer).toMatchObject({
+			kind: "denied",
+			role,
+			reason: expect.stringMatching(/Invalid personal/),
+		});
+		expect(child).toBeNull();
+		expect((await menu(input, "en")).response).toMatchObject({
+			current: { reason: expect.stringMatching(/Invalid personal/) },
+		});
+		expect(t.bash(input).status).toBe(1);
+		expect(JSON.parse(t.read("reply"))).toEqual(answer);
+		expect(counts(t)).toEqual(before);
+		expect(readFileSync(file, "utf8")).toBe(bad);
+		expect(readFileSync(`${file}.bak`)).toEqual(backup);
+	} finally {
+		t.cleanup();
+	}
+}, 50000);
+
+test("a max mapping for a different provider is outside the verified demo fixture", async () => {
+	const t = lab();
+	try {
+		const config = JSON.parse(t.read("profile/models.json"));
+		config.providers.other = config.providers.demo;
+		t.write("profile/models.json", JSON.stringify(config));
+		const result = await wire(fixtureFacts(t.cwd, t.env)).api.resolveLaunch(
+			assignment(t, { model: "other/extended", thinking: "max" }),
+		);
+		expect(result).toMatchObject({
+			kind: "denied",
+			reason: "Unverified child pair",
+		});
+	} finally {
+		t.cleanup();
+	}
+});

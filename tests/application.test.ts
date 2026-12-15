@@ -599,3 +599,237 @@ test("a missing project port cannot be replaced with a catalog and a matching pa
 	});
 	expect(facts).not.toHaveBeenCalled();
 });
+
+const verified: Facts = async (actions, target) =>
+	mockFacts({
+		model: actions.model.action === "send" ? actions.model.value : "demo/alpha",
+		thinking:
+			actions.thinking.action === "send" ? actions.thinking.value : "low",
+	})(actions, target);
+test("personal edits recheck the full group, merge independent edits, and refuse a conflicting removal", async () => {
+	const disk = {
+		version: 1,
+		roles: { architect: { thinking: "high" } },
+		groups: { strong: { model: "demo/alpha" } },
+	};
+	const replace = vi.fn(
+		async (_: unknown, previous: string | null, next: unknown) => {
+			expect(previous).toBe(JSON.stringify(disk));
+			Object.assign(disk, next);
+			return "saved" as const;
+		},
+	);
+	const source = ports();
+	const api = createOperations(
+		"0.1.0",
+		verified,
+		source,
+		{
+			read: async () => ({
+				raw: JSON.stringify(disk),
+				document: structuredClone(disk),
+			}),
+			lock: async (_, run) => run(),
+			replace,
+		},
+		async () => ["demo/alpha", "demo/beta"],
+	);
+	if (!api.open) throw Error();
+	const editor = await api.open(discovery, { group: "strong" });
+	if ("kind" in editor) throw Error(editor.reason);
+	const draft = await editor.edit({ field: "model", value: "demo/beta" });
+	expect(draft.members.map((m) => m.role)).toEqual(["architect", "review"]);
+	expect(draft.members[0]?.proposed).toMatchObject({
+		model: { source: "group", value: "demo/beta" },
+		thinking: { source: "role", value: "high" },
+	});
+	const reset = await draft.edit({ member: "architect" });
+	expect(reset.members[0]?.proposed.thinking).toEqual(thinking);
+	disk.roles.architect.thinking = "off";
+	expect(await reset.save()).toBe("conflict");
+	expect(replace).not.toHaveBeenCalled();
+	expect(await draft.save()).toBe("saved");
+	expect(disk).toEqual({
+		version: 1,
+		roles: { architect: { thinking: "off" } },
+		groups: { strong: { model: "demo/beta" } },
+	});
+	expect(source.readRules).toHaveBeenCalledTimes(3);
+});
+
+test("an external revision triggers a full reread under lock, including rules; no confirmation on repeated churn", async () => {
+	let locked = false;
+	const source = ports();
+	const prior = { version: 1, roles: {}, groups: {} };
+	const external = { ...prior, roles: { architect: { thinking: "off" } } };
+	let readCount = 0;
+	const replace = vi.fn(async () => "changed" as const);
+	const api = createOperations(
+		"0.1.0",
+		verified,
+		source,
+		{
+			async read() {
+				readCount++;
+				expect(locked).toBe(readCount > 1);
+				const document = readCount < 3 ? prior : external;
+				return { raw: JSON.stringify(document), document };
+			},
+			async lock(_, run) {
+				locked = true;
+				try {
+					return await run();
+				} finally {
+					locked = false;
+				}
+			},
+			replace,
+		},
+		async () => ["demo/beta"],
+	);
+	if (!api.open) throw Error();
+	const editor = await api.open(discovery, { role: "architect" });
+	if ("kind" in editor) throw Error();
+	const draft = await editor.edit({ field: "model", value: "demo/beta" });
+	expect(await draft.save()).toBe("changed");
+	expect(locked).toBe(false);
+	expect(replace).toHaveBeenCalledTimes(3);
+	expect(source.readRules).toHaveBeenCalledTimes(4);
+	expect(replace).toHaveBeenLastCalledWith(project, JSON.stringify(external), {
+		roles: { architect: { model: "demo/beta", thinking: "off" } },
+		groups: {},
+	});
+	source.readRules.mockResolvedValueOnce({
+		deniedModels: ["demo/beta"],
+		deniedProviders: [],
+	});
+	expect(await draft.save()).toMatchObject({
+		canSave: false,
+		proposed: { reason: expect.stringMatching(/Model denied/) },
+	});
+	expect(locked).toBe(false);
+	expect(replace).toHaveBeenCalledTimes(3);
+});
+
+test("edits require a valid seed, a stable catalog and a functioning model source", async () => {
+	const source = ports();
+	const choices = vi.fn(async () => ["demo/beta"]);
+	const replace = vi.fn(async () => "saved" as const);
+	const api = createOperations(
+		"0.1.0",
+		verified,
+		source,
+		{ read: async () => null, lock: async (_, run) => run(), replace },
+		choices,
+	);
+	if (!api.open) throw Error();
+	const subject = { group: "strong" };
+	const seed = { roles: { hidden: { model: "invalid" } } };
+	expect(
+		await api.open({ ...discovery, assignments: { personal: seed } }, subject),
+	).toMatchObject({
+		kind: "denied",
+		reason: expect.stringMatching(/Invalid personal/),
+	});
+	expect(await api.open(discovery, { group: "removed" })).toMatchObject({
+		kind: "denied",
+	});
+	choices.mockRejectedValueOnce(Error());
+	expect(await api.open(discovery, subject)).toMatchObject({ kind: "denied" });
+	const editor = await api.open(discovery, subject);
+	if ("kind" in editor) throw Error();
+	await expect(editor.edit({ member: "solo" })).rejects.toThrow(
+		"Unknown group member",
+	);
+	expect(await editor.save()).not.toBe("saved");
+	const draft = await editor.edit({ field: "model", value: "demo/beta" });
+	source.readCatalog.mockResolvedValueOnce({
+		entries: [
+			{ name: "architect", group: "strong" },
+			{ name: "new-member", group: "strong" },
+		],
+		malformed: [],
+	});
+	expect(await draft.save()).toBe("conflict");
+	source.readCatalog.mockResolvedValueOnce({ entries: [], malformed: [] });
+	expect(await draft.save()).toBe("conflict");
+	source.readCatalog.mockRejectedValueOnce(Error());
+	expect(await draft.save()).toMatchObject({
+		kind: "denied",
+		reason: "Catalog read failed",
+	});
+	expect(replace).not.toHaveBeenCalled();
+});
+
+test("a reordered group can retry the same draft after Git and temporary child verification failures", async () => {
+	const source = ports();
+	const replace = vi.fn(async () => "saved" as const);
+	const facts = vi.fn(verified);
+	let failed = false;
+	const api = createOperations(
+		"0.1.0",
+		facts,
+		{
+			...source,
+			findProject: async () => (failed ? { error: "git" } : project),
+		},
+		{ read: async () => null, lock: async (_, run) => run(), replace },
+		async () => ["demo/beta"],
+	);
+	if (!api.open) throw Error();
+	const editor = await api.open(discovery, { group: "strong" });
+	if ("kind" in editor) throw Error();
+	const draft = await editor.edit({ field: "model", value: "demo/beta" });
+	failed = true;
+	expect(await draft.save()).toMatchObject({
+		kind: "denied",
+		reason: "Git discovery failed",
+	});
+	failed = false;
+	const catalog = await source.readCatalog();
+	catalog.entries.reverse();
+	source.readCatalog.mockResolvedValue(catalog);
+	facts.mockImplementation(async (...args) =>
+		args[1].role === "review" ? null : verified(...args),
+	);
+	expect(await draft.save()).toMatchObject({
+		kind: "denied",
+		role: "review",
+		reason: "Unverified child pair",
+	});
+	expect(replace).not.toHaveBeenCalled();
+	facts.mockImplementation(verified);
+	expect(await draft.save()).toBe("saved");
+	expect(replace).toHaveBeenCalledExactlyOnceWith(project, null, {
+		groups: { strong: { model: "demo/beta" } },
+		roles: {},
+	});
+});
+
+test("an unstable personal read denies the launch instead of authorizing a fallback or retrying", async () => {
+	const facts = vi.fn(verified);
+	const read = vi.fn(async () => ({ error: "changed" as const }));
+	const api = createOperations("0.1.0", facts, ports(), {
+		read,
+		lock: async (_, run) => run(),
+		replace: vi.fn(),
+	});
+	const denied = await api.resolveLaunch(input);
+	expect(denied).toMatchObject({
+		kind: "denied",
+		reason: "Personal settings changed during read",
+	});
+	expect(denied).not.toHaveProperty("actions");
+	expect(read).toHaveBeenCalledOnce();
+	expect(facts).not.toHaveBeenCalled();
+	const independent = await api.resolveLaunch({
+		...input,
+		assignments: { session: { roles: { architect: pair } } },
+	});
+	expect(independent).toMatchObject({
+		kind: "allowed",
+		model: { scope: "session", value: pair.model },
+		thinking: { scope: "session", value: pair.thinking },
+		actions,
+	});
+});

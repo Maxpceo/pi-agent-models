@@ -3,7 +3,7 @@
 [Русский](README.ru.md) · **In development — no installable release** · [Apache-2.0](LICENSE)
 
 Preview the model and Thinking level for **one agent's next Pi launch**. The
-read-only `/agent-models` example shows where each choice came from:
+`/agent-models` example shows where each choice came from:
 
 ```text
 Agents · Next launch
@@ -16,11 +16,11 @@ Thinking: high
 
 This is a development example, not an installer or a real launcher integration.
 Only the isolated test harness registers the menu and supplies verified child
-settings. It doesn't intercept launches, change the main chat or running agents,
-or write assignments. Agent discovery is opt-in. No consumer checkout or credentials
+settings. It doesn't intercept launches or change the main chat or running agents.
+Agent discovery is opt-in. No consumer checkout or credentials
 are needed. The planned profile loader would expose the menu only in connected
 projects. A compatible launcher adapter would still be required. There is no
-installer, settings editor or preset support in this checkout.
+installer, shared settings editor or preset support in this checkout.
 
 ## Try it
 
@@ -84,9 +84,8 @@ subdirectory path):
   at a filesystem boundary, discovery stays on the searched side. Without markers,
   pass both `projectRoot` and `catalogDir` as absolute paths instead of a map.
   The root must contain the working directory and catalog. The canonical root
-  is hashed instead of the Git directory. Discovery computes the profile path
-  `agent-models/projects/<id>.json` but does not read or write settings.
-- In the read-only list, type to filter names, Ctrl+U to clear, ↑/↓ to select,
+  is hashed instead of the Git directory.
+- In the list, type to filter names, Ctrl+U to clear, ↑/↓ to select,
   Enter for details and Esc to return or close. Group counts retain the total;
   ◆ marks a difference only when both values are known, regardless of source.
   A group and an agent can have separate verification warnings. Ungrouped
@@ -136,12 +135,56 @@ synthetic availability and exact `enabledModels` entries. For example,
 `demo/beta:high` can yield `high` when inherited but `low` with an explicit
 `--model demo/beta`. An automatic selection without a saved model is distinct
 from replacing a missing saved model. RPC `get_state` is an independent check,
-not the source of permission. The harness refuses custom `thinkingLevelMap`
-data and inexact model lists rather than guessing. After Pi exits successfully,
+not the source of permission. The harness recognizes only the synthetic
+`demo/extended` mapping for `max`. Other custom `thinkingLevelMap` data and
+inexact model lists are refused rather than guessed. After Pi exits successfully,
 the adapter simulates a failed first request for the observed model. It reports
 the failure once without retry or fallback. This is not a request inside Pi;
 no real provider is contacted. The example does not verify live credentials,
 resumed sessions or atomicity between the check and Pi reading its settings.
+
+## Personal settings
+
+In the offline editor (with model choices and child verification supplied),
+select an agent and press Enter for that agent or → for its named group.
+Read the current sources, then **My settings** and the separate forecast.
+Group changes include members hidden by search. Scroll the card with ↑/↓.
+
+- Press `m` for model or `t` for Thinking, then ↑/↓ and Enter. Only supported
+  levels are offered. **Follow Pi** omits the flag even if the group sets it.
+  **Remove override** resumes lookup; `r` removes both overrides.
+- In a group, `u` previews removing one member’s personal overrides. Enter
+  applies it to the draft; Esc cancels just that step. Esc on the card discards
+  the draft. No settings are written by preview, navigation or cancellation.
+- Press `s` once to save for your profile in this project until reset. Fix
+  incompatible pairs explicitly by changing the level or model. No downgrade
+  is automatic. On failure keep editing, or reopen after a conflicting edit.
+  Reopening the menu and every new launch read the file again, without restart.
+
+Both protocol inputs locate `agent-models/projects/<id>.json` under the Pi
+profile (`PI_CODING_AGENT_DIR`, normally `~/.pi/agent`) using `cwd`, not the
+supplied project label. A different profile, independent clone or moved Git
+common directory does not inherit the file. The old file is not moved.
+The UTF-8 JSON has exactly these three keys, with sparse pairs, for example:
+
+```json
+{"version":1,"roles":{"architect":{"thinking":"off"}},"groups":{"strong":{"model":"pi"}}}
+```
+
+Only an absent file uses `assignments.personal`. The first save carries over
+untouched explicit assignments. Thereafter the file replaces that entire layer,
+even when both maps are empty. A preview `draft` still replaces all layers for
+`proposed` only. Unreadable or invalid data, including hidden entries, prevents
+personal saves and dependent launches; a session supplying both fields does not
+need this layer. There is no automatic recovery.
+
+Keep the profile and `~/.pi/agent-models-locks/` outside Git. Saves on a local
+filesystem recheck changes under a project lock, preserve the previous valid
+bytes in `<id>.json.bak` before replacement, and rename a complete file.
+If confirmation is lost, retry from the card to recheck disk first. To roll
+back, stop all editors, keep the current file separately and restore the checked
+backup for the same project and profile. To return to input-only behavior, move
+the file aside instead; old input overrides will apply again.
 
 ## Protocol 1
 

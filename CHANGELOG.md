@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Edit and reset personal role and group assignments in the offline menu.
+  Preview and launch now read the project file in the Pi profile for both
+  protocol 1 inputs. Only absence uses supplied personal assignments; the
+  first save imports them and the final reset keeps an empty file. Saves
+  recheck compatibility and concurrent edits, back up the previous valid
+  version and replace it atomically. See [rollback](README.md#personal-settings).
+
 - Contributor checks now verify the local compiled example, installed Git
   hooks, README instructions, dependency changes and separate selection and
   restriction coverage. Compare first list render and launch resolution on

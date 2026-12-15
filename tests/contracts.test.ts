@@ -1,9 +1,14 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
+	chmodSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1464,3 +1469,577 @@ test.each(["ru", "en"] as const)(
 		expect(close).toHaveBeenCalledOnce();
 	},
 );
+
+test.each([true, false])(
+	"personal file wins after first edit through last reset, not over complete draft (discovery=%s)",
+	async (discovery) => {
+		const home = realpathSync(mkdtempSync(join(sandbox, "edit-")));
+		vi.stubEnv("PI_CODING_AGENT_DIR", home);
+		const { project, ...base } = input;
+		const personal = {
+			roles: { architect: { thinking: "off" }, hidden: { model: "pi" } },
+		};
+		const request = {
+			...base,
+			...(discovery ? { discovery: true as const } : { project }),
+			assignments: { ...input.assignments, personal },
+		};
+		const app = wire(
+			async (actions, target) =>
+				mockFacts({
+					model:
+						actions.model.action === "send"
+							? actions.model.value
+							: "demo/alpha",
+					thinking:
+						actions.thinking.action === "send" ? actions.thinking.value : "low",
+				})(actions, target),
+			async () => ["demo/beta"],
+		);
+		async function open() {
+			const screen = (await app.menu(request, "en")).component(
+				vi.fn(),
+				vi.fn(),
+			);
+			await screen.handleInput("\r");
+			return screen;
+		}
+		const screen = await open();
+		for (const key of ["m", "\r", "s"]) await screen.handleInput(key);
+		expect(screen.render(80).join("\n")).toContain("Saved");
+		const path = join(
+			home,
+			"agent-models/projects",
+			`${createHash("sha256").update(cwd).digest("hex")}.json`,
+		);
+		const read = () => JSON.parse(readFileSync(path, "utf8"));
+		expect(read()).toEqual({
+			version: 1,
+			groups: {},
+			roles: {
+				architect: { model: "demo/beta", thinking: "off" },
+				hidden: { model: "pi" },
+			},
+		});
+		expect(
+			await app.api.preview({ ...request, draft: input.assignments }),
+		).toMatchObject({
+			current: {
+				model: { scope: "personal", value: "demo/beta" },
+				thinking: { value: "off" },
+			},
+			proposed: fields,
+		});
+		const reset = await open();
+		await reset.handleInput("r");
+		await reset.handleInput("s");
+		expect(read().roles).toEqual({ hidden: { model: "pi" } });
+		const hidden = (
+			await app.menu(
+				{ ...request, role: "hidden", catalog: { hidden: null } },
+				"en",
+			)
+		).component(vi.fn(), vi.fn());
+		for (const k of ["\r", "r", "s"]) await hidden.handleInput(k);
+		expect(read()).toEqual({ version: 1, roles: {}, groups: {} });
+		expect(await app.api.resolveLaunch(request)).toMatchObject({
+			kind: "allowed",
+			...fields,
+		});
+	},
+);
+
+function editing() {
+	const profile = mkdtempSync(join(sandbox, "profile-"));
+	vi.stubEnv("PI_CODING_AGENT_DIR", profile);
+	const dir = join(profile, "agent-models/projects");
+	mkdirSync(dir, { recursive: true });
+	const file = join(
+		dir,
+		`${createHash("sha256").update(cwd).digest("hex")}.json`,
+	);
+	const app = wire(
+		async (actions, target) => {
+			const model =
+				actions.model.action === "send" ? actions.model.value : "demo/alpha";
+			const thinking =
+				actions.thinking.action === "send" ? actions.thinking.value : "low";
+			const proof = await mockFacts({ model, thinking })(actions, target);
+			return proof && model === "demo/extended"
+				? { ...proof, supported: [...proof.supported, "max"] }
+				: proof;
+		},
+		async () => ["demo/alpha", "demo/beta", "demo/extended"],
+	);
+	const card = async (data: Input = input, group = false) => {
+		const screen = (await app.menu(data, "en")).component(vi.fn(), vi.fn());
+		const keys = async (...keys: string[]) => {
+			for (const key of keys) await screen.handleInput(key);
+			return screen.render(100).join("\n");
+		};
+		await keys(group ? "\x1b[C" : "\r");
+		return keys;
+	};
+	return { file, app, card, profile, backup: `${file}.bak` };
+}
+const selectBeta = ["m", "\x1b[B", "\r"];
+const emptyPersonal = { version: 1, roles: {}, groups: {} };
+test("bad personal data stops dependent fields only, never seeds, authorizes or replaces either file", async () => {
+	const { file, app, backup, card } = editing();
+	writeFileSync(backup, "unchanged");
+	const stale = {
+		...input,
+		assignments: {
+			...input.assignments,
+			personal: { roles: { architect: pair } },
+		},
+	};
+	for (const [doc, reason] of [
+		["{", "Invalid personal settings JSON"],
+		[
+			JSON.stringify({ ...emptyPersonal, version: 2 }),
+			"Unsupported personal settings version",
+		],
+		[
+			JSON.stringify({ ...emptyPersonal, roles: [] }),
+			"Invalid personal assignment",
+		],
+		[
+			JSON.stringify({
+				...emptyPersonal,
+				roles: { hidden: { model: "alpha" } },
+			}),
+			"Invalid personal assignment",
+		],
+		[
+			JSON.stringify({
+				...emptyPersonal,
+				groups: { hidden: { thinking: "never" } },
+			}),
+			"Invalid personal assignment",
+		],
+		[
+			JSON.stringify({
+				...emptyPersonal,
+				groups: { hidden: { model: false } },
+			}),
+			"Invalid personal assignment",
+		],
+		[
+			JSON.stringify({ ...emptyPersonal, extra: true }),
+			"Invalid personal assignment",
+		],
+		[
+			JSON.stringify({ ...emptyPersonal, roles: { hidden: { other: "pi" } } }),
+			"Invalid personal assignment",
+		],
+		[null, "Cannot read personal settings"],
+	] as const) {
+		if (doc === null) {
+			rmSync(file);
+			mkdirSync(file);
+		} else writeFileSync(file, doc);
+		const denied = await app.api.resolveLaunch(stale);
+		expect(denied).toMatchObject({
+			kind: "denied",
+			reason: expect.stringContaining(reason),
+			model: { value: null },
+			thinking: { value: null },
+		});
+		expect(denied).not.toHaveProperty("actions");
+		expect(
+			await app.api.preview({ ...stale, draft: input.assignments }),
+		).toMatchObject({
+			current: { reason: expect.stringContaining(reason) },
+			proposed: fields,
+		});
+		const session = (values: object) =>
+			app.api.resolveLaunch({
+				...input,
+				assignments: { session: { roles: { architect: values } } },
+			});
+		expect(await session({ model: pair.model })).toMatchObject({
+			kind: "denied",
+			model: { value: pair.model, scope: "session" },
+		});
+		expect(await session({ thinking: "off" })).toMatchObject({
+			kind: "denied",
+			thinking: { value: "off", scope: "session" },
+			model: { value: null },
+		});
+		expect(await session({ model: "pi", thinking: "off" })).toMatchObject({
+			kind: "allowed",
+			actions: {
+				model: { action: "omit" },
+				thinking: { action: "send", value: "off" },
+			},
+		});
+		const screen = await card();
+		expect(await screen("s")).toContain(reason);
+		expect(await screen()).toContain("architect");
+		if (doc !== null) expect(readFileSync(file, "utf8")).toBe(doc);
+		expect(readFileSync(backup, "utf8")).toBe("unchanged");
+	}
+});
+test("member reset previews the group draft; cancel keeps the group edit and leaves exceptions intact", async () => {
+	const { file, card, app } = editing();
+	const personal = {
+		roles: {
+			architect: { thinking: "high" },
+			"code-reviewer": { model: "demo/alpha", thinking: "off" },
+		},
+		groups: { strong: { model: "demo/alpha", thinking: "low" } },
+	};
+	const data = {
+		...input,
+		catalog: { architect: "strong", "code-reviewer": "strong" },
+		assignments: { ...input.assignments, personal },
+	};
+	const edit = await card(data, true);
+	const after = await edit(...selectBeta, "u", "\x1b[B");
+	expect(after).toContain("› Remove override · code-reviewer");
+	expect(after).toContain("Model: demo/beta");
+	expect(after).toContain("Thinking: low");
+	const kept = await edit("\x1b");
+	expect(kept).toContain("code-reviewer\nModel: demo/alpha ◆");
+	expect(kept).toContain("Model: demo/beta");
+	expect(existsSync(file)).toBe(false);
+	expect(await edit("u", "\x1b[B", "\r", "s")).toContain("Saved · My settings");
+	expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+		version: 1,
+		roles: { architect: { thinking: "high" } },
+		groups: { strong: { model: "demo/beta", thinking: "low" } },
+	});
+	await edit("m", "\r", "s");
+	expect(
+		await app.api.resolveLaunch({ ...data, role: "code-reviewer" }),
+	).toMatchObject({
+		kind: "allowed",
+		model: { source: "group", scope: "personal", value: "demo/alpha" },
+		thinking: { source: "group", scope: "personal", value: "low" },
+	});
+});
+test("incompatible exception blocks the whole group until the affected pair is explicitly repaired", async () => {
+	const { card, file } = editing();
+	const data = {
+		...input,
+		catalog: { architect: "strong", "code-reviewer": "strong" },
+		assignments: {
+			project: {
+				roles: { "code-reviewer": { thinking: "max" } },
+				groups: { strong: { model: "demo/extended", thinking: "low" } },
+			},
+		},
+	};
+	const edit = await card(data, true);
+	const blocked = await edit(...selectBeta, "s");
+	expect(blocked).toContain("code-reviewer\nModel: demo/beta");
+	expect(blocked).toContain("Thinking: max");
+	expect(blocked).toContain("Choose a supported level: off, low, high");
+	expect(blocked).toContain("Save disabled");
+	expect(existsSync(file)).toBe(false);
+	const repaired = await edit("t", "\x1b[B", "\x1b[B", "\r", "s");
+	expect(repaired).toContain("Saved");
+	expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+		version: 1,
+		roles: {},
+		groups: { strong: { model: "demo/beta", thinking: "high" } },
+	});
+});
+test("two cards: conflict, access refusal and lost reply keep the draft, retry rereads without rotating a second time", async () => {
+	const { file, backup, app, card } = editing();
+	const original = JSON.stringify({
+		...emptyPersonal,
+		roles: { architect: { model: "pi" } },
+	});
+	writeFileSync(file, original);
+	const one = await card(),
+		two = await card();
+	await one(...selectBeta);
+	await two("r");
+	chmodSync(file, 0o400);
+	try {
+		const refusal = await one("s");
+		expect(refusal).toContain("No write access");
+		expect(refusal).toContain("My settings");
+		expect(refusal).toContain("After saving\nModel: demo/beta");
+		expect(await app.api.resolveLaunch(input)).toMatchObject({
+			model: { source: "role-pi", value: "demo/alpha" },
+		});
+	} finally {
+		chmodSync(file, 0o600);
+	}
+	const { storage } = await import("../src/infrastructure/index.js");
+	const replace = storage.replace;
+	const writes = vi
+		.spyOn(storage, "replace")
+		.mockImplementationOnce(async (...args) => {
+			await replace(...args);
+			throw Error("lost acknowledgement");
+		});
+	try {
+		expect(await one("s")).toContain("Save not confirmed");
+		expect(await app.api.resolveLaunch(input)).toMatchObject({
+			model: { source: "role", value: "demo/beta" },
+		});
+		expect(await one("s")).toContain("Saved · My settings");
+		expect(writes).toHaveBeenCalledTimes(1);
+		expect(readFileSync(backup, "utf8")).toBe(original);
+		expect(await two("s")).toContain("Conflicting edit");
+		expect((await two()).split("After saving")[1]).toContain(
+			"Project · Group: strong",
+		);
+		expect(await app.api.resolveLaunch(input)).toMatchObject({
+			model: { value: "demo/beta" },
+		});
+	} finally {
+		writes.mockRestore();
+	}
+});
+test("validation under lock includes independent edits and fresh dependencies; refused drafts remain repairable", async () => {
+	const { file, card, app } = editing();
+	const edit = await card();
+	expect(await edit(...selectBeta)).toContain(
+		[
+			"Current",
+			"Model: demo/alpha",
+			"  Project · Group: strong",
+			"Thinking: high",
+			"  Project · Role",
+			"My settings",
+			"Only me in this project · until reset",
+			"After saving",
+			"Model: demo/beta",
+			"  Personal · Role",
+			"Thinking: high",
+			"  Project · Role",
+		].join("\n"),
+	);
+	const invalid = JSON.stringify({ ...emptyPersonal, version: 0 });
+	writeFileSync(file, invalid);
+	expect(await edit("s")).toContain("Unsupported personal settings version");
+	expect(readFileSync(file, "utf8")).toBe(invalid);
+	const incoming = JSON.stringify({
+		...emptyPersonal,
+		groups: { strong: { model: "demo/extended", thinking: "max" } },
+	});
+	writeFileSync(file, incoming);
+	const blocked = await edit("s");
+	expect(blocked).toContain("Incompatible Thinking");
+	expect(blocked).toContain("After saving\nModel: demo/beta");
+	expect(blocked).toContain("Save disabled");
+	expect(readFileSync(file, "utf8")).toBe(incoming);
+	expect(await app.api.resolveLaunch(input)).toMatchObject({
+		kind: "allowed",
+		model: { value: "demo/extended" },
+		thinking: { value: "max" },
+	});
+	expect(await edit("t", "\x1b[B", "\x1b[B", "\r", "s")).toContain("Saved");
+	expect(await app.api.resolveLaunch(input)).toMatchObject({
+		kind: "allowed",
+		model: { value: "demo/beta" },
+		thinking: { value: "high" },
+	});
+});
+
+test("narrow editor scrolls the complete group even under a filter, then returns without writing", async () => {
+	const { app, file } = editing();
+	const { role: _, ...request } = input;
+	const panel = (
+		await app.menu(
+			{
+				...request,
+				catalog: { architect: "strong", "code-reviewer": "strong" },
+			},
+			"en",
+		)
+	).component(vi.fn(), vi.fn(), () => 13);
+	panel.handleInput("arch");
+	await panel.handleInput("\x1b[C");
+	expect(panel.render(38)).toContain("Group: strong");
+	for (let i = 0; i < 30; i++) await panel.handleInput("\x1b[B");
+	expect(panel.render(38)).toContain("code-reviewer");
+	await panel.handleInput("\x1b[A");
+	await panel.handleInput("\x1b");
+	expect(panel.render(38).join(" ")).toContain("1 / 2");
+	expect(existsSync(file)).toBe(false);
+});
+
+test("redirecting the Pi profile after opening cannot move the write or discard the draft", async () => {
+	const { card, file, profile: first } = editing();
+	const second = mkdtempSync(join(sandbox, "second-"));
+	const alias = join(sandbox, "redirected-profile");
+	symlinkSync(first, alias);
+	vi.stubEnv("PI_CODING_AGENT_DIR", alias);
+	const { findProject } = await import("../src/infrastructure/index.js");
+	const location = await findProject({ cwd });
+	expect(location).toMatchObject({ profile: alias });
+	const edit = await card();
+	await edit(...selectBeta);
+	rmSync(alias);
+	symlinkSync(second, alias);
+	const refusal = await edit("s");
+	expect(refusal).toContain("Conflicting edit");
+	expect(refusal).toContain("After saving\nModel: demo/beta");
+	expect(existsSync(file)).toBe(false);
+	expect(existsSync(file.replace(first, second))).toBe(false);
+	expect(location).toMatchObject({ personalFile: file });
+});
+
+test("save refreshes the same filtered group on return without dropping the search", async () => {
+	const { app } = editing();
+	const { role: _, ...request } = input;
+	const screen = (
+		await app.menu(
+			{
+				...request,
+				catalog: { architect: "strong", "code-reviewer": "strong" },
+			},
+			"en",
+		)
+	).component(vi.fn(), vi.fn());
+	for (const key of ["arch", "\x1b[C", ...selectBeta, "s", "\x1b"])
+		await screen.handleInput(key);
+	const rows = screen.render(80).join("\n");
+	expect(rows).toContain("Search: arch");
+	expect(rows).toContain(
+		"strong · 1 / 2\nModel: demo/beta\n  Personal · Group: strong",
+	);
+	expect(rows).toContain(
+		"› architect\nModel: demo/beta\n  Personal · Group: strong",
+	);
+	expect(rows).not.toContain("code-reviewer");
+});
+
+test.each(["model", "thinking"])(
+	"removing only %s keeps the other personal override and its source",
+	async (field) => {
+		const { card, file, app } = editing();
+		const role = "code-reviewer";
+		const data = {
+			...input,
+			role,
+			catalog: { [role]: "strong" },
+			assignments: {
+				project: { roles: { [role]: pair } },
+				personal: {
+					roles: { [role]: { model: "demo/beta", thinking: "off" } },
+				},
+			},
+		};
+		const edit = await card(data);
+		const model = field === "model";
+		expect(
+			await edit(model ? "m" : "t", ...Array(4).fill("\x1b[B"), "\r", "s"),
+		).toContain("Saved");
+		expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+			...emptyPersonal,
+			roles: { [role]: model ? { thinking: "off" } : { model: "demo/beta" } },
+		});
+		expect(await app.api.resolveLaunch(data)).toMatchObject({
+			kind: "allowed",
+			model: {
+				value: model ? "demo/alpha" : "demo/beta",
+				scope: model ? "project" : "personal",
+				source: "role",
+			},
+			thinking: {
+				value: model ? "off" : "high",
+				scope: model ? "personal" : "project",
+				source: "role",
+			},
+		});
+	},
+);
+
+test("save rechecks a newly incompatible member despite a valid group header without rotating files", async () => {
+	const { card, file, backup } = editing();
+	const group = { strong: { model: "demo/extended", thinking: "low" } };
+	writeFileSync(file, JSON.stringify({ ...emptyPersonal, groups: group }));
+	writeFileSync(backup, "untouched");
+	const edit = await card(
+		{ ...input, catalog: { architect: "strong", "code-reviewer": "strong" } },
+		true,
+	);
+	expect(await edit(...selectBeta)).toContain("s Save");
+	const other = JSON.stringify({
+		version: 1,
+		groups: group,
+		roles: { "code-reviewer": { thinking: "max" } },
+	});
+	writeFileSync(file, other);
+	const refusal = await edit("s");
+	expect(refusal).toContain(
+		"After saving\nModel: demo/beta\n  Personal · Group: strong\nThinking: low\n  Personal · Group: strong\narchitect",
+	);
+	expect(refusal).toContain(
+		"code-reviewer\nModel: demo/beta · Personal · Group: strong\nThinking: max ◆ · Personal · Role\nIncompatible Thinking",
+	);
+	expect(refusal).toContain("Save disabled");
+	expect(readFileSync(file, "utf8")).toBe(other);
+	expect(readFileSync(backup, "utf8")).toBe("untouched");
+});
+
+test("busy feedback, retryable verification and a confirmed save survive an unsuccessful refresh", async () => {
+	const { file } = editing();
+	let failure = false;
+	const app = wire(
+		async (actions, target) => {
+			if (failure) throw Error();
+			return mockFacts({
+				model:
+					actions.model.action === "send" ? actions.model.value : "demo/alpha",
+				thinking: "high",
+			})(actions, target);
+		},
+		vi
+			.fn(async () => ["demo/alpha", "demo/beta"])
+			.mockResolvedValueOnce(["demo/alpha", "demo/beta"])
+			.mockRejectedValueOnce(Error()),
+	);
+	const screen = (await app.menu(input, "en")).component(vi.fn(), vi.fn());
+	const show = () => screen.render(80).join("\n");
+	for (const key of ["\r", ...selectBeta]) await screen.handleInput(key);
+	failure = true;
+	const pending = screen.handleInput("s");
+	screen.handleInput("s");
+	const during = show();
+	await pending;
+	expect(during).toContain("Working");
+	expect(show()).toContain("Child verification failed");
+	expect(show()).toContain("s Save");
+	expect(show()).toContain("After saving\nModel: demo/beta");
+	expect(existsSync(file)).toBe(false);
+	failure = false;
+	await screen.handleInput("s");
+	expect(show()).toContain("Saved · My settings");
+	expect(show()).toContain("Child verification failed");
+	expect(JSON.parse(readFileSync(file, "utf8")).roles.architect).toEqual({
+		model: "demo/beta",
+	});
+});
+
+test("a personal read refusal names dependent group members, not independent ones", async () => {
+	const { app, file } = editing();
+	writeFileSync(file, "{");
+	const { role: _, ...request } = input;
+	const screen = (
+		await app.menu(
+			{
+				...request,
+				catalog: {
+					architect: "strong",
+					"code-reviewer": "strong",
+					solo: "strong",
+				},
+				assignments: { session: { roles: { solo: pair } } },
+			},
+			"ru",
+		)
+	).component(vi.fn(), vi.fn());
+	await screen.handleInput("\x1b[C");
+	const shown = screen.render(80).join("\n");
+	expect(shown).toContain("Неверный JSON личных настроек");
+	expect(shown).toContain("Затронутые агенты: architect, code-reviewer");
+	expect(shown).not.toContain("solo");
+});
