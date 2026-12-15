@@ -1,6 +1,6 @@
 # pi-agent-models
 
-[Русский](README.ru.md)
+[Русский](README.ru.md) · **In development — no installable release** · [Apache-2.0](LICENSE)
 
 Preview the model and Thinking level for **one agent's next Pi launch**. The
 read-only `/agent-models` example shows where each choice came from:
@@ -18,7 +18,9 @@ This is a development example, not an installer or a real launcher integration.
 Only the isolated test harness registers the menu and supplies verified child
 settings. It doesn't intercept launches, change the main chat or running agents,
 or write assignments. Agent discovery is opt-in. No consumer checkout or credentials
-are needed.
+are needed. The planned profile loader would expose the menu only in connected
+projects. A compatible launcher adapter would still be required. There is no
+installer, settings editor or preset support in this checkout.
 
 ## Try it
 
@@ -37,7 +39,8 @@ synthetic profiles. It runs Pi 1.10.0, checks the entire argument list and reads
 `get_state` before any model request. The example sends `--model demo/alpha
 --thinking high`. The narrow Russian and English menu tests use Enter to open
 details, Esc to return and Esc again to close. These versions describe the test
-setup, not a support matrix.
+setup, not a support matrix. For the full checks, including Git hooks, follow
+[Contributing](CONTRIBUTING.md). See [architecture and integration boundaries](CONTRIBUTING.md#architecture).
 
 ## Find project agents
 
@@ -168,4 +171,8 @@ binary without installing it. See the [complete input](tests/fixtures/architect.
   and a complete `allowed`. Diagnostics go to stderr. On failure stop, check the
   input and package, and never substitute another model.
 
-[Contributing](CONTRIBUTING.md) · [Changes](CHANGELOG.md) · [Apache-2.0](LICENSE)
+## Help
+
+Ask questions, report bugs or suggest changes in [Issues](https://github.com/Maxpceo/pi-agent-models/issues)
+in English or Russian. For vulnerabilities use [private reporting](SECURITY.md),
+not Issues. See the [code of conduct](CODE_OF_CONDUCT.md) and [changelog](CHANGELOG.md).

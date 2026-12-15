@@ -1,12 +1,22 @@
 import { readFileSync, writeFileSync } from "node:fs";
-import { registerMenu, wire } from "../dist/startup/wire.js";
-export default function probe(pi) {
+import { fileURLToPath } from "node:url";
+export default async function probe(pi) {
+	const entry = new URL("../dist/startup/wire.js", import.meta.url);
+	const { registerMenu, wire } = await import(entry.href);
 	const home = process.env.HOME;
-	registerMenu(pi, (cwd) => {
+	registerMenu(pi, async (cwd) => {
 		const { request, language } = JSON.parse(
 			readFileSync(`${home}/view.json`, "utf8"),
 		);
-		return wire().menu({ ...request, cwd }, language);
+		const view = await wire().menu({ ...request, cwd }, language);
+		writeFileSync(
+			`${home}/menu-build`,
+			JSON.stringify({
+				path: fileURLToPath(entry),
+				version: view.response.packageVersion,
+			}),
+		);
+		return view;
 	});
 	pi.registerCommand("sample-state", {
 		handler: async (_args, ctx) => {

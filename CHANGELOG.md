@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Contributor checks now verify the local compiled example, installed Git
+  hooks, README instructions, dependency changes and separate selection and
+  restriction coverage. Compare first list render and launch resolution on
+  matched builds. The launch protocol and selection behavior are unchanged.
+
 - Recheck the child target, trust, model availability and Thinking support
   before each launch. Read optional `.pi/agent-models.rules.json` only from
   the verified shared root, including for supplied catalogs. Refuse uncertain
