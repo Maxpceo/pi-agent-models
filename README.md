@@ -143,22 +143,52 @@ the failure once without retry or fallback. This is not a request inside Pi;
 no real provider is contacted. The example does not verify live credentials,
 resumed sessions or atomicity between the check and Pi reading its settings.
 
+## Menu language
+
+From the agent list or an assignment card, press Tab to focus **Settings**,
+Enter to open it and Enter on **Language / Язык**. Use ↑/↓ and Enter to
+apply the mode immediately. Esc returns focus to Settings; Tab returns to
+the list or card. This does not save the assignment draft.
+
+- **Auto** (default) shows the detected language. The first nonempty value of
+  `LC_ALL`, `LC_MESSAGES`, `LANG` determines the locale. Russian locales use
+  Russian; English, unsupported or missing locales use English.
+- **English** and **Русский** ignore the locale. The next menu opened in any
+  project with this Pi profile uses the saved mode. Choose Auto to follow the
+  environment again. Agent names, provider/model IDs and Thinking levels do
+  not change.
+- The profile file is `agent-models/settings.json` under Pi's `getAgentDir()`
+  outside Git, e.g. `{"version":1,"language":"auto"}` (`auto`, `en` or `ru`).
+  No migration is needed. A missing file means Auto. Repair an invalid file
+  before retrying. Concurrent edits compare **modes**, not detected languages.
+  If they differ, choose which to keep or press Esc to return to the draft.
+  Replacements keep the previous valid version in `settings.json.bak`.
+  Older builds ignore the language file; rolling back need not touch assignments.
+
 ## Personal settings
 
 In the offline editor (with model choices and child verification supplied),
-select an agent and press Enter for that agent or → for its named group.
+↑/↓ moves between agents and named group headings. Press Enter to edit
+only the focused agent or the entire focused group, even when collapsed.
+Use ← to collapse and → to expand. Search includes hidden agents and shows
+matches / total. Clearing the search restores the previous expansion state.
+In a single-agent preview, press `g` for its named group.
 Read the current sources, then **My settings** and the separate forecast.
 Group changes include members hidden by search. Scroll the card with ↑/↓.
 
 - Press `m` for model or `t` for Thinking, then ↑/↓ and Enter. Only supported
-  levels are offered. **Follow Pi** omits the flag even if the group sets it.
+  levels are offered. Type part of a provider/model ID to filter, Ctrl+U to
+  clear. Use ←/→ to scroll a name taller than the picker. `›` marks focus and
+  `✓` the assignment. Esc returns without applying;
+  the agent and model lists remember their filters and cursors independently.
+  **Follow Pi** omits the flag even if the group sets it.
   **Remove override** resumes lookup; `r` removes both overrides.
 - In a group, `u` previews removing one member’s personal overrides. Enter
   applies it to the draft; Esc cancels just that step. Esc on the card discards
   the draft. Preview, navigation and cancellation never edit assignments.
   Reading a valid shared file does refresh its private copy (see below).
-- Press `s` once to save for your profile in this project until reset. Fix
-  incompatible pairs explicitly by changing the level or model. No downgrade
+- Press `s` (**Save changes**) once to save for your profile in this project
+  until reset. Fix incompatible pairs explicitly by changing the level or model. No downgrade
   is automatic. On failure you can keep editing the draft.
   Reopening the menu and every new launch read the file again, without restart.
 

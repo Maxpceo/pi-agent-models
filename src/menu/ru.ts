@@ -1,5 +1,21 @@
 import type en from "./en.js";
 export default {
+	longModel: "←→ Прокрутка названия",
+	loading: "Загрузка… · Esc Закрыть",
+	readFailed: "Ошибка чтения. Проверьте проект и профиль. Esc Закрыть",
+	retryRead: "Enter Прочитать снова",
+	settings: "Tab Настройки",
+	openSettings: "Enter Открыть · Esc Назад",
+	languageRead:
+		"Проверьте agent-models/settings.json и откройте выбор языка снова.",
+	languageSaved: "Язык профиля сохранён",
+	languageLocked: "Профиль занят. Повторите запись.",
+	profile: "Все проекты этого профиля Pi",
+	singleKeys: "Enter Агент · g Группа · Esc Закрыть",
+	groupKeys: "Enter Группа · Esc Закрыть",
+	fold: "↑↓ Выбор · ← Свернуть",
+	expand: "↑↓ Выбор · → Раскрыть",
+
 	mine: "Мои настройки",
 	shared: "Общие настройки проекта",
 	scopeKey: "p Сменить область",
@@ -37,11 +53,11 @@ export default {
 	busy: "Подождите, идёт обработка…",
 	affected: "Затронутые агенты",
 	review: "Настройки изменились. Проверьте черновик.",
-	editKeys: "Enter Агент · → Группа · Esc Закрыть",
+	editKeys: "Enter Агент · Esc Закрыть",
 	fields: "m Модель · t Thinking · r Снять оба",
 	member: "u Вернуть настройки участника",
 	pick: "↑↓ Выбор · Enter Применить · Esc Назад",
-	save: "s Сохранить",
+	save: "s Сохранить изменения",
 	disabled: "Сохранение недоступно",
 	cancel: "Esc Отмена",
 	scroll: "↑↓ Далее",
@@ -49,7 +65,8 @@ export default {
 	follow: "Следовать Pi",
 	writeFailed: "Сохранение не подтверждено. Повторите для сверки файла.",
 	locked: "Блокировка проекта недоступна. Повторите.",
-	permission: "Нет права записи в файл или папку.",
+	permission:
+		"Нет права записи в файл или папку. Восстановите доступ и повторите.",
 	backupFailed:
 		"Не удалось сохранить прежнюю версию. Проверьте доступ к копии.",
 	unsafeLocation:

@@ -61,19 +61,20 @@ def screen(raw):
     return [''.join(row).strip() for row in grid]
 
 
-def wait_for(predicate, label):
+def wait_for(predicate, label, fd=master, output=None):
+    if output is None: output = terminal
     end = time.monotonic() + 10
     while time.monotonic() < end:
-        if select.select([master], [], [], .05)[0]:
-            terminal.extend(os.read(master, 65536))
+        if select.select([fd], [], [], .05)[0]:
+            output.extend(os.read(fd, 65536))
         if predicate(): return
     raise RuntimeError('Terminal did not show ' + label)
 
 
-def command(name):
-    os.write(master, ('/' + name).encode())
+def command(name, fd=master):
+    os.write(fd, ('/' + name).encode())
     time.sleep(.12)
-    os.write(master, b'\r')
+    os.write(fd, b'\r')
 
 
 def visible(expected):
@@ -83,12 +84,21 @@ def visible(expected):
     wait_for(contains, expected[0])
 
 
+language_file = home / 'profile' / 'agent-models' / 'settings.json'
+
+
+def set_language(mode):
+    language_file.parent.mkdir(exist_ok=True)
+    language_file.write_text(json.dumps({'version': 1, 'language': mode}))
+
+
 def verify_menu():
     before = starts()
     model = {'model': 'demo/alpha'}
     shared = request['assignments']['project']
     assigned = {**shared, 'roles': {'architect': {**model, 'thinking': 'high'}}}
     for language in ('ru', 'en'):
+        set_language(language)
         ru = language == 'ru'
         title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
         role = 'Роль' if ru else 'Role'
@@ -104,7 +114,7 @@ def verify_menu():
             ({'project': shared, 'personal': {'roles': {'architect': {'model':'pi'}}}},
              personal+' · '+role+' · Pi', 'Неизвестно' if ru else 'Unknown'),
         ]:
-            view = {'request': {**request, 'assignments': assignments}, 'language': language}
+            view = {'request': {**request, 'assignments': assignments}}
             (home / 'view.json').write_text(json.dumps(view))
             command('agent-models')
             expected = [title, '› architect', label+': '+value, owner, 'Thinking: high', role_source]
@@ -118,7 +128,7 @@ def verify_menu():
         rules = Path.cwd() / '.pi' / 'agent-models.rules.json'
         policy = json.dumps({'version': 1, 'deniedModels': ['demo/alpha'], 'deniedProviders': []})
         rules.write_text(policy)
-        (home / 'view.json').write_text(json.dumps({'request':request, 'language':language}))
+        (home / 'view.json').write_text(json.dumps({'request':request}))
         command('agent-models')
         blocked = [label+': demo/alpha', project + (' · Группа: strong' if ru else ' · Group: strong'),
                    'Thinking: high', role_source, 'Модель запрещена' if ru else 'Model denied',
@@ -153,6 +163,7 @@ def verify_catalog():
         key(b'\x1b')
         wait_for(lambda: title not in screen(terminal), 'closed list')
     for language in ('ru', 'en'):
+        set_language(language)
         ru = language == 'ru'
         title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
         label = 'Модель' if ru else 'Model'
@@ -161,7 +172,7 @@ def verify_catalog():
         warning = 'Запуск не подтверждён' if ru else 'Launch not verified'
         dismiss = 'Esc Закрыть' if ru else 'Esc Close'
         role = scope + ' · ' + ('Роль' if ru else 'Role')
-        (home / 'view.json').write_text(json.dumps({'request':base,'language':language}))
+        (home / 'view.json').write_text(json.dumps({'request':base}))
         command('agent-models')
         visible(['Агенты не найдены' if ru else 'No agents found'])
         visible([dismiss])
@@ -196,7 +207,8 @@ def verify_catalog():
         directory.rmdir()
         directory.write_text('unreadable as directory')
         command('agent-models')
-        visible(['Ошибка чтения каталога' if ru else 'Catalog read failed', dismiss])
+        visible(['Ошибка чтения каталога' if ru else 'Catalog read failed'])
+        visible(['Enter Прочитать снова' if ru else 'Enter Reload', dismiss])
         key(b'\x1b')
         wait_for(lambda: not any('каталога' in line or 'Catalog read failed' in line for line in screen(terminal)), 'closed error')
         directory.unlink()
@@ -205,9 +217,52 @@ def verify_catalog():
     assert starts() == before
     local = home / 'profile' / 'agent-models'
     digest = hashlib.sha256(str(root.resolve()).encode('utf-8')).hexdigest()
-    assert list(local.iterdir()) == [local / 'shared']
+    assert set(local.iterdir()) == {local / 'shared', language_file}
     assert (local / 'shared' / (digest+'.json')).read_text() == source
     marker.unlink()
+
+
+def verify_long_write_errors():
+    before = starts()
+    folder = language_file.parent / 'projects'
+    previous = {p:p.read_bytes() for p in folder.iterdir()}
+    role = 'review-' + 'x'*91 + '-last'
+    model = 'provider-' + 'a'*52 + '/model-' + 'b'*85 + '-last'
+    data = {**request, 'role':role, 'catalog':{role:None}, 'assignments':{}}
+    (home / 'view.json').write_text(json.dumps({'request':data, 'longModel':model}))
+    for language in ('ru', 'en'):
+        set_language(language)
+        ru = language == 'ru'
+        title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
+        mine = 'Мои настройки' if ru else 'My settings'
+        save = 's Сохранить изменения · Esc Отмена' if ru else 's Save changes · Esc Cancel'
+        denied = 'Нет права записи' if ru else 'No write access'
+        command('agent-models')
+        visible([title])
+        os.write(master, b'\r')
+        visible([mine])
+        os.write(master, b'm')
+        wait_for(lambda: '› '+model in ''.join(screen(terminal)), 'long model option')
+        os.write(master, b'\r')
+        visible([save])
+        draft = ''.join(screen(terminal))
+        assert role in draft and model in draft and mine in draft
+        mode = folder.stat().st_mode & 0o777
+        folder.chmod(0o500)
+        try:
+            os.write(master, b's')
+            wait_for(lambda: denied in ''.join(screen(terminal)) and save in screen(terminal), denied)
+            failed = ''.join(screen(terminal))
+            assert ('Сохранено' if ru else 'Saved') not in failed
+            assert save in failed and mine in failed and role in failed and model in failed
+            assert {p:p.read_bytes() for p in folder.iterdir()} == previous
+        finally:
+            folder.chmod(mode)
+        os.write(master, b'\x1b')
+        visible([title])
+        os.write(master, b'\x1b')
+        wait_for(lambda: title not in screen(terminal), 'closed long name view')
+    assert starts() == before
 
 
 def verify_personal():
@@ -224,13 +279,14 @@ def verify_personal():
         key(field, '› '+options[0])
         for option in options[1:]: key(b'\x1b[B', '› '+option)
     for language, role in [('ru','architect'), ('en','code-reviewer')]:
+        set_language(language)
         ru = language == 'ru'
         title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
         label = 'Модель' if ru else 'Model'
         mine = 'Мои настройки' if ru else 'My settings'
-        save = 's Сохранить · Esc Отмена' if ru else 's Save · Esc Cancel'
+        save = 's Сохранить изменения · Esc Отмена' if ru else 's Save changes · Esc Cancel'
         previous = path.read_bytes() if path.exists() else None
-        view = {'request': {**data,'role':role},'language':language,'edit':True}
+        view = {'request': {**data,'role':role},'edit':True}
         (home / 'view.json').write_text(json.dumps(view))
         command('agent-models')
         visible([title,'› '+role,label+': demo/extended'])
@@ -248,7 +304,7 @@ def verify_personal():
             choose(b't',['off','minimal','low','medium','high'])
             assert not any(line.strip()=='max' for line in screen(terminal))
         else:
-            choose(b'm',['demo/alpha','demo/beta','demo/extended'])
+            choose(b'm',['demo/alpha ✓','demo/beta','demo/extended'])
         key(b'\r',save)
         key(b's',('Сохранено' if ru else 'Saved')+' · '+mine)
         key(b'\x1b',title)
@@ -271,15 +327,16 @@ def verify_personal():
     backup = Path(str(path)+'.bak')
     previous_copy = backup.read_bytes()
     del data['role']
-    (home / 'view.json').write_text(json.dumps({'request':data,'language':'en','edit':True}))
+    (home / 'view.json').write_text(json.dumps({'request':data,'edit':True}))
     command('agent-models')
     visible(['strong · 2'])
     key(b'arch','strong · 1 / 2')
-    key(b'\x1b[C','Group: strong','Current')
+    key(b'\x1b[A','› strong · 1 / 2')
+    key(b'\r','Group: strong','Current')
     visible(['code-reviewer'])
     choose(b'm',['demo/alpha'])
     key(b'\r','Incompatible Thinking')
-    key(b'\x1b','strong · 1 / 2')
+    key(b'\x1b','› strong · 1 / 2')
     os.write(master,b'\x1b')
     wait_for(lambda: title not in screen(terminal),'closed group')
     assert path.read_bytes()==snapshot
@@ -297,6 +354,7 @@ def verify_shared():
         os.write(master, seq)
         visible(list(expected))
     for language in ('ru', 'en'):
+        set_language(language)
         ru = language == 'ru'
         title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
         mine = 'Мои настройки' if ru else 'My settings'
@@ -306,14 +364,14 @@ def verify_shared():
         publication = 'Коллеги получат его после публикации.' if ru else 'Others receive it after publication.'
         confirm = 'Enter Сохранить изменения · Esc Назад' if ru else 'Enter Save changes · Esc Back'
         previous = path.read_bytes() if path.exists() else None
-        view = {'request':request, 'language':language, 'edit':True}
+        view = {'request':request, 'edit':True}
         (home / 'view.json').write_text(json.dumps(view))
         command('agent-models')
         visible([title, '› architect'])
-        key(b'\r' if ru else b'\x1b[C', mine)
-        key(b'm', '› demo/alpha')
+        key(b'\r' if ru else b'g', mine)
+        key(b'm', '› demo/alpha ✓' if ru else '› demo/alpha')
         key(b'\x1b[B', '› demo/beta')
-        key(b'\r', 's Сохранить · Esc Отмена' if ru else 's Save · Esc Cancel')
+        key(b'\r', 's Сохранить изменения · Esc Отмена' if ru else 's Save changes · Esc Cancel')
         key(b'p', '› ✓ '+mine)
         key(b'\x1b[B', '› '+shared)
         key(b'\r', mine, '→ '+shared, 'Несохранённые правки будут потеряны.' if ru else 'Unsaved changes will be lost.')
@@ -321,7 +379,7 @@ def verify_shared():
         key(b'\x1b[B', '› Отменить правки и перейти' if ru else '› Discard changes and switch')
         key(b'\r', shared, audience, git, publication)
         key(b't', '› off')
-        key(b'\r', 's Сохранить · Esc Отмена' if ru else 's Save · Esc Cancel')
+        key(b'\r', 's Сохранить изменения · Esc Отмена' if ru else 's Save changes · Esc Cancel')
         key(b's', confirm)
         visible([shared, audience, git, publication])
         assert str(path) in ''.join(screen(terminal))
@@ -348,36 +406,166 @@ def verify_conflicts():
         os.write(master, seq)
         visible(list(expected))
     for language in ('ru', 'en'):
+        set_language(language)
         ru = language == 'ru'
+        enter, esc, down = (b'\x1b[13u', b'\x1b[27u', b'\x1bOB') if ru else (b'\r', b'\x1b', b'\x1b[B')
         title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
         mine = 'Мои настройки' if ru else 'My settings'
         agent = 'Агент: architect · Модель' if ru else 'Agent: architect · Model'
         saved = '› Уже сохранено: Следовать Pi' if ru else '› Already saved: Follow Pi'
         draft = 'Мой черновик: demo/beta' if ru else 'My draft: demo/alpha'
-        edit = 's Сохранить · Esc Отмена' if ru else 's Save · Esc Cancel'
-        view = {'request':request, 'language':language, 'edit':True}
+        edit = 's Сохранить изменения · Esc Отмена' if ru else 's Save changes · Esc Cancel'
+        view = {'request':request, 'edit':True}
         (home / 'view.json').write_text(json.dumps(view))
         command('agent-models')
         visible([title, '› architect'])
-        key(b'\r', mine)
-        key(b'm', '› demo/alpha')
-        if ru: key(b'\x1b[B', '› demo/beta')
-        key(b'\r', edit)
+        key(enter, mine)
+        key(b'm', '› demo/alpha ✓' if ru else '› demo/alpha')
+        if ru: key(down, '› demo/beta')
+        key(enter, edit)
         external = json.loads(path.read_text())
         external['roles']['architect']['model'] = 'pi'
         path.write_text(json.dumps(external))
         current = path.read_bytes()
         key(b's', mine, agent, saved, draft)
-        key(b'\x1b', edit)
+        key(esc, edit)
         assert path.read_bytes() == current
         key(b's', mine, agent, saved, draft)
-        if ru: key(b'\x1b[B', '› '+draft)
-        key(b'\r', ('Сохранено' if ru else 'Saved')+' · '+mine)
+        if ru: key(down, '› '+draft)
+        key(enter, ('Сохранено' if ru else 'Saved')+' · '+mine)
         if ru: external['roles']['architect']['model'] = 'demo/beta'
         assert json.loads(path.read_text()) == external
-        key(b'\x1b', title)
+        key(esc, title)
         os.write(master, b'\x1b')
         wait_for(lambda: title not in screen(terminal), 'closed conflict card')
+    assert starts() == before
+    unchanged()
+
+
+def verify_language(peer):
+    before = starts()
+    output = bytearray()
+    def other(seq, expected):
+        if seq: os.write(peer, seq)
+        wait_for(lambda: expected in screen(output), expected, peer, output)
+    root = Path.cwd()
+    project = root / '.pi' / 'agent-models.json'
+    old = project.read_bytes()
+    personal = {p:p.read_bytes() for p in (language_file.parent / 'projects').iterdir()}
+    data = {**request, 'catalog': {'architect': 'strong', 'code-reviewer': 'strong'}}
+    del data['role']
+    (home / 'view.json').write_text(json.dumps({'request':data, 'edit':True}))
+    enter, esc, up, down = b'\x1b[13u', b'\x1b[27u', b'\x1bOA', b'\x1bOB'
+    def key(seq, line):
+        os.write(master, seq)
+        visible([line])
+    language_file.unlink()
+    command('agent-models')
+    visible(['Agents · Next launch'])
+    key(b'\x1bOD', '› strong · 2')
+    key(b'rev', '› code-reviewer')
+    key(up, '› strong · 1 / 2')
+    key(enter, 'Group: strong')
+    visible(['architect'])
+    key(esc, '› strong · 1 / 2')
+    key(down, '› code-reviewer')
+    key(enter, 'Agent: code-reviewer')
+    key(b'm', '› demo/alpha')
+    key(b'demo', 'Search: demo')
+    key(down, '› demo/beta')
+    key(esc, 'Current')
+    key(b'm', '› demo/beta')
+    visible(['Search: demo'])
+    visible(['demo/extended ✓'])
+    key(esc, 'Current')
+    key(b'p', '› ✓ My settings')
+    key(down, '› Project settings')
+    key(enter, 'Git may show this file as changed.')
+    key(b'\t', '› Tab Settings')
+    key(enter, '› Language / Язык')
+    key(esc, '› Tab Settings')
+    key(b'\r', '› Language / Язык')
+    key(enter, '› ✓ Auto — English')
+    key(down, '› English')
+    key(down, '› Русский')
+    assert not language_file.exists()
+    # A second Pi opened Auto in a different project and a Russian locale.
+    command('agent-models', peer)
+    other(None, 'Агенты · Следующий запуск')
+    other(b'\t', '› Tab Настройки')
+    other(b'\r', '› Language / Язык')
+    other(b'\r', '› ✓ Auto — Русский')
+    other(b'\x1b[B', '› English')
+    other(b'\r', '› Tab Settings')
+    other(esc, '› architect')
+    os.write(peer, esc)
+    wait_for(lambda: 'Agents · Next launch' not in screen(output), 'closed peer', peer, output)
+    key(enter, '› Already saved: English')
+    visible(['My draft: Русский'])
+    key(esc, '› Русский')
+    assert json.loads(language_file.read_text())['language'] == 'en'
+    key(enter, '› Already saved: English')
+    key(down, '› My draft: Русский')
+    key(enter, '› Tab Настройки')
+    visible(['Git может показать изменение файла.'])
+    assert json.loads(language_file.read_text())['language'] == 'ru'
+    command('agent-models', peer)
+    other(None, 'Агенты · Следующий запуск')
+    other(b'\t', '› Tab Настройки')
+    other(enter, '› Language / Язык')
+    other(enter, '› ✓ Русский')
+    key(esc, 'p Сменить область · ↑↓ Далее')
+    key(esc, '› code-reviewer')
+    visible(['Поиск: rev'])
+    key(b'\x15', '› strong · 2')
+    os.write(master, esc)
+    wait_for(lambda: '› strong · 2' not in screen(terminal), 'closed language view')
+    command('agent-models')
+    visible(['Агенты · Следующий запуск'])
+    key(b'\t', '› Tab Настройки')
+    key(enter, '› Language / Язык')
+    key(enter, '› ✓ Русский')
+    key(up, '› English')
+    key(up, '› Auto — English')
+    key(enter, '› Tab Settings')
+    visible(['Agents · Next launch'])
+    assert json.loads(language_file.read_text())['language'] == 'auto'
+    key(esc, '› architect')
+    os.write(master, esc)
+    wait_for(lambda: 'Agents · Next launch' not in screen(terminal), 'closed Auto view')
+    assert project.read_bytes() == old
+    assert {p:p.read_bytes() for p in (language_file.parent / 'projects').iterdir()} == personal
+    assert starts() == before
+    unchanged()
+
+
+def verify_reset():
+    before = starts()
+    root = Path.cwd().resolve()
+    digest = hashlib.sha256(str(root).encode('utf-8')).hexdigest()
+    personal = language_file.parent / 'projects' / (digest+'.json')
+    data = json.loads(personal.read_text())
+    for ru, role in [(True, 'code-reviewer'), (False, 'architect')]:
+        set_language('ru' if ru else 'en')
+        enter, esc = (b'\x1b[13u', b'\x1b[27u') if ru else (b'\r', b'\x1b')
+        title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
+        mine = 'Мои настройки' if ru else 'My settings'
+        command('agent-models')
+        visible([title])
+        os.write(master, role.encode())
+        visible(['› '+role])
+        os.write(master, enter)
+        visible([mine])
+        os.write(master, b'r')
+        visible(['s Сохранить изменения · Esc Отмена' if ru else 's Save changes · Esc Cancel'])
+        os.write(master, b's')
+        visible([('Сохранено' if ru else 'Saved')+' · '+mine])
+        del data['roles'][role]
+        assert json.loads(personal.read_text()) == data
+        os.write(master, esc)
+        visible(['› '+role])
+        os.write(master, esc)
+        wait_for(lambda: title not in screen(terminal), 'closed reset view')
     assert starts() == before
     unchanged()
 
@@ -434,7 +622,7 @@ try:
     main = subprocess.Popen(pi + ['--no-session', '--no-tools', '--approve', '--model', 'demo/beta',
                                  '--thinking', 'off', '-e', extension],
                             stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
-                            env=dict(os.environ, TERM='xterm-256color'))
+                            env=dict(os.environ, TERM='xterm-256color', NO_COLOR='1', LC_ALL='en_US.UTF-8'))
     children.append(main)
     wait_for(lambda: (home / 'ready').exists(), 'extension ready')
     time.sleep(.5)
@@ -451,10 +639,29 @@ try:
     assert json.loads((home / 'request.json').read_text()) == request
     assert (home / 'checks').read_text() == 'verify\nverify\n'
     verify_personal()
+    verify_long_write_errors()
     verify_shared()
     verify_conflicts()
+    other = home / 'other'
+    (other / '.pi' / 'agents').mkdir(parents=True)
+    (other / 'sub').mkdir()
+    (home / 'ready').unlink()
+    peer, peer_slave = pty.openpty()
+    try:
+        fcntl.ioctl(peer_slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
+        children.append(subprocess.Popen(main.args, cwd=other / 'sub', stdin=peer_slave,
+                                         stdout=peer_slave, stderr=peer_slave, start_new_session=True,
+                                         env=dict(os.environ, TERM='xterm-256color', NO_COLOR='1', LC_ALL='ru_RU.UTF-8')))
+        wait_for(lambda: (home / 'ready').exists(), 'second project ready', peer, bytearray())
+        time.sleep(.5)
+        verify_language(peer)
+        assert not (other / '.pi' / 'agent-models.json').exists()
+    finally:
+        os.close(peer)
+        os.close(peer_slave)
+    verify_reset()
     assert (home / 'requests').read_text() == ''
-    print('38 columns: RU/EN sources, catalog, keyboard, errors, personal saves, shared scope and confirmation, group cancellation, conflict choices, high/max repairs; main, agent and unrelated argv unchanged')
+    print('38 columns: RU/EN sources, catalog, keyboard, errors, long-ID write failures, personal saves, shared scope and confirmation, group cancellation, conflict choices, cross-project language, alternate keys, reset, high/max repairs; main, agent and unrelated argv unchanged')
 finally:
     for child in children:
         child.terminate()

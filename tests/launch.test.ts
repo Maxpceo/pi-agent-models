@@ -1551,7 +1551,7 @@ test("a synthetic first request failure surfaces after a single start, without f
 const down = "\x1b[B",
 	enter = "\r",
 	cancelKey = "\x1b",
-	right = "\x1b[C";
+	groupKey = "g";
 const expectedField = (
 	value: string,
 	source: "role" | "role-pi" | "group" | "group-pi",
@@ -1576,7 +1576,7 @@ async function editCard(t: Lab, input: Input | DiscoveryInput, group = false) {
 		}
 		return panel.render(100).join("\n");
 	};
-	expect(await press(group ? right : enter)).toContain("My settings");
+	expect(await press(group ? groupKey : enter)).toContain("My settings");
 	return press;
 }
 // Literal expectations supplied by each scenario, independent of the resolver.
@@ -2249,3 +2249,33 @@ test.each(["personal", "project"] as const)(
 	},
 	30000,
 );
+
+test("language uses the profile and environment, never changes child arguments or Pi settings", async () => {
+	const t = lab();
+	try {
+		vi.stubEnv("LC_ALL", "ru_RU.UTF-8");
+		const before = t.settings();
+		const { role: _, ...list } = t.data;
+		const app = wire(fixtureFacts(t.cwd, t.env), fixtureModels);
+		const panel = (await app.menu(list)).component(vi.fn(), vi.fn());
+		expect(panel.render(38)).toContain("Агенты · Следующий запуск");
+		for (const key of ["\t", "\r", "\r", "\x1b[B", "\r"]) {
+			await panel.handleInput(key);
+			panel.render(38);
+		}
+		expect(panel.render(38)).toContain("Agents · Next launch");
+		expect(JSON.parse(t.read("profile/agent-models/settings.json"))).toEqual({
+			version: 1,
+			language: "en",
+		});
+		await assignmentLaunch(t, t.data, inheritedModel, inheritedThinking, [
+			"--model",
+			alpha,
+			"--thinking",
+			"high",
+		]);
+		expect(t.settings()).toEqual(before);
+	} finally {
+		t.cleanup();
+	}
+}, 15000);

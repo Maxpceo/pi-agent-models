@@ -12,7 +12,11 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type { Project, Storage } from "../application/index.js";
+import type {
+	LanguageStorage,
+	Project,
+	Storage,
+} from "../application/index.js";
 import { metadata, sharedFile } from "./paths.js";
 
 // JSON.parse keeps only the last occurrence, even for escaped duplicate keys.
@@ -145,7 +149,7 @@ async function cleanup(temps: string[]) {
 }
 export function createStorage(
 	git: (cwd: string, args: string[]) => Promise<unknown>,
-): Storage {
+): Storage & { language: Pick<LanguageStorage, "lock" | "replace"> } {
 	async function outsideGit(dir: string) {
 		let root = dir;
 		while (!(await metadata(root))) root = dirname(root);
@@ -219,6 +223,106 @@ export function createStorage(
 			await cleanup(temps);
 		}
 	}
+	function accessDenied(error: unknown) {
+		const { code, errcode } = error as { code?: string; errcode?: number };
+		// SQLITE_PERM, SQLITE_READONLY and SQLITE_CANTOPEN, not SQLITE_BUSY.
+		return (
+			["EACCES", "EPERM", "EROFS"].includes(code ?? "") ||
+			[3, 8, 14].includes((errcode ?? 0) & 0xff)
+		);
+	}
+	async function locked<T>(
+		dir: string,
+		locks: string,
+		key: string,
+		run: () => Promise<T>,
+	): Promise<T | "unsafeLocation" | "permission" | "locked"> {
+		try {
+			await prepare(dir);
+			if (locks !== dir) await prepare(locks);
+		} catch (error) {
+			if (locks === dir && accessDenied(error)) return "permission";
+			return "unsafeLocation";
+		}
+		let db: import("node:sqlite").DatabaseSync;
+		try {
+			if (locks === dir) {
+				// SQLite can open a read-only database even for BEGIN EXCLUSIVE.
+				const parent = await directory(locks);
+				if (parent && !(parent.mode & 0o222)) return "permission";
+				const file = join(locks, `${key}.sqlite`);
+				const entry = await regular(file);
+				if (entry) {
+					if (!(entry.mode & 0o222)) return "permission";
+					await access(file, constants.R_OK | constants.W_OK);
+				}
+			}
+			db = await acquire(locks, key);
+		} catch (error) {
+			if (locks === dir && accessDenied(error)) return "permission";
+			return "locked";
+		}
+		try {
+			try {
+				await mkdir(dir, { recursive: true, mode: 0o700 });
+			} catch {
+				return "permission";
+			}
+			return await run();
+		} finally {
+			db.close();
+		}
+	}
+
+	async function write(
+		file: string,
+		previous: string | null,
+		next: object,
+		staging: string,
+		shared = false,
+		createDirectory = false,
+	): ReturnType<Storage["replace"]> {
+		const dir = dirname(file);
+		try {
+			if (!shared) await prepare(dir);
+			if (createDirectory) await writableDirectory(dirname(dir));
+			else await checkMutation(file);
+		} catch {
+			return "permission";
+		}
+		const backup = `${file}.bak`;
+		const temps: string[] = [];
+		try {
+			const text = `${JSON.stringify({ version: 1, ...next }, null, 2)}\n`;
+			const staged = await stage(staging, text, temps).catch(() => null);
+			if (!staged) return "stageFailed";
+			if (!shared && previous !== null) {
+				try {
+					await checkMutation(backup);
+					const copy = await stage(dir, previous, temps);
+					if (!(await matches(file, previous))) return "changed";
+					await rename(copy, backup);
+				} catch {
+					return "backupFailed";
+				}
+			}
+			try {
+				if (createDirectory) await mkdir(dir, { mode: 0o700 });
+				await checkMutation(file);
+				if (!(await matches(file, previous))) return "changed";
+			} catch {
+				return "permission";
+			}
+			try {
+				await rename(staged, file);
+			} catch {
+				return "renameFailed";
+			}
+			return "saved";
+		} finally {
+			await cleanup(temps);
+		}
+	}
 	return {
 		read,
 		sharedFile,
@@ -234,31 +338,22 @@ export function createStorage(
 				}
 			}
 		},
-		async lock(project, run) {
-			const dir = dirname(project.personalFile);
-			const locks = lockDirectory();
-			try {
-				await prepare(dir);
-				await prepare(locks);
-			} catch {
-				return "unsafeLocation";
-			}
-			let db: import("node:sqlite").DatabaseSync;
-			try {
-				db = await acquire(locks, project.project);
-			} catch {
-				return "locked";
-			}
-			try {
-				try {
-					await mkdir(dir, { recursive: true, mode: 0o700 });
-				} catch {
-					return "permission";
-				}
-				return await run();
-			} finally {
-				db.close();
-			}
+		language: {
+			lock(file, run) {
+				const dir = dirname(file);
+				return locked(dir, dir, "settings", run);
+			},
+			replace(file, previous, language) {
+				return write(file, previous, { language }, dirname(file));
+			},
+		},
+		lock(project, run) {
+			return locked(
+				dirname(project.personalFile),
+				lockDirectory(),
+				project.project,
+				run,
+			);
 		},
 		async replace(project, previous, next, scope = "personal") {
 			const shared = scope === "project";
@@ -278,45 +373,7 @@ export function createStorage(
 					return "unsafeLocation";
 				}
 			}
-			try {
-				if (!shared) await prepare(dir);
-				if (createDirectory) await writableDirectory(project.sharedRoot);
-				else await checkMutation(file);
-			} catch {
-				return "permission";
-			}
-			const backup = `${file}.bak`;
-			const temps: string[] = [];
-			try {
-				const text = `${JSON.stringify({ version: 1, ...next }, null, 2)}\n`;
-				const staged = await stage(staging, text, temps).catch(() => null);
-				if (!staged) return "stageFailed";
-				if (!shared && previous !== null) {
-					try {
-						await checkMutation(backup);
-						const copy = await stage(dir, previous, temps);
-						if (!(await matches(file, previous))) return "changed";
-						await rename(copy, backup);
-					} catch {
-						return "backupFailed";
-					}
-				}
-				try {
-					if (createDirectory) await mkdir(dir, { mode: 0o700 });
-					await checkMutation(file);
-					if (!(await matches(file, previous))) return "changed";
-				} catch {
-					return "permission";
-				}
-				try {
-					await rename(staged, file);
-				} catch {
-					return "renameFailed";
-				}
-				return "saved";
-			} finally {
-				await cleanup(temps);
-			}
+			return write(file, previous, next, staging, shared, createDirectory);
 		},
 	};
 }

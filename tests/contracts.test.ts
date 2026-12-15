@@ -370,7 +370,11 @@ test("Pi command opens a read-only preview and returns focus on escape", async (
 		) => Component,
 	) => {
 		const screen = factory({ requestRender }, null, null, done);
-		expect(screen.render(38)).toContain("Model: demo/alpha");
+		expect(screen.render(38).join(" ")).toContain("Loading");
+		await vi.waitFor(() =>
+			expect(screen.render(38)).toContain("Model: demo/alpha"),
+		);
+		requestRender.mockClear();
 		screen.handleInput?.("\r");
 		expect(requestRender).toHaveBeenCalledOnce();
 		screen.handleInput?.("\x1b");
@@ -410,6 +414,7 @@ test("the registered command uses terminal height when navigating a group", asyn
 			null,
 			vi.fn(),
 		);
+		await vi.waitFor(() => expect(screen.render(38)).toContain("› architect"));
 		screen.handleInput?.("\x1b[B");
 		screen.handleInput?.("\x1b[B");
 		const lines = screen.render(38);
@@ -1583,7 +1588,7 @@ function editing() {
 			}
 			return screen.render(100).join("\n");
 		};
-		await keys(group ? "\x1b[C" : "\r");
+		await keys(group ? "g" : "\r");
 		return keys;
 	};
 	return { file, app, card, profile, backup: `${file}.bak` };
@@ -1716,7 +1721,7 @@ test("member reset previews the group draft; cancel keeps the group edit and lea
 		roles: { architect: { thinking: "high" } },
 		groups: { strong: { model: "demo/beta", thinking: "low" } },
 	});
-	await edit("m", "\r", "s");
+	await edit("m", "\x1b[A", "\r", "s");
 	expect(
 		await app.api.resolveLaunch({ ...data, role: "code-reviewer" }),
 	).toMatchObject({
@@ -1873,7 +1878,8 @@ test("narrow editor scrolls the complete group even under a filter, then returns
 		)
 	).component(vi.fn(), vi.fn(), () => 13);
 	panel.handleInput("arch");
-	await panel.handleInput("\x1b[C");
+	await panel.handleInput("\x1b[A");
+	await panel.handleInput("\r");
 	expect(panel.render(38)).toContain("Group: strong");
 	for (let i = 0; i < 30; i++) await panel.handleInput("\x1b[B");
 	expect(panel.render(38)).toContain("code-reviewer");
@@ -1916,7 +1922,15 @@ test("save refreshes the same filtered group on return without dropping the sear
 			"en",
 		)
 	).component(vi.fn(), vi.fn());
-	for (const key of ["arch", "\x1b[C", ...selectBeta, "s", "\x1b"])
+	for (const key of [
+		"arch",
+		"\x1b[A",
+		"\r",
+		...selectBeta,
+		"s",
+		"\x1b",
+		"\x1b[B",
+	])
 		await screen.handleInput(key);
 	const rows = screen.render(80).join("\n");
 	expect(rows).toContain("Search: arch");
@@ -2055,7 +2069,8 @@ test("a personal read refusal names dependent group members, not independent one
 			"ru",
 		)
 	).component(vi.fn(), vi.fn());
-	await screen.handleInput("\x1b[C");
+	await screen.handleInput("\x1b[A");
+	await screen.handleInput("\r");
 	const shown = screen.render(80).join("\n");
 	expect(shown).toContain("Неверный JSON личных настроек");
 	expect(shown).toContain("Затронутые агенты: architect, code-reviewer");
@@ -2440,7 +2455,7 @@ test.each([false, true])(
 			expect(switched).toContain(group ? "Group: strong" : "Agent: architect");
 			expect(switched).toContain("After saving\nModel: demo/alpha");
 			expect(switched).toContain("Save disabled");
-			const review = await edit(...selectBeta, "s");
+			const review = await edit("m", enter, "s");
 			expect(review).toContain("Git may show this file as changed.");
 			expect(review).toContain(path);
 			expect(review).toContain("after publication");
@@ -2605,7 +2620,7 @@ test.each(["ru", "en"] as const)(
 			}
 			return render();
 		}
-		await press("\x1b[C", "m", down, down, down, enter, "t", enter);
+		await press("g", "m", down, down, down, enter, "t", enter);
 		const writer = await card(input, true);
 		expect(await writer(...selectBeta, "s")).toContain("Saved");
 		const before = readFileSync(file);
@@ -2895,7 +2910,7 @@ test.each(["personal", "project"])(
 			expect(existsSync(file) ? readFileSync(file) : null).toEqual(saved);
 			expect(
 				await (mine
-					? project("m", down, down, enter, "s", enter)
+					? project("m", down, enter, "s", enter)
 					: personal("t", down, down, enter, "s")),
 			).toContain("Saved");
 		} finally {
@@ -2903,3 +2918,594 @@ test.each(["personal", "project"])(
 		}
 	},
 );
+
+test.each(["ru", "en"] as const)(
+	"%s hidden role search opens a full folded group, then preserves both lists and alternate Esc",
+	async (lang) => {
+		const { app, file } = editing();
+		const { role: _, ...list } = input;
+		const close = vi.fn();
+		const panel = (
+			await app.menu(
+				{
+					...list,
+					assignments: {
+						project: {
+							groups: { strong: { model: "demo/extended", thinking: "off" } },
+							roles: { architect: { model: "demo/beta", thinking: "high" } },
+						},
+					},
+					catalog: {
+						solo: null,
+						architect: "strong",
+						"code-reviewer": "strong",
+					},
+				},
+				lang,
+			)
+		).component(vi.fn(), close, () => 27);
+		const press = async (...keys: string[]) => {
+			for (const key of keys) {
+				await panel.handleInput(key);
+				panel.render(38);
+			}
+			return panel.render(38).join("\n");
+		};
+		const esc = "\x1b[27u",
+			enter = "\x1b[13u";
+		const folded = await press("\x1bOD");
+		expect(folded).not.toContain("architect");
+		expect(folded).toContain("demo/extended");
+		expect(folded).toContain("Thinking: off");
+		expect(folded).not.toContain("demo/beta");
+		expect(folded).not.toContain("Thinking: high");
+		expect(await press("rev")).toContain("› code-reviewer");
+		expect(await press("\x1b[D")).toContain("› strong · 1 / 2");
+		const group = await press(enter);
+		expect(group).toContain("architect");
+		expect(group).toContain("code-reviewer");
+		const one = await press(esc, "\x1bOC", "\x1bOB", enter);
+		expect(one).toContain("code-reviewer");
+		expect(one).not.toContain("architect");
+		const picker = await press("m", "demo", "\x1b[1;1B");
+		expect(picker).toContain("› demo/beta");
+		expect(await press(esc, "m")).toBe(picker);
+		expect(await press("\x15", "zzz")).toContain(
+			lang === "ru" ? "Нет совпадений" : "No matches",
+		);
+		expect(await press(enter, "\x15")).toContain("demo/alpha");
+		const only = await press("eta");
+		expect(only).toContain("› demo/beta");
+		expect(only).not.toContain("demo/alpha");
+		expect(only).not.toContain("demo/extended");
+		expect(await press(enter)).toContain("demo/beta");
+		const back = await press(esc);
+		expect(back).toContain("› code-reviewer");
+		expect(back).toContain(": rev");
+		expect(await press("\x15")).not.toContain("architect");
+		expect(await press("\x1b[C")).toContain("architect");
+		const second = await press("e", "\x1bOB");
+		expect(second).toContain("strong · 2 / 2");
+		expect(second).toContain("› code-reviewer");
+		expect(await press(enter, "m", esc, esc)).toBe(second);
+		await press(esc);
+		expect(close).toHaveBeenCalledOnce();
+		expect(existsSync(file)).toBe(false);
+	},
+);
+
+test("English and Russian have a complete matching dictionary", async () => {
+	const { default: en } = await import("../src/menu/en.js");
+	const { default: ru } = await import("../src/menu/ru.js");
+	expect(Object.keys(en).sort()).toEqual(Object.keys(ru).sort());
+	for (const table of [en, ru])
+		expect(Object.values(table).every((value) => value.trim())).toBe(true);
+});
+
+const configureKeys = ["\t", "\r", "\r"];
+const nextOption = "\x1b[B",
+	previousOption = "\x1b[A";
+test("language selection and conflict answers must be rendered after movement and remain visible", async () => {
+	const { app, profile } = editing();
+	vi.stubEnv("LC_ALL", "ru");
+	const path = join(profile, "agent-models/settings.json");
+	let height = 20;
+	const panel = (await app.menu(input, "en")).component(
+		vi.fn(),
+		vi.fn(),
+		() => height,
+	);
+	const show = () => panel.render(38).join("\n");
+	for (const key of configureKeys) panel.handleInput(key);
+	expect(show()).toContain("› ✓ Auto — English");
+	panel.handleInput(nextOption);
+	panel.handleInput(nextOption);
+	await panel.handleInput("\r");
+	expect(existsSync(path)).toBe(false);
+	expect(show()).toContain("› Русский");
+	height = 4;
+	await panel.handleInput("\r");
+	expect(show()).toContain("Enlarge");
+	await panel.handleInput("\r");
+	expect(existsSync(path)).toBe(false);
+	height = 20;
+	const original = '{"version":1,"language":"en"}';
+	writeFileSync(path, original);
+	expect(show()).toContain("› Русский");
+	await panel.handleInput("\r");
+	expect(show()).toContain("› Already saved: English");
+	panel.handleInput(nextOption);
+	await panel.handleInput("\r");
+	expect(show()).toContain("› My draft: Русский");
+	height = 3;
+	await panel.handleInput("\r");
+	expect(show()).toContain("Enlarge");
+	expect(readFileSync(path, "utf8")).toBe(original);
+	height = 20;
+	expect(show()).toContain("› My draft: Русский");
+	chmodSync(path, 0o400);
+	await panel.handleInput("\r");
+	expect(show()).toContain("No write access");
+	height = 5;
+	expect(show()).toMatch(/No write access|Enlarge/);
+	chmodSync(path, 0o600);
+	height = 20;
+	expect(show()).toContain("› Русский");
+	await panel.handleInput("\r");
+	expect(show()).toContain("Язык профиля сохранён");
+	expect(JSON.parse(readFileSync(path, "utf8")).language).toBe("ru");
+});
+test.each([
+	["\x1b", "\r", "\r", nextOption],
+	["\t", ...configureKeys, nextOption],
+	[previousOption, nextOption],
+])(
+	"leaving a failed language choice with %j drops the conflict answer",
+	async (...leave) => {
+		const { app, profile } = editing();
+		vi.stubEnv("LC_ALL", "en");
+		const path = join(profile, "agent-models/settings.json");
+		const press = await profilePanel(app);
+		const original = '{"version":1,"language":"ru"}';
+		writeFileSync(path, original);
+		expect(await press(...configureKeys, nextOption, "\r")).toContain(
+			"› Already saved: Русский",
+		);
+		chmodSync(path, 0o400);
+		expect(await press(nextOption, "\r")).toContain("No write access");
+		chmodSync(path, 0o600);
+		expect(await press(...leave, "\r")).toContain("› Already saved: Русский");
+		expect(readFileSync(path, "utf8")).toBe(original);
+	},
+);
+async function profilePanel(app: ReturnType<typeof wire>, directory = cwd) {
+	const { role: _, ...list } = input;
+	const panel = (await app.menu({ ...list, cwd: directory })).component(
+		vi.fn(),
+		vi.fn(),
+		() => 27,
+	);
+	return async (...keys: string[]) => {
+		for (const key of keys) {
+			await panel.handleInput(key);
+			panel.render(38);
+		}
+		const lines = panel.render(38);
+		for (const line of lines)
+			expect(visibleWidth(line)).toBeLessThanOrEqual(38);
+		return lines.join("\n");
+	};
+}
+test.each([
+	["ru_RU.UTF-8", undefined, undefined, "Русский"],
+	["ru-RU", "en_US", undefined, "English"],
+	["ru_RU", "en", "ru", "Русский"],
+	["en_GB", undefined, undefined, "English"],
+	["de_DE", undefined, undefined, "English"],
+	["rust", undefined, undefined, "English"],
+	[undefined, undefined, undefined, "English"],
+] as const)(
+	"Auto: LANG=%s LC_MESSAGES=%s LC_ALL=%s shows %s without writing",
+	async (lang, messages, all, name) => {
+		const { app, profile } = editing();
+		vi.stubEnv("LANG", lang);
+		vi.stubEnv("LC_MESSAGES", messages);
+		vi.stubEnv("LC_ALL", all);
+		const panel = await profilePanel(app);
+		expect(await panel(...configureKeys)).toContain(`› ✓ Auto — ${name}`);
+		expect(await panel("\x1b[27;1;27~")).toContain("› Tab");
+		expect(await panel("\x1b")).not.toContain("› Tab");
+		expect(existsSync(join(profile, "agent-models/settings.json"))).toBe(false);
+	},
+);
+test.each(["draft", "saved"])(
+	"two project editors compare language modes across projects, recheck %s and leave other profiles alone",
+	async (keep) => {
+		const { app, profile, file } = editing();
+		vi.stubEnv("LC_ALL", "ru_RU.UTF-8");
+		const path = join(profile, "agent-models/settings.json");
+		const other = mkdtempSync(join(sandbox, "project-"));
+		mkdirSync(join(other, ".pi/agents"), { recursive: true });
+		const nested = join(other, "sub");
+		mkdirSync(nested);
+		const a = await profilePanel(app),
+			b = await profilePanel(app, nested),
+			same = await profilePanel(app, other);
+		const russian = [...configureKeys, nextOption, nextOption, "\r"];
+		expect(await a(...russian)).toContain("Язык профиля сохранён");
+		const original = readFileSync(path, "utf8");
+		expect(JSON.parse(original)).toEqual({ version: 1, language: "ru" });
+		expect(await same(...russian)).toContain("Язык профиля сохранён");
+		expect(existsSync(`${path}.bak`)).toBe(false);
+		const conflict = await b(...configureKeys, nextOption, "\r");
+		expect(conflict).toContain("Уже сохранено: Русский");
+		expect(conflict).toContain("Мой черновик: English");
+		expect(await b("\x1b[27u")).toContain("› English");
+		expect(readFileSync(path, "utf8")).toBe(original);
+		expect(await b("\r")).toBe(conflict);
+		expect(await a("\r", "\r", previousOption, previousOption, "\r")).toContain(
+			"Auto — Русский",
+		);
+		const choice = keep === "draft" ? [nextOption, "\r"] : ["\r"];
+		expect(await b(...choice)).toContain("Уже сохранено: Auto — Русский");
+		expect(JSON.parse(readFileSync(path, "utf8")).language).toBe("auto");
+		await b(...choice);
+		expect(JSON.parse(readFileSync(path, "utf8")).language).toBe(
+			keep === "draft" ? "en" : "auto",
+		);
+		for (const dir of [cwd, other, nested])
+			expect(await (await profilePanel(app, dir))()).toContain(
+				keep === "draft" ? "Agents · Next launch" : "Агенты · Следующий запуск",
+			);
+		vi.stubEnv("LC_ALL", "en");
+		expect(await (await profilePanel(app))()).toContain("Agents · Next launch");
+		vi.stubEnv("LC_ALL", "ru");
+		vi.stubEnv("PI_CODING_AGENT_DIR", join(sandbox, "unrelated"));
+		expect(await (await profilePanel(app))()).toContain(
+			"Агенты · Следующий запуск",
+		);
+		expect(existsSync(file)).toBe(false);
+		expect(existsSync(join(other, ".pi/agent-models.json"))).toBe(false);
+	},
+);
+test("malformed, changed and read-only language files are never replaced until repaired", async () => {
+	const { app, profile } = editing();
+	vi.stubEnv("LC_ALL", "en");
+	const path = join(profile, "agent-models/settings.json");
+	for (const raw of [
+		"{",
+		"{}",
+		'{"language":"de","version":1}',
+		'{"language":"ru","version":2}',
+		'{"language":"en","version":1,"other":1}',
+		'{"language":"ru","version":1,"language":"en"}',
+	]) {
+		writeFileSync(path, raw);
+		const panel = await profilePanel(app);
+		expect(await panel()).toContain("agent-models/settings.json");
+		expect(await panel(...configureKeys)).toContain(
+			"agent-models/settings.json",
+		);
+		await panel(nextOption, "\r");
+		expect(readFileSync(path, "utf8")).toBe(raw);
+	}
+	const panel = await profilePanel(app);
+	await panel(...configureKeys, "\x1b");
+	rmSync(path);
+	expect(await panel("\r", "\r")).toContain("› ✓ Auto — English");
+	writeFileSync(path, "{");
+	expect(await panel(nextOption, nextOption, "\r")).toContain(
+		"agent-models/settings.json",
+	);
+	writeFileSync(path, '{"version":1,"language":"auto"}');
+	chmodSync(path, 0o400);
+	const failed = await panel("\r");
+	expect(failed).toContain("No write access");
+	expect(failed).toContain("› Русский");
+	expect(failed).not.toContain("language saved");
+	chmodSync(path, 0o600);
+	expect(await panel("\r")).toContain("Язык профиля сохранён");
+});
+test.each(["ru", "en"] as const)(
+	"%s long launch and provider IDs: narrow failed save is visible before a successful retry",
+	async (lang) => {
+		const { profile, file } = editing();
+		vi.stubEnv("LC_ALL", lang);
+		const ru = lang === "ru";
+		const role = `review-${"x".repeat(250)}-last`,
+			id = `provider-${"a".repeat(90)}/model-${"b".repeat(220)}-last`;
+		const app = wire(
+			async (actions, target) =>
+				mockFacts({
+					model:
+						actions.model.action === "send"
+							? actions.model.value
+							: "demo/alpha",
+					thinking: "off",
+				})(actions, target),
+			async () => [id],
+		);
+		const { role: _, ...base } = input;
+		const screen = (
+			await app.menu({ ...base, catalog: { [role]: null }, assignments: {} })
+		).component(vi.fn(), vi.fn(), () => 20);
+		const press = async (...keys: string[]) => {
+			for (const key of keys) {
+				await screen.handleInput(key);
+				screen.render(38);
+			}
+			const lines = screen.render(38);
+			for (const line of lines)
+				expect(visibleWidth(line)).toBeLessThanOrEqual(38);
+			return lines.join("");
+		};
+		expect(await press("last", "\r", "m", "provider")).toContain(id);
+		const draft = await press("\r");
+		expect(draft).toContain(role);
+		expect(draft).toContain(ru ? "Мои настройки" : "My settings");
+		expect(draft).toContain(ru ? "Сохранить изменения" : "Save changes");
+		const dir = join(profile, "agent-models/projects");
+		chmodSync(dir, 0o500);
+		try {
+			const failed = await press("s");
+			expect(failed).toContain(ru ? "Нет права записи" : "No write access");
+			expect(failed).not.toContain(ru ? "Сохранено" : "Saved");
+			expect(existsSync(file)).toBe(false);
+		} finally {
+			chmodSync(dir, 0o700);
+		}
+		expect(await press("s")).toContain(
+			ru ? "Сохранено · Мои настройки" : "Saved · My settings",
+		);
+		expect(JSON.parse(readFileSync(file, "utf8")).roles[role]).toEqual({
+			model: id,
+		});
+	},
+);
+
+test("catalog read failure, empty catalog and zero matches have separate keyboard recovery", async () => {
+	const { app } = editing();
+	const root = mkdtempSync(join(sandbox, "repair-"));
+	const folder = join(root, ".pi/agents");
+	mkdirSync(join(root, ".pi"));
+	writeFileSync(
+		join(root, ".pi/agent-models.json"),
+		JSON.stringify(emptyPersonal),
+	);
+	writeFileSync(folder, "not a directory");
+	const screen = (
+		await app.menu(
+			{
+				protocolVersion: 1,
+				discovery: true,
+				cwd: root,
+				user: "demo",
+				session: "sample",
+				assignments: {},
+			},
+			"en",
+		)
+	).component(vi.fn(), vi.fn());
+	const show = () => screen.render(38).join("\n");
+	expect(show()).toContain("Catalog read failed");
+	expect(show()).toContain("Enter Reload");
+	rmSync(folder);
+	mkdirSync(folder);
+	await screen.handleInput("\x1b[57414u");
+	expect(show()).toContain("No agents found");
+	writeFileSync(
+		join(folder, "role.md"),
+		"---\nname: architect\ndescription: test\n---",
+	);
+	await screen.handleInput("\n");
+	expect(show()).toContain("› architect");
+	screen.handleInput("zzz");
+	expect(show()).toContain("No matches");
+	expect(show()).toContain("Ctrl+U Clear");
+	screen.handleInput("\x1b[117;5u");
+	expect(show()).toContain("› architect");
+});
+
+test("oversize model IDs remain readable across alternate keys; release events are not presses", async () => {
+	editing();
+	const id = `demo/${"x".repeat(700)}-tail`;
+	const app = wire(mockFacts(pair), async () => [id]);
+	const panel = (await app.menu(input, "en")).component(
+		vi.fn(),
+		vi.fn(),
+		() => 15,
+	);
+	const key = async (data: string) => {
+		await panel.handleInput(data);
+		return panel.render(32).join("");
+	};
+	expect(await key("\x1b[13;1:3u")).not.toContain("Current");
+	expect(await key("\x1b[13;65:3u")).not.toContain("Current");
+	expect(await key("\x1b[13;129:1u")).toContain("Current");
+	expect(await key("\x1b[27;193u")).not.toContain("Current");
+	await key("\x1bOM");
+	expect(await key("m")).toContain("←→ Scroll name");
+	for (let i = 0; i < 30; i++) await key("\x1b[57418u");
+	expect(panel.render(32).join("")).toContain("-tail");
+	await key("\x1b");
+	expect(await key("m")).toContain("-tail");
+	for (let i = 0; i < 30; i++) await key("\x1b[57417u");
+	expect(panel.render(32).join("")).toContain("› demo/");
+	await key("zzz");
+	for (const line of panel.render(8))
+		expect(visibleWidth(line)).toBeLessThanOrEqual(8);
+	expect(await key("\x1b[117;5:3u")).toContain("No matches");
+	for (const clear of ["\x1b[117;5:1u", "\x1b[117;5:2u", "\x1b[117;197:1u"]) {
+		expect(await key(clear)).toContain("› demo/");
+		await key("zzz");
+	}
+	expect(await key("\x1b[27;5;117~")).toContain("› demo/");
+	expect(await key("\x1b[27;1;27~")).toContain("Current");
+});
+
+test("changing language re-renders a failed save without replacing its draft or translating Pi levels", async () => {
+	const { profile, file } = editing();
+	vi.stubEnv("LC_ALL", "en");
+	const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+	const app = wire(
+		async (actions, target) => {
+			const facts = await mockFacts({
+				model: "demo/alpha",
+				thinking:
+					actions.thinking.action === "send" ? actions.thinking.value : "off",
+			})(actions, target);
+			return facts && { ...facts, supported: levels };
+		},
+		async () => ["demo/alpha"],
+	);
+	const press = await profilePanel(app);
+	const list = await press("\r", "t");
+	for (const level of levels) expect(list).toContain(level);
+	const dir = join(profile, "agent-models/projects");
+	chmodSync(dir, 0o500);
+	try {
+		const failed = await press("\r", "s");
+		expect(failed).toContain("No write access");
+		expect(failed).toContain("Thinking: off");
+		const changed = await press(...configureKeys, nextOption, nextOption, "\r");
+		expect(changed).toContain("Нет права записи");
+		expect(changed).not.toContain("No write access");
+		expect(changed).toContain("Thinking: off");
+		expect(existsSync(file)).toBe(false);
+		const options = await press("\t", "t");
+		for (const level of levels) expect(options).toContain(level);
+		expect(options).toContain("› off ✓");
+		expect(options).toContain("Следовать Pi");
+	} finally {
+		chmodSync(dir, 0o700);
+	}
+	expect(await press("\x1b", "s")).toContain("Сохранено · Мои настройки");
+	expect(JSON.parse(readFileSync(file, "utf8")).roles.architect).toEqual({
+		thinking: "off",
+	});
+});
+
+test("compact editable preview and expanded list keep their own navigation actions", async () => {
+	const { app } = editing();
+	const { role, ...list } = input;
+	for (const [request, hint] of [
+		[input, "g Group"],
+		[list, "← Collapse"],
+	] as const) {
+		const panel = (await app.menu(request, "en")).component(
+			vi.fn(),
+			vi.fn(),
+			() => 6,
+		);
+		const lines = panel.render(38);
+		expect(lines.join("")).toContain(role);
+		expect(lines.join("")).toContain(hint);
+		expect(lines.at(-1)).toContain("Enter Agent");
+	}
+});
+test("a read-only group can fold with lock modifiers without opening its hidden first member", async () => {
+	const { role, ...list } = input;
+	const panel = (await example.menu(list, "en")).component(vi.fn(), vi.fn());
+	const press = (key: string) => {
+		panel.handleInput(key);
+		return panel.render(38).join("\n");
+	};
+	expect(press("\x1b[1;65:3D")).toContain(`› ${role}`);
+	expect(press("\x1b[1;193:1D")).not.toContain(role);
+	expect(press("\r")).not.toContain(role);
+	expect(press("\x1b[1;129:2C")).toContain(`› ${role}`);
+	expect(press("\r")).toContain(`Agent: ${role}`);
+});
+test("a long member reset choice can scroll to its end and still preview the correct role", async () => {
+	const { app } = editing();
+	const name = `review-${"x".repeat(500)}-tail`;
+	const panel = (
+		await app.menu(
+			{ ...input, catalog: { architect: "strong", [name]: "strong" } },
+			"en",
+		)
+	).component(vi.fn(), vi.fn(), () => 14);
+	for (const key of ["g", "u", nextOption]) await panel.handleInput(key);
+	expect(panel.render(38)).toContain("←→ Scroll name");
+	for (let i = 0; i < 20; i++) {
+		await panel.handleInput("\x1b[C");
+		panel.render(38);
+	}
+	const tail = panel.render(38).join("");
+	expect(tail).toContain("-tail");
+	expect(tail).toContain("Model: demo/alpha");
+	await panel.handleInput(previousOption);
+	expect(panel.render(38)).toContain("› Remove override · architect");
+});
+test("folded headings, adjacent groups and ungrouped agents remain keyboard reachable", async () => {
+	const { app, file } = editing();
+	const { role: _, ...list } = input;
+	let height = 32;
+	const panel = (
+		await app.menu(
+			{
+				...list,
+				catalog: {
+					architect: "strong",
+					review: "strong",
+					helper: "tools",
+					solo: null,
+				},
+			},
+			"en",
+		)
+	).component(vi.fn(), vi.fn(), () => height);
+	const key = async (...keys: string[]) => {
+		for (const key of keys) await panel.handleInput(key);
+		return panel.render(38).join("\n");
+	};
+	expect(await key("\x1b[C", "\x1b[B")).toContain("› review");
+	expect(await key("\x1b[B")).toContain("› tools · 1");
+	expect(await key("\x1b[D", "\x1b[D")).not.toContain("helper");
+	expect(await key("\x1b[B", "\x1b[D", "\x1b[B")).toContain("› solo");
+	expect(await key("\r")).toContain("Agent: solo");
+	expect(await key("\x1b", "\x1b[A")).toContain("› tools · 1");
+	height = 5;
+	expect(await key()).toContain("› tools · 1");
+	height = 32;
+	expect(await key("\x1b[A", "\x1b[B")).toContain("› tools · 1");
+	expect(await key("\x1b[C", "\x1b[B", "\t", "\x1b[A")).toContain("› helper");
+	expect(await key("\x1b[99999999u", "\x1b[57345u")).toContain("› helper");
+	expect(existsSync(file)).toBe(false);
+});
+test("closing a loading command suppresses late redraw; a read failure never leaves an active picker", async () => {
+	for (const cancel of [true, false]) {
+		const registerCommand = vi.fn<ExtensionAPI["registerCommand"]>();
+		const pending = Promise.withResolvers<never>();
+		registerMenu({ registerCommand }, () => pending.promise);
+		const command = registerCommand.mock.calls[0];
+		if (!command) throw Error();
+		const requestRender = vi.fn(),
+			done = vi.fn();
+		const custom = async (
+			factory: (
+				tui: { requestRender: typeof requestRender },
+				theme: unknown,
+				keys: unknown,
+				close: typeof done,
+			) => Component,
+		) => {
+			const screen = factory({ requestRender }, null, null, done);
+			screen.invalidate();
+			screen.handleInput?.("\r");
+			expect(done).not.toHaveBeenCalled();
+			if (cancel) screen.handleInput?.("\x1b[27u");
+			pending.reject(Error());
+			await Promise.resolve();
+			if (!cancel) {
+				expect(screen.render(38).join("")).toContain("Read failed");
+				screen.handleInput?.("\x1b");
+			}
+			expect(done).toHaveBeenCalledOnce();
+			expect(requestRender).toHaveBeenCalledTimes(cancel ? 0 : 1);
+		};
+		await command[1].handler("", {
+			ui: { custom },
+		} as unknown as ExtensionCommandContext);
+	}
+});

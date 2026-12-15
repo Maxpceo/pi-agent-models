@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Navigate and fold groups, search agents and provider/model IDs independently
+  and return to each cursor with the keyboard. The group editor now opens with
+  Enter on its heading (or `g` in a single-agent preview), not →. Choose Auto,
+  English or Русский from Settings without restarting Pi. The menu language
+  is shared across projects in one profile, with conflict checks and atomic saves.
+
 - Preserve independent personal and shared edits across linked worktrees.
   Choose between saved and draft assignments per conflicting field, or
   cancel without losing the draft. Saves wait briefly for another writer

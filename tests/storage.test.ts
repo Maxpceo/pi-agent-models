@@ -161,7 +161,7 @@ async function pendingSave(cwd: string, shared: boolean) {
 	};
 	const draft = shared
 		? await press("\r", "p", "\x1b[B", "\r", "t", "\r")
-		: await press("\x1b[C", "u", "\r", "m", "\r");
+		: await press("g", "u", "\r", "m", "\r");
 	expect(draft).toContain("s Save");
 	return async (installed: boolean) => {
 		const writes = vi.spyOn(storage, "replace");
@@ -814,4 +814,112 @@ test("short shared preparation never creates a project directory or installs a p
 		short.mockRestore();
 	}
 	expect(existsSync(dir)).toBe(false);
+});
+
+test("a read-only profile or language lock is not contention", async () => {
+	const { languageStorage } = await import("../src/infrastructure/index.js");
+	const path = await languageStorage.file();
+	const dir = dirname(path);
+	const lock = join(dir, "settings.sqlite");
+	mkdirSync(dir, { recursive: true });
+	const run = vi.fn(async () => true);
+	// Check both a first save and a directory with an existing lock.
+	for (const target of [dir, lock, dir]) {
+		if (target === lock) writeFileSync(lock, "");
+		chmodSync(target, 0o500);
+		try {
+			expect(await languageStorage.lock(path, run)).toBe("permission");
+		} finally {
+			chmodSync(target, 0o700);
+		}
+	}
+	expect(
+		await languageStorage.lock(path, () => languageStorage.lock(path, run)),
+	).toBe("locked");
+	expect(run).not.toHaveBeenCalled();
+	expect(existsSync(path)).toBe(false);
+});
+
+test("language lock serializes the whole profile independently of project writes", async () => {
+	const { languageStorage: settings } = await import(
+		"../src/infrastructure/index.js"
+	);
+	const path = await settings.file();
+	expect(path).toBe(join(project.profile, "agent-models/settings.json"));
+	expect(await settings.read(path)).toBeNull();
+	expect(existsSync(project.profile)).toBe(false);
+	const entered = Promise.withResolvers<void>(),
+		release = Promise.withResolvers<void>();
+	const first = settings.lock(path, async () => {
+		entered.resolve();
+		await release.promise;
+		return settings.replace(path, null, "ru");
+	});
+	await entered.promise;
+	const second = vi.fn(() => settings.replace(path, null, "en"));
+	const later = settings.lock(path, second);
+	try {
+		expect(await storage.lock(project, async () => true)).toBe(true);
+		expect(second).not.toHaveBeenCalled();
+	} finally {
+		release.resolve();
+	}
+	expect(await first).toBe("saved");
+	expect(await later).toBe("changed");
+	const current = readFileSync(path, "utf8");
+	expect(JSON.parse(current)).toEqual({ version: 1, language: "ru" });
+	chmodSync(path, 0o400);
+	expect(
+		await settings.lock(path, () => settings.replace(path, current, "en")),
+	).toBe("permission");
+	expect(readFileSync(path, "utf8")).toBe(current);
+	chmodSync(path, 0o600);
+	expect(
+		await settings.lock(path, () => settings.replace(path, current, "en")),
+	).toBe("saved");
+	expect(readFileSync(`${path}.bak`, "utf8")).toBe(current);
+});
+
+test("language cannot write inside Git, into a redirected directory, or through a stale profile", async () => {
+	const { languageStorage } = await import("../src/infrastructure/index.js");
+	const { createOperations } = await import("../src/application/index.js");
+	const language = createOperations(
+		"1",
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		languageStorage,
+	).language;
+	const open = async () => {
+		const editor = await language?.();
+		if (!editor?.save) throw Error();
+		return editor;
+	};
+	const first = await open();
+	const repo = join(home, "git");
+	execFileSync("git", ["init", "-q", repo]);
+	vi.stubEnv("PI_CODING_AGENT_DIR", repo);
+	expect(await first.save("en")).toBe("unsafeLocation");
+	expect(existsSync(project.profile)).toBe(false);
+	expect(await (await open()).save("ru")).toBe("unsafeLocation");
+	expect(existsSync(join(repo, "agent-models"))).toBe(false);
+	const other = join(home, "other");
+	mkdirSync(other);
+	vi.stubEnv("PI_CODING_AGENT_DIR", other);
+	symlinkSync(repo, join(other, "agent-models"));
+	expect((await language?.())?.save).toBeUndefined();
+	vi.stubEnv("PI_CODING_AGENT_DIR", "relative");
+	expect((await language?.())?.save).toBeUndefined();
+});
+
+test("first language save through a linked parent binds the same canonical profile after directory creation", async () => {
+	const { languageStorage } = await import("../src/infrastructure/index.js");
+	const alias = join(home, "alias");
+	symlinkSync(home, alias);
+	vi.stubEnv("PI_CODING_AGENT_DIR", join(alias, "profile"));
+	const path = await languageStorage.file();
+	expect(await languageStorage.lock(path, () => languageStorage.file())).toBe(
+		path,
+	);
 });
