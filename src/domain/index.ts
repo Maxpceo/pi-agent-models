@@ -63,18 +63,23 @@ export type Access = {
 	supported: string[];
 };
 
+export function modelRestriction(model: string | null, rules: Rules) {
+	if ("error" in rules) return rules.error;
+	if (!model) return null;
+	const provider = model.slice(0, model.indexOf("/"));
+	if (rules.deniedProviders.includes(provider)) return "providerDenied";
+	if (rules.deniedModels.includes(model)) return "modelDenied";
+	return null;
+}
+
 export function assess(
 	model: string | null,
 	thinking: string | null,
 	access: Access | null,
 	rules: Rules,
 ) {
-	if ("error" in rules) return rules.error;
-	if (model) {
-		const provider = model.slice(0, model.indexOf("/"));
-		if (rules.deniedProviders.includes(provider)) return "providerDenied";
-		if (rules.deniedModels.includes(model)) return "modelDenied";
-	}
+	const restriction = modelRestriction(model, rules);
+	if (restriction) return restriction;
 	if (!access) return "unverified";
 	if (access.availability === "offline") return "offline";
 	if (
@@ -87,16 +92,16 @@ export function assess(
 	return access.supported.includes(thinking) ? null : "incompatible";
 }
 
-export type Personal = NonNullable<Assignments["personal"]>;
+export type Layer = NonNullable<Assignments[Scope]>;
 
 // Absence is a value here: removing an override must survive a concurrent
 // change to its neighbour, but may not overwrite a change to the same field.
 export function reconcile(
-	base: Personal,
-	saved: Personal,
-	draft: Personal,
-): Required<Personal> | null {
-	const merged: Required<Personal> = { roles: {}, groups: {} };
+	base: Layer,
+	saved: Layer,
+	draft: Layer,
+): Required<Layer> | null {
+	const merged: Required<Layer> = { roles: {}, groups: {} };
 	for (const kind of ["roles", "groups"] as const) {
 		const names = new Set(
 			[base, saved, draft].flatMap((layer) => Object.keys(layer[kind] ?? {})),

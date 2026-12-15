@@ -6,6 +6,7 @@ type Fixture = {
 	PI_BIN: string;
 	PI_CODING_AGENT_DIR: string;
 	EXPECTED_PROJECT: string;
+	EXPECTED_SESSION?: string;
 	CHILD_TRUST: string;
 	WRONG_FACT: string;
 	OFFLINE_MODEL: string;
@@ -44,7 +45,7 @@ export function fixtureFacts(cwd: string, env: Fixture): Facts {
 			target.project !== env.EXPECTED_PROJECT ||
 			target.profile !== profile ||
 			target.user !== "demo" ||
-			target.session !== "sample" ||
+			target.session !== (env.EXPECTED_SESSION ?? "sample") ||
 			(target.role !== null &&
 				target.role !== "architect" &&
 				target.role !== "code-reviewer")

@@ -16,7 +16,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { Project } from "../src/application/index.js";
-import { findProject, storage } from "../src/infrastructure/index.js";
+import {
+	checkMutation,
+	findProject,
+	storage,
+} from "../src/infrastructure/index.js";
 
 let home: string, project: Project, file: string;
 const data = { roles: { architect: { thinking: "high" } }, groups: {} };
@@ -90,14 +94,18 @@ test("corrupt encodings and duplicate escaped keys are not absence; never follow
 		Buffer.from([255]),
 	]) {
 		writeFileSync(file, source);
-		expect(await storage.read(file)).toEqual({ error: "invalidPersonal" });
+		expect(await storage.read(file)).toEqual(
+			source === "{"
+				? { error: "invalidJson", line: 1 }
+				: { error: "invalidJson" },
+		);
 	}
 	rmSync(file);
 	symlinkSync(join(home, "unknown"), file);
-	expect(await storage.read(file)).toEqual({ error: "unreadablePersonal" });
+	expect(await storage.read(file)).toEqual({ error: "unreadable" });
 	rmSync(dirname(file), { recursive: true });
 	symlinkSync(home, dirname(file));
-	expect(await storage.read(file)).toEqual({ error: "unreadablePersonal" });
+	expect(await storage.read(file)).toEqual({ error: "unreadable" });
 	expect(await storage.lock(project, async () => {})).toBe("unsafeLocation");
 });
 test("a broken repository above a separate profile is not a safe location", async () => {
@@ -230,6 +238,9 @@ test("safe profile does not permit a lock directory inside a different repositor
 	expect(await storage.lock(project, async () => {})).toBe("unsafeLocation");
 	expect(existsSync(join(pi, "agent-models-locks"))).toBe(false);
 	expect(existsSync(project.profile)).toBe(false);
+	writeFileSync(storage.sharedFile(project), raw);
+	expect(await storage.remember(project, raw)).toBe(false);
+	expect(existsSync(join(pi, "agent-models-locks"))).toBe(false);
 });
 
 test.each([1, 2, 3])(
@@ -310,3 +321,434 @@ test.each([1, 2, 3])(
 		});
 	},
 );
+
+test.each(["project", "personal"] as const)(
+	"%s replacement detects an edit during the last permission check",
+	async (scope) => {
+		const path = scope === "project" ? storage.sharedFile(project) : file;
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, raw);
+		const external = raw.replace("high", "off");
+		const fs = await import("node:fs/promises");
+		const open = fs.open;
+		let checks = 0;
+		const edit = vi
+			.spyOn(fs, "open")
+			.mockImplementation(async (name, flags, mode) => {
+				const handle = await open(name, flags, mode);
+				if (
+					name === path &&
+					typeof flags === "number" &&
+					flags & constants.O_WRONLY &&
+					++checks === 2
+				)
+					writeFileSync(path, external);
+				return handle;
+			});
+		try {
+			const result = await storage.lock(project, () =>
+				storage.replace(project, raw, data, scope),
+			);
+			expect(checks).toBe(2);
+			expect(result).toBe("changed");
+			expect(readFileSync(path, "utf8")).toBe(external);
+		} finally {
+			edit.mockRestore();
+		}
+	},
+);
+
+test("a failed final source read reports access refusal before rename", async () => {
+	const path = storage.sharedFile(project);
+	writeFileSync(path, raw);
+	const fs = await import("node:fs/promises");
+	const before = await fs.stat(path);
+	const open = fs.open;
+	const read = vi
+		.spyOn(fs, "open")
+		.mockImplementation(async (name, flags, mode) => {
+			if (
+				name === path &&
+				typeof flags === "number" &&
+				!(flags & constants.O_WRONLY)
+			)
+				throw Object.assign(Error(), { code: "EACCES" });
+			return open(name, flags, mode);
+		});
+	const rename = vi.spyOn(fs, "rename");
+	try {
+		expect(
+			await storage.lock(project, () =>
+				storage.replace(project, raw, data, "project"),
+			),
+		).toBe("permission");
+		expect(rename).not.toHaveBeenCalled();
+		expect((await fs.stat(path)).ino).toBe(before.ino);
+		expect(readFileSync(path, "utf8")).toBe(raw);
+	} finally {
+		read.mockRestore();
+		rename.mockRestore();
+	}
+});
+
+test("a paused reader cannot publish an older copy over the next reader, including inside the writer lock", async () => {
+	const path = storage.sharedFile(project);
+	const copy = join(
+		project.profile,
+		"agent-models/shared",
+		`${project.project}.json`,
+	);
+	writeFileSync(path, raw);
+	const next = raw.replace("high", "low");
+	const fs = await import("node:fs/promises");
+	const rename = fs.rename;
+	const paused = Promise.withResolvers<void>();
+	const resume = Promise.withResolvers<void>();
+	const pause = vi
+		.spyOn(fs, "rename")
+		.mockImplementationOnce(async (from, to) => {
+			paused.resolve();
+			await resume.promise;
+			return rename(from, to);
+		});
+	const { DatabaseSync } = await import("node:sqlite");
+	const exec = DatabaseSync.prototype.exec;
+	const contended = Promise.withResolvers<void>();
+	const lock = vi
+		.spyOn(DatabaseSync.prototype, "exec")
+		.mockImplementation(function (
+			this: InstanceType<typeof DatabaseSync>,
+			sql,
+		) {
+			try {
+				return exec.call(this, sql);
+			} catch (error) {
+				if ((error as { errcode?: number }).errcode === 5) contended.resolve();
+				throw error;
+			}
+		});
+	const first = storage.remember(project, raw);
+	try {
+		await Promise.race([paused.promise, first]);
+		writeFileSync(path, next);
+		const second = storage.lock(project, () => storage.remember(project, next));
+		// The second publisher must hit SQLITE_BUSY before the first can resume.
+		expect(await Promise.race([second, contended.promise])).toBeUndefined();
+		resume.resolve();
+		expect(await Promise.all([first, second])).toEqual([true, true]);
+		expect(readFileSync(copy, "utf8")).toBe(next);
+	} finally {
+		resume.resolve();
+		pause.mockRestore();
+		lock.mockRestore();
+		await first;
+	}
+});
+
+test("copy cleanup failures do not mask source drift or invalidate a stable original", async () => {
+	const path = storage.sharedFile(project);
+	writeFileSync(path, raw);
+	const fs = await import("node:fs/promises");
+	const cleanup = vi.spyOn(fs, "rm").mockRejectedValue(Error());
+	const rename = vi.spyOn(fs, "rename").mockRejectedValue(Error());
+	try {
+		expect(await storage.remember(project, raw)).toBe(false);
+		writeFileSync(path, raw.replace("high", "off"));
+		expect(await storage.remember(project, raw)).toBe("changed");
+	} finally {
+		cleanup.mockRestore();
+		rename.mockRestore();
+	}
+});
+
+test("a source read error during copy verification is not a profile failure", async () => {
+	const path = storage.sharedFile(project);
+	writeFileSync(path, raw);
+	expect(await storage.remember(project, raw)).toBe(true);
+	rmSync(path);
+	symlinkSync(file, path);
+	expect(await storage.remember(project, raw)).toBe("unreadable");
+	expect(
+		readFileSync(
+			join(project.profile, "agent-models/shared", `${project.project}.json`),
+			"utf8",
+		),
+	).toBe(raw);
+});
+
+test("shared first creation, replacement and deletion preflight respect file and parent permissions separately", async () => {
+	const path = join(project.sharedRoot, ".pi/agent-models.json");
+	const { statSync } = await import("node:fs");
+	const save = (old: string | null) =>
+		storage.lock(project, () => storage.replace(project, old, data, "project"));
+	expect(await save(null)).toBe("saved");
+	expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+		version: 1,
+		...data,
+	});
+	expect(existsSync(file)).toBe(false);
+	writeFileSync(path, raw);
+	const inode = statSync(path).ino;
+	for (const target of [path, dirname(path)]) {
+		chmodSync(target, 0o500);
+		try {
+			expect(await save(raw)).toBe("permission");
+			await expect(checkMutation(path, "delete")).rejects.toThrow();
+		} finally {
+			chmodSync(target, 0o700);
+		}
+		expect(statSync(path).ino).toBe(inode);
+		expect(readFileSync(path, "utf8")).toBe(raw);
+	}
+	await checkMutation(path, "delete");
+	rmSync(path);
+	await expect(checkMutation(path, "delete")).rejects.toThrow();
+});
+
+test("a redirected or open staging directory and a failed atomic rename never overwrite the destination", async () => {
+	const path = storage.sharedFile(project);
+	const dir = join(project.profile, "agent-models/shared");
+	const { statSync } = await import("node:fs");
+	writeFileSync(path, raw);
+	const before = statSync(path).ino;
+	const save = () =>
+		storage.lock(project, () => storage.replace(project, raw, data, "project"));
+	mkdirSync(dir, { recursive: true });
+	chmodSync(dir, 0o755);
+	expect(await save()).toBe("unsafeLocation");
+	rmSync(dir, { recursive: true });
+	symlinkSync(project.sharedRoot, dir);
+	expect(await save()).toBe("unsafeLocation");
+	rmSync(dir);
+	const fs = await import("node:fs/promises");
+	const rename = vi
+		.spyOn(fs, "rename")
+		.mockRejectedValueOnce(Object.assign(Error(), { code: "EXDEV" }));
+	try {
+		expect(await save()).toBe("renameFailed");
+		expect(rename).toHaveBeenCalledExactlyOnceWith(
+			expect.stringContaining(`${dir}/.`),
+			path,
+		);
+	} finally {
+		rename.mockRestore();
+	}
+	expect(statSync(path).ino).toBe(before);
+	expect(readFileSync(path, "utf8")).toBe(raw);
+	expect(await storage.remember(project, "stale")).toBe("changed");
+	expect(await fs.readdir(dir)).toEqual([]);
+});
+
+test.each(["prepare", "install", "acknowledge"])(
+	"shared writer SIGKILL during %s leaves no temp in either tree, Git metadata or index",
+	async (point) => {
+		const { readdirSync, statSync } = await import("node:fs");
+		const main = project.sharedRoot,
+			linked = join(home, "task copy");
+		const git = (cwd: string, ...args: string[]) =>
+			execFileSync("git", args, {
+				cwd,
+				encoding: "utf8",
+				env: {
+					HOME: home,
+					PATH: process.env.PATH,
+					GIT_CONFIG_NOSYSTEM: "1",
+					GIT_OPTIONAL_LOCKS: "0",
+				},
+			});
+		git(main, "init", "-q", "-b", "primary");
+		const path = storage.sharedFile(project);
+		writeFileSync(path, raw);
+		writeFileSync(join(main, ".gitignore"), "ignored\n*.tmp\n");
+		const rules = join(main, ".pi/agent-models.rules.json");
+		writeFileSync(
+			rules,
+			JSON.stringify({
+				version: 1,
+				deniedModels: [],
+				deniedProviders: ["blocked"],
+			}),
+		);
+		git(main, "add", ".");
+		git(
+			main,
+			"-c",
+			"user.name=Synthetic",
+			"-c",
+			"user.email=test@example.invalid",
+			"commit",
+			"-qm",
+			"Initial",
+		);
+		git(main, "worktree", "add", "-q", "--detach", linked);
+		writeFileSync(
+			join(linked, ".pi/agent-models.json"),
+			raw.replace("high", "low"),
+		);
+		for (const root of [main, linked])
+			writeFileSync(join(root, "ignored"), "unchanged");
+		const cwd = join(linked, "sub");
+		mkdirSync(cwd);
+		const location = await findProject({ cwd });
+		if ("error" in location) throw Error();
+		const snapshot = () =>
+			[main, linked].map((root) => ({
+				status: git(
+					root,
+					"status",
+					"--porcelain",
+					"--ignored",
+					"--untracked-files=all",
+				),
+				files: readdirSync(root, { recursive: true, encoding: "utf8" })
+					.sort()
+					.filter((f) => join(root, f) !== path)
+					.map((f) => [
+						f,
+						statSync(join(root, f)).isFile()
+							? readFileSync(join(root, f))
+							: null,
+					]),
+			}));
+		const before = snapshot();
+		expect(await storage.remember(location, raw)).toBe(true);
+		const next = { roles: { architect: { thinking: "off" } }, groups: {} };
+		const child = spawn(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				`
+ import fs from 'node:fs/promises';import {syncBuiltinESMExports} from 'node:module';
+ const [project,point,file,raw,next]=JSON.parse(process.argv[1]);
+ const {open,rename}=fs;
+ const pause=path=>{process.send(path);return new Promise(()=>{});};
+ fs.open=async(path,flags,mode)=>{
+  const handle=await open(path,flags,mode);
+  if(point==='prepare'&&flags==='wx')handle.writeFile=async text=>{await handle.write(text.slice(0,5));return pause(path);};
+  return handle;
+ };
+ fs.rename=async(a,b)=>{
+  if(b===file&&point==='install')return pause(a);
+  await rename(a,b);
+  if(b===file&&point==='acknowledge')return pause(a);
+ };
+ syncBuiltinESMExports();
+ const {storage}=await import('./dist/infrastructure/index.js');
+ setTimeout(()=>process.exit(2),10000);
+ await storage.lock(project,()=>storage.replace(project,raw,next,'project'));
+ `,
+				JSON.stringify([location, point, path, raw, next]),
+			],
+			{
+				stdio: ["ignore", "ignore", "inherit", "ipc"],
+				env: { PATH: process.env.PATH, HOME: home },
+			},
+		);
+		const exited = once(child, "exit");
+		try {
+			const [staging] = await once(child, "message", {
+				signal: AbortSignal.timeout(5000),
+			});
+			expect(dirname(staging)).toBe(
+				join(location.profile, "agent-models/shared"),
+			);
+			expect(statSync(dirname(staging)).mode & 0o777).toBe(0o700);
+			expect(statSync(dirname(staging)).dev).toBe(statSync(path).dev);
+			expect(await storage.lock(location, async () => {})).toBe("locked");
+		} finally {
+			child.kill("SIGKILL");
+			await exited;
+		}
+		const installed = point === "acknowledge";
+		const after = snapshot();
+		if (installed && before[0])
+			before[0].status = ` M .pi/agent-models.json\n${before[0].status}`;
+		expect(after).toEqual(before);
+		expect(
+			readFileSync(
+				join(
+					location.profile,
+					"agent-models/shared",
+					`${location.project}.json`,
+				),
+				"utf8",
+			),
+		).toBe(raw);
+		const bytes = installed
+			? `${JSON.stringify({ version: 1, ...next }, null, 2)}\n`
+			: raw;
+		expect(readFileSync(path, "utf8")).toBe(bytes);
+		expect(
+			await storage.lock(location, () =>
+				storage.replace(location, bytes, data, "project"),
+			),
+		).toBe("saved");
+	},
+	12000,
+);
+
+test("missing .pi, a foreign device, and a late permission change do not bypass the preflight", async () => {
+	const path = storage.sharedFile(project),
+		dir = dirname(path);
+	const fs = await import("node:fs/promises");
+	const save = (old: string | null) =>
+		storage.lock(project, () => storage.replace(project, old, data, "project"));
+	rmSync(dir, { recursive: true });
+	const real = fs.lstat;
+	const fakeVolume = vi.spyOn(fs, "lstat").mockImplementation(async (name) => {
+		const stat = await real(name);
+		if (name === project.sharedRoot) stat.dev += 1;
+		return stat;
+	});
+	try {
+		expect(await save(null)).toBe("unsafeLocation");
+		expect(existsSync(dir)).toBe(false);
+	} finally {
+		fakeVolume.mockRestore();
+	}
+	expect(await save(null)).toBe("saved");
+	const bytes = readFileSync(path, "utf8");
+	const before = await real(path);
+	const read = fs.readFile;
+	const revoke = vi
+		.spyOn(fs, "readFile")
+		.mockImplementationOnce(async (file) => {
+			chmodSync(path, 0o400);
+			return read(file);
+		});
+	try {
+		expect(await save(bytes)).toBe("permission");
+	} finally {
+		revoke.mockRestore();
+	}
+	expect((await real(path)).ino).toBe(before.ino);
+	expect(readFileSync(path, "utf8")).toBe(bytes);
+});
+
+test("JSON diagnostics include an unambiguous line but never guess between repeated tokens or echo contents", async () => {
+	mkdirSync(dirname(file), { recursive: true });
+	writeFileSync(file, '{\n"broken":\n');
+	expect(await storage.read(file)).toEqual({ error: "invalidJson", line: 3 });
+	writeFileSync(file, '{\n"broken":\n}\n}');
+	expect(await storage.read(file)).toEqual({ error: "invalidJson" });
+});
+
+test("short shared preparation never creates a project directory or installs a partial file", async () => {
+	const dir = dirname(storage.sharedFile(project));
+	rmSync(dir, { recursive: true });
+	const fs = await import("node:fs/promises");
+	const short = vi
+		.spyOn(fs, "readFile")
+		.mockResolvedValueOnce(Buffer.from("{"));
+	try {
+		expect(
+			await storage.lock(project, () =>
+				storage.replace(project, null, data, "project"),
+			),
+		).toBe("stageFailed");
+	} finally {
+		short.mockRestore();
+	}
+	expect(existsSync(dir)).toBe(false);
+});

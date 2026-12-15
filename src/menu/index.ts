@@ -3,6 +3,7 @@ import type {
 	Description,
 	DiscoveryInput,
 	Editor,
+	EditScope,
 	Fields,
 	Group,
 	Input,
@@ -86,10 +87,27 @@ export function bindMenu(operations: Operations) {
 			[errors.main[0]]: [t.mainError, t.checkProject],
 			[errors.git[0]]: [t.gitError, t.checkProject],
 			[errors.catalog[0]]: [t.catalogError],
+			[errors.unknown[0]]: [t.unknownRole],
 			[errors.changed[0]]: [t.changed],
 		};
-		function warning({ reason, fix }: Description, card: boolean) {
+		function warning(
+			{ reason, fix }: Pick<Description, "reason" | "fix">,
+			card: boolean,
+		) {
 			if (!reason) return [];
+			for (const code of [
+				"sharedChanged",
+				"invalidShared",
+				"unreadableShared",
+				"sharedVersion",
+				"sharedType",
+				"copyFailed",
+			] as const) {
+				if (reason === errors[code][0])
+					return card && fix
+						? [t[code], fix.slice(errors[code][1].length)]
+						: [t[code]];
+			}
 			if (card && reason === errors.incompatible[0] && fix)
 				return [
 					t.incompatible,
@@ -98,10 +116,20 @@ export function bindMenu(operations: Operations) {
 			const message = warnings[reason] ?? [t.unverified, t.verifyChild];
 			return card ? message : message.slice(0, 1);
 		}
-		const load = async () =>
-			input && typeof input === "object" && "role" in input
-				? await operations.selected(input)
-				: { response: await operations.list(input), group: null };
+		const load = async () => {
+			if (input && typeof input === "object" && "role" in input)
+				return operations.selected(input);
+			const response = await operations.list(input);
+			return {
+				response,
+				group: null,
+				fileNotice: response.kind === "list" ? response.fileNotice : undefined,
+			};
+		};
+		const scopeName = (scope: EditScope) =>
+			scope === "project" ? t.shared : t.mine;
+		const audience = (scope: EditScope) =>
+			scope === "project" ? t.sharedAudience : t.audience;
 		const initial = await load();
 		function values(
 			fields: Description,
@@ -143,7 +171,12 @@ export function bindMenu(operations: Operations) {
 			let details = false,
 				query = "",
 				cursor = 0;
-			let { response, group } = initial;
+			let { response, group, fileNotice } = initial;
+			let dialog: "scope" | "discard" | "confirm" | undefined;
+			let requiredHeight: number | undefined;
+			const choiceVisible = () =>
+				requiredHeight !== undefined &&
+				(height?.() ?? Infinity) >= requiredHeight;
 			let editor: Editor | undefined;
 			let affected: string[] = [];
 			let busy = false,
@@ -162,11 +195,20 @@ export function bindMenu(operations: Operations) {
 					: undefined;
 			}
 			let picker: Option[] | undefined;
-			async function open(subject: { role: string } | { group: string }) {
+			const subjectOf = (card: Editor) =>
+				card.members.length ? { group: card.name } : { role: card.name };
+			async function open(
+				subject: { role: string } | { group: string },
+				scope: EditScope = "personal",
+			) {
 				if (!operations.open) return;
 				const { role: _, ...request } = { role: null, ...input };
-				const result = await operations.open(request, subject);
+				const result = await operations.open(request, subject, scope);
 				if ("kind" in result) {
+					if (editor && editor.scope !== scope) {
+						notice = warning(result, true).join(" · ");
+						return;
+					}
 					affected = result.affected ?? [];
 					response = result;
 					editor = undefined;
@@ -174,6 +216,32 @@ export function bindMenu(operations: Operations) {
 			}
 			async function change(card: Editor, key: string) {
 				const delta = key === "\x1b[A" ? -1 : key === "\x1b[B" ? 1 : 0;
+				if (dialog === "scope" || dialog === "discard") {
+					if (delta) requiredHeight = undefined;
+					choice = Math.max(0, Math.min(choice + delta, 1));
+					if (key === "\x1b") dialog = undefined;
+					if (key !== "\r") return;
+					const discard = dialog === "discard";
+					if (discard && choice === 1 && !choiceVisible()) return;
+					requiredHeight = undefined;
+					dialog = undefined;
+					if (discard && choice === 0) return;
+					const scope = discard
+						? card.scope === "project"
+							? "personal"
+							: "project"
+						: choice
+							? "project"
+							: "personal";
+					if (card.scope === scope) return;
+					if (!discard && card.changed) {
+						dialog = "discard";
+						choice = 0;
+						return;
+					}
+					await open(subjectOf(card), scope);
+					return;
+				}
 				if (picker) {
 					choice = Math.max(0, Math.min(choice + delta, picker.length - 1));
 					const option = picker[choice];
@@ -188,16 +256,29 @@ export function bindMenu(operations: Operations) {
 				}
 				choice = offset = 0;
 				restore = undefined;
+				const confirming = dialog === "confirm";
+				if (confirming) {
+					if (key === "\r" && !choiceVisible()) return;
+					requiredHeight = undefined;
+					if (key === "\x1b") dialog = undefined;
+					if (key !== "\r") return;
+					dialog = undefined;
+				}
 				if (key === "\x1b") {
 					editor = undefined;
 					notice = "";
-					({ response, group } = await load());
+					({ response, group, fileNotice } = await load());
 					rows = filter(response.kind === "list" ? response.groups : [], query);
 					cursor = Math.min(cursor, Math.max(0, rows.length - 1));
 					return;
 				}
-				if (key === "s" && card.canSave) {
-					const result = await card.save();
+				if ((confirming || key === "s") && card.canSave) {
+					if (card.scope === "project" && !confirming) {
+						requiredHeight = undefined;
+						dialog = "confirm";
+						return;
+					}
+					const result = await card.save({ describeSharedChange: true });
 					if (typeof result !== "string") {
 						if ("kind" in result) {
 							notice = [
@@ -214,15 +295,17 @@ export function bindMenu(operations: Operations) {
 						result === "conflict"
 							? t.collision
 							: result === "saved"
-								? `${t.saved} · ${t.mine}`
+								? `${t.saved} · ${scopeName(card.scope)}`
 								: t[result];
-					if (result === "saved")
-						await open(
-							card.members.length ? { group: card.name } : { role: card.name },
-						);
+					if (result === "saved") await open(subjectOf(card), card.scope);
 					return;
 				}
 				notice = "";
+				if (key === "p") {
+					dialog = "scope";
+					choice = card.scope === "project" ? 1 : 0;
+					return;
+				}
 				if (key === "r") editor = await card.edit({});
 				if (key === "u" && card.members.length) {
 					picker = card.members.map(({ role }) => ({
@@ -258,14 +341,59 @@ export function bindMenu(operations: Operations) {
 			let rows = filter(response.kind === "list" ? response.groups : [], query);
 			function render(width: number) {
 				const limit = height?.() ?? Infinity;
+				requiredHeight = undefined;
 				if (limit <= 0) return [];
 				const lines = (...labels: string[]) =>
 					labels.flatMap((label) => wrap(label, width));
 				if (editor) {
 					const card = editor;
 					const title = `${card.members.length ? t.group : t.card}: ${card.name}`;
+					const shared = card.scope === "project";
+					if (dialog === "scope" || dialog === "discard") {
+						const options =
+							dialog === "scope"
+								? (["personal", "project"] as const).map((scope) => [
+										`${card.scope === scope ? "✓ " : ""}${scopeName(scope)}`,
+										audience(scope),
+									])
+								: [[t.keep], [t.discard]];
+						const prompt =
+							dialog === "scope"
+								? [t.where]
+								: [
+										scopeName(card.scope),
+										`→ ${shared ? t.mine : t.shared}`,
+										t.lost,
+									];
+						const choices = options.map(([label, ...help], i) => [
+							`${i === choice ? "›" : " "} ${label}`,
+							...help,
+						]);
+						const full = lines(
+							ellipsize(title, width),
+							...prompt,
+							...choices.flat(),
+							t.pick,
+						);
+						const selected = choices[choice]?.[0] ?? "";
+						const compact = lines(...prompt, selected);
+						if (compact.length > limit) {
+							const rows = [ellipsize(selected, width)];
+							if (dialog === "discard")
+								rows.unshift(ellipsize(t.enlarge, width));
+							return rows.slice(0, limit);
+						}
+						// Only a rendered choice with both scopes and the warning can drop a draft.
+						if (!busy && dialog === "discard" && choice === 1)
+							requiredHeight = compact.length;
+						return full.length <= limit ? full : compact;
+					}
 					if (picker) {
-						const hints = lines(t.pick);
+						const hints = lines(
+							scopeName(card.scope),
+							audience(card.scope),
+							t.pick,
+						);
 						const preview = restore
 							? lines(...values(restore, card.group), ...warning(restore, true))
 							: [];
@@ -290,29 +418,90 @@ export function bindMenu(operations: Operations) {
 							...hints,
 						].slice(0, limit);
 					}
+					const personalWins = (fields: Fields) =>
+						fields.model.scope === "personal" ||
+						fields.thinking.scope === "personal";
+					const showAssignment = (value?: string) =>
+						value === "pi" ? t.follow : (value ?? t.noValue);
+					const assigned = [
+						`${t.model}: ${showAssignment(card.assignment.model)}`,
+						`Thinking: ${showAssignment(card.assignment.thinking)}`,
+					];
 					const labels = lines(
 						title,
 						...(notice ? [notice] : []),
-						t.current,
-						...values(card.current, card.group),
-						...warning(card.current, true),
-						t.mine,
-						t.audience,
+						...(card.fileNotice &&
+						errors[card.fileNotice.code][0] !== card.current.reason
+							? [t[card.fileNotice.code], card.fileNotice.address]
+							: []),
+						...(dialog === "confirm"
+							? []
+							: [
+									t.current,
+									...values(card.current, card.group),
+									...warning(card.current, true),
+								]),
+						scopeName(card.scope),
+						audience(card.scope),
+						...(shared
+							? [
+									t.git,
+									t.publish,
+									card.destination,
+									...(card.importsProject ? [t.importsProject] : []),
+									...assigned,
+								]
+							: []),
+						...(card.assignmentIssue &&
+						card.assignmentIssue.reason !== card.proposed.reason
+							? warning(card.assignmentIssue, true)
+							: []),
 						t.forecast,
 						...values(card.proposed, card.group),
 						...warning(card.proposed, true),
-						...card.members.flatMap(({ role, proposed }) => [
+						...(shared &&
+						(personalWins(card.proposed) ||
+							card.members.some((row) => personalWins(row.proposed)))
+							? [t.override]
+							: []),
+						...card.members.flatMap(({ role, proposed, projectOverride }) => [
 							role,
 							...values(proposed, card.group, card.proposed, undefined, true),
 							...warning(proposed, true),
+							...(shared &&
+							(proposed.model.source.startsWith("role") ||
+								proposed.thinking.source.startsWith("role"))
+								? [t.exception]
+								: []),
+							...(projectOverride
+								? (["model", "thinking"] as const).flatMap((field) => {
+										const { before, after } = projectOverride;
+										const value = after[field] ?? before[field];
+										if (!value) return [];
+										const action = after[field]
+											? t.projectOverride
+											: t.removeProjectOverride;
+										return [
+											`${action} · ${field === "model" ? t.model : "Thinking"}: ${showAssignment(value)}`,
+										];
+									})
+								: []),
 						]),
+						...(!shared ? [t.mine, ...assigned] : []),
 					);
-					const hints = lines(
-						t.fields,
-						...(card.members.length ? [t.member] : []),
-						`${card.canSave ? t.save : t.disabled} · ${t.cancel}`,
-						t.scroll,
-					);
+					const hints =
+						dialog === "confirm"
+							? lines(t.confirm, t.scroll)
+							: lines(
+									t.fields,
+									...(card.members.length ? [t.member] : []),
+									`${card.canSave ? t.save : t.disabled} · ${t.cancel}`,
+									`${t.scopeKey} · ${t.scroll}`,
+								);
+					if (dialog === "confirm") {
+						if (limit <= hints.length) return lines(t.enlarge).slice(0, limit);
+						if (!busy) requiredHeight = hints.length + 1;
+					}
 					const room = Math.max(1, limit - hints.length);
 					offset = Math.max(0, Math.min(offset, labels.length - room));
 					return [...labels.slice(offset, offset + room), ...hints].slice(
@@ -325,7 +514,12 @@ export function bindMenu(operations: Operations) {
 					fields: Description,
 					hint: string,
 				) {
-					const notice = lines(...warning(fields, details)).slice(0, limit - 1);
+					const notice = lines(
+						...(fileNotice && errors[fileNotice.code][0] === fields.reason
+							? []
+							: warning(fields, details)),
+						...(fileNotice ? [t[fileNotice.code], fileNotice.address] : []),
+					).slice(0, limit - 1);
 					const footer =
 						wrap(hint, width).length === 1 ? hint : ellipsize(t.dismiss, width);
 					return [
@@ -335,13 +529,12 @@ export function bindMenu(operations: Operations) {
 					];
 				}
 				if (response.kind === "denied") {
-					const messages: Record<string, string> = {
-						"Ambiguous launch name": `${t.conflict}: ${response.role}`,
-						"Unknown launch name": t.unknownRole,
-					};
-					const message = warnings[response.reason] ?? [
-						messages[response.reason] ?? t.invalid,
-					];
+					const message =
+						response.reason === errors.conflict[0]
+							? [`${t.conflict}: ${response.role}`]
+							: response.reason === errors.invalid[0]
+								? [t.invalid]
+								: warning(response, true);
 					return lines(
 						...(notice ? [notice] : []),
 						...message,
@@ -366,6 +559,10 @@ export function bindMenu(operations: Operations) {
 								compactWidth,
 							),
 							...warning(item.current, true),
+							...(fileNotice &&
+							errors[fileNotice.code][0] !== item.current.reason
+								? [t[fileNotice.code], fileNotice.address]
+								: []),
 							details ? t.back : t.close,
 						);
 					const full = card();
@@ -383,6 +580,7 @@ export function bindMenu(operations: Operations) {
 				if (response.kind !== "list") return [];
 				const hasConflict = response.conflicts.length > 0;
 				const diagnostics = [
+					...(fileNotice ? [t[fileNotice.code], fileNotice.address] : []),
 					...response.conflicts.map((id) => `${t.conflict}: ${id}`),
 					...response.malformed.map((file) => `${t.malformed}: ${file}`),
 				];
@@ -406,7 +604,14 @@ export function bindMenu(operations: Operations) {
 						diagnostics.length > slots ? diagnostics.length - slots + 1 : 0;
 					const notices = diagnostics
 						.slice(0, diagnostics.length - hidden)
-						.map((label) => ellipsize(label, width));
+						.flatMap((label) => {
+							if (label === fileNotice?.address) {
+								const address = wrap(label, width);
+								if (diagnostics.length - 1 + address.length <= slots)
+									return address;
+							}
+							return [ellipsize(label, width)];
+						});
 					if (hidden) {
 						const label =
 							slots === 1 && hasConflict
@@ -487,8 +692,8 @@ export function bindMenu(operations: Operations) {
 					body[0] = ellipsize(`${name} · ${t.filter}: ${query}`, width);
 				}
 				if (available < 0) {
-					if (selected.current.reason) {
-						if (body.length + 1 <= room)
+					if (selected.current.reason || fileNotice) {
+						if (!fileNotice && body.length + 1 <= room)
 							return [
 								...heading.slice(0, room - body.length),
 								...body,
@@ -606,7 +811,8 @@ export function registerMenu(
 				component(
 					() => tui.requestRender(),
 					done,
-					() => tui.terminal?.rows ?? Infinity,
+					// Pi also renders the status and footer around a custom component.
+					() => Math.max(1, (tui.terminal?.rows ?? Infinity) - 3),
 				),
 			);
 		},

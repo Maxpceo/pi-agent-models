@@ -958,3 +958,195 @@ test("readRules refuses a redirected root, invalid UTF-8 and a file replaced bet
 	}
 	expect(await readRules(root)).toEqual(blocked);
 });
+
+test("viewing valid settings with the profile inside either checkout or Git metadata creates no private files", async () => {
+	const linked = repo();
+	const main = join(dir(join(root, ".pi")), "agent-models.json");
+	const bytes = JSON.stringify({
+		version: 1,
+		roles: { architect: { model: "demo/alpha", thinking: "high" } },
+		groups: {},
+	});
+	writeFileSync(main, bytes);
+	const { wire } = await import("../src/startup/wire.js");
+	const app = wire(mockFacts({ model: "demo/alpha", thinking: "high" }));
+	const request = {
+		protocolVersion: 1 as const,
+		discovery: true as const,
+		cwd: linked,
+		user: "demo",
+		session: "sample",
+		role: "architect",
+		catalog: { architect: null },
+		assignments: {},
+	};
+	for (const parent of [root, linked, join(root, ".git")]) {
+		const profile = join(parent, "profile");
+		vi.stubEnv("PI_CODING_AGENT_DIR", profile);
+		const view = await app.menu(request, "en");
+		expect(view.response).toMatchObject({
+			current: {
+				model: { scope: "project", value: "demo/alpha" },
+				thinking: { scope: "project", value: "high" },
+			},
+		});
+		expect(view.component(vi.fn(), vi.fn()).render(80).join("\n")).toContain(
+			"Cannot update the local copy",
+		);
+		expect(await app.api.resolveLaunch(request)).toMatchObject({
+			kind: "allowed",
+		});
+		expect(existsSync(profile)).toBe(false);
+		expect(readFileSync(main, "utf8")).toBe(bytes);
+	}
+});
+
+test("main assignment file alone supplies every checkout; profile copy survives corruption and absence", async () => {
+	const linked = repo();
+	const main = join(dir(join(root, ".pi")), "agent-models.json");
+	const other = join(dir(join(linked, ".pi")), "agent-models.json");
+	const bytes = JSON.stringify({
+		version: 1,
+		groups: {},
+		roles: { architect: { model: "demo/alpha", thinking: "high" } },
+	});
+	writeFileSync(main, bytes);
+	writeFileSync(other, bytes.replace("alpha", "beta"));
+	const rules = join(root, ".pi/agent-models.rules.json");
+	const policy = JSON.stringify({
+		version: 1,
+		deniedModels: ["demo/beta"],
+		deniedProviders: [],
+	});
+	writeFileSync(rules, policy);
+	const id = digest(join(root, ".git"));
+	const copy = join(home, "profile/agent-models/shared", `${id}.json`);
+	const { wire } = await import("../src/startup/wire.js");
+	const app = wire(mockFacts({ model: "demo/alpha", thinking: "high" }));
+	const request = {
+		protocolVersion: 1 as const,
+		discovery: true as const,
+		user: "demo",
+		session: "sample",
+		role: "architect",
+		catalog: { architect: null },
+		assignments: {},
+		cwd: linked,
+	};
+	for (const cwd of [root, sub, linked, dir(join(linked, "sub"))]) {
+		const view = await app.menu({ ...request, cwd }, "en");
+		expect(view.response).toMatchObject({
+			current: {
+				model: { scope: "project", value: "demo/alpha" },
+				thinking: { value: "high", scope: "project" },
+			},
+		});
+		expect(readFileSync(copy, "utf8")).toBe(bytes);
+		expect(statSync(copy).mode & 0o777).toBe(0o600);
+	}
+	const empty = JSON.stringify({ version: 1, roles: {}, groups: {} });
+	writeFileSync(main, empty);
+	const seeded = {
+		...request,
+		assignments: {
+			project: {
+				roles: { architect: { model: "demo/beta", thinking: "off" } },
+			},
+		},
+	};
+	expect(await app.api.resolveLaunch(seeded)).toMatchObject({
+		kind: "allowed",
+		model: { source: "unset", scope: null, value: "demo/alpha" },
+		thinking: { source: "unset", scope: null, value: "high" },
+		actions: { model: { action: "omit" }, thinking: { action: "omit" } },
+	});
+	expect(readFileSync(copy, "utf8")).toBe(empty);
+	writeFileSync(main, bytes);
+	await app.menu(request, "en");
+	expect(readFileSync(copy, "utf8")).toBe(bytes);
+	for (const bad of [
+		'{\n"version":1,\n}',
+		"{}",
+		bytes.replace("high", "bad"),
+		bytes.replace("1", "2"),
+	]) {
+		writeFileSync(main, bad);
+		const denied = await app.api.resolveLaunch(request);
+		expect(denied).toMatchObject({
+			kind: "denied",
+			fix: expect.stringContaining(main),
+		});
+		if (bad.includes("\n"))
+			expect(denied).toMatchObject({ fix: expect.stringContaining(":3") });
+		expect(readFileSync(copy, "utf8")).toBe(bytes);
+		expect(readFileSync(main, "utf8")).toBe(bad);
+	}
+	rmSync(main);
+	expect(await app.api.resolveLaunch(request)).toMatchObject({
+		kind: "allowed",
+		model: { source: "unset" },
+	});
+	expect(readFileSync(copy, "utf8")).toBe(bytes);
+	expect(readFileSync(other, "utf8")).toBe(bytes.replace("alpha", "beta"));
+	expect(readFileSync(rules, "utf8")).toBe(policy);
+});
+
+test("lost main checkout after review keeps the linked file and draft intact; valid reads are profile-local", async () => {
+	const linked = repo(),
+		cwd = dir(join(linked, "sub"));
+	const id = digest(join(root, ".git"));
+	const main = join(dir(join(root, ".pi")), "agent-models.json");
+	const shadow = join(dir(join(linked, ".pi")), "agent-models.json");
+	const original = JSON.stringify({
+		version: 1,
+		groups: {},
+		roles: { architect: { model: "demo/alpha", thinking: "high" } },
+	});
+	const foreign = original.replace("alpha", "beta");
+	writeFileSync(main, original);
+	writeFileSync(shadow, foreign);
+	const copy = (profile: string) =>
+		join(home, profile, "agent-models/shared", `${id}.json`);
+	const { wire } = await import("../src/startup/wire.js");
+	const app = wire(
+		async (actions, target) =>
+			mockFacts({
+				model:
+					actions.model.action === "send" ? actions.model.value : "demo/alpha",
+				thinking: "high",
+			})(actions, target),
+		async () => ["demo/beta"],
+	);
+	const request = {
+		protocolVersion: 1 as const,
+		discovery: true as const,
+		user: "demo",
+		session: "sample",
+		role: "architect",
+		catalog: { architect: null },
+		assignments: {},
+		cwd,
+	};
+	const card = (await app.menu(request, "en")).component(vi.fn(), vi.fn());
+	const edit = async (...keys: string[]) => {
+		for (const key of keys) await card.handleInput(key);
+		return card.render(200).join("\n");
+	};
+	expect(await edit("\r", "p", "\x1b[B", "\r", "m", "\r", "s")).toContain(main);
+	expect(readFileSync(copy("profile"), "utf8")).toBe(original);
+	vi.stubEnv("PI_CODING_AGENT_DIR", join(home, "second"));
+	const next = original.replace("alpha", "extended");
+	writeFileSync(main, next);
+	await app.api.preview(request);
+	expect(readFileSync(copy("second"), "utf8")).toBe(next);
+	expect(readFileSync(copy("profile"), "utf8")).toBe(original);
+	vi.stubEnv("PI_CODING_AGENT_DIR", "~/profile");
+	const moved = join(home, "moved");
+	renameSync(root, moved);
+	const refusal = await edit("\r");
+	expect(refusal).toMatch(/Git discovery failed|Main worktree not verified/);
+	expect(refusal).toContain("Project settings");
+	expect(refusal).toContain("After saving\nModel: demo/beta");
+	expect(readFileSync(shadow, "utf8")).toBe(foreign);
+	expect(readFileSync(join(moved, ".pi/agent-models.json"), "utf8")).toBe(next);
+});

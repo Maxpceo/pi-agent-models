@@ -36,6 +36,12 @@ try:
             thinking = response['thinking']['value'] or '?'
             if re.fullmatch(r'[A-Za-z0-9._/?-]+', model) and re.fullmatch(r'[a-z?]+', thinking):
                 print(f'{role}: Model={model}, Thinking={thinking}', file=sys.stderr)
+                sources = []
+                for field in (response['model'], response['thinking']):
+                    require(field['scope'] in (None, 'session', 'personal', 'project'))
+                    require(field['source'] in ('role', 'group', 'role-pi', 'group-pi', 'unset'))
+                    sources.append((field['scope'] or '-') + '/' + field['source'])
+                print('Sources: ' + ', '.join(sources), file=sys.stderr)
         sys.exit(status)
     keys(response, 'protocolVersion', 'packageVersion', 'kind', 'role', 'model', 'thinking', 'actions')
     require(response['kind'] == 'allowed' and role in ('architect','code-reviewer') and response['role'] == role)

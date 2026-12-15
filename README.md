@@ -20,7 +20,7 @@ settings. It doesn't intercept launches or change the main chat or running agent
 Agent discovery is opt-in. No consumer checkout or credentials
 are needed. The planned profile loader would expose the menu only in connected
 projects. A compatible launcher adapter would still be required. There is no
-installer, shared settings editor or preset support in this checkout.
+installer or preset support in this checkout.
 
 ## Try it
 
@@ -155,7 +155,8 @@ Group changes include members hidden by search. Scroll the card with ↑/↓.
   **Remove override** resumes lookup; `r` removes both overrides.
 - In a group, `u` previews removing one member’s personal overrides. Enter
   applies it to the draft; Esc cancels just that step. Esc on the card discards
-  the draft. No settings are written by preview, navigation or cancellation.
+  the draft. Preview, navigation and cancellation never edit assignments.
+  Reading a valid shared file does refresh its private copy (see below).
 - Press `s` once to save for your profile in this project until reset. Fix
   incompatible pairs explicitly by changing the level or model. No downgrade
   is automatic. On failure keep editing, or reopen after a conflicting edit.
@@ -185,6 +186,49 @@ If confirmation is lost, retry from the card to recheck disk first. To roll
 back, stop all editors, keep the current file separately and restore the checked
 backup for the same project and profile. To return to input-only behavior, move
 the file aside instead; old input overrides will apply again.
+
+## Shared project settings
+
+In an agent or group card, press `p`, select **Project settings** with ↑/↓
+and press Enter. The check mark identifies the current scope. With unsaved
+edits, Enter or Esc keeps the draft; only **Discard changes and switch**
+drops it. Switching never transfers assignments. Edit or remove individual
+fields as above, or use `u` for a group member in the selected scope.
+If the warning and selection do not fit, enlarge the panel before discarding.
+
+A project rule can block a new shared model even when a personal override
+hides it. Compatibility is checked for your own effective model and Thinking.
+Compare the assignment with **After saving**, including exceptions. Personal
+settings still win: remove the corresponding field under **My settings** for
+the role or group shown as the source. Press `s` to review the path, audience
+and forecast. Scroll with ↑/↓. Esc returns to editing; Enter confirms.
+
+Only `.pi/agent-models.json` in the verified **main worktree** changes, even
+from a linked checkout or subdirectory. Outside Git it belongs to the project
+root described above. All worktrees read this same file on each new attempt.
+In a Git project, check the main checkout for changes. Commit and publish
+the file to share it. Saving never stages files, changes branches,
+writes rules or edits the copy in another checkout.
+
+Both protocol 1 inputs use the same strict UTF-8 v1 format as personal settings.
+Only a missing file uses `assignments.project`; the first save imports that
+layer, including untouched assignments. An empty role and group map replaces
+it. An old `{}` marker is not a settings file: convert it to the v1 format
+above with both maps, or use `.pi/agents/` as the marker and move it aside.
+Invalid or unreadable data prevents shared saves and launches needing either
+unknown field. Repair the reported file, not a linked checkout's version.
+
+Even viewing valid assignments refreshes `agent-models/shared/<id>.json` in
+the Pi profile. This private copy excludes rules and is never applied
+automatically. A copy failure is reported in the menu without invalidating a
+verified original. Keep this directory private (0700), outside Git and on
+the destination filesystem. Saves check directory and existing file access
+separately, then install a verified file by atomic rename under the project
+lock. Git and external editors do not take this lock; avoid editing the file
+during a save. No safe staging location or rename means no overwrite. Correct the
+problem and retry the draft. To roll back, stop editing and restore a known
+good project version in the main checkout, or move the file aside to resume
+input-based assignments. Keep a project marker for non-Git discovery.
 
 ## Protocol 1
 

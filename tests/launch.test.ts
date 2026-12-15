@@ -72,8 +72,7 @@ const lab = (marked = true) => {
 	vi.stubEnv("HOME", home);
 	vi.stubEnv("PI_CODING_AGENT_DIR", agent);
 	if (marked) {
-		mkdirSync(join(cwd, ".pi"));
-		write("project/.pi/agent-models.json", "{}");
+		mkdirSync(join(cwd, ".pi/agents"), { recursive: true });
 	}
 	for (const name of ["checks", "argv", "attempts", "requests"])
 		write(name, "");
@@ -114,6 +113,7 @@ const lab = (marked = true) => {
 		OFFLINE_MODEL: "",
 		FIRST_REQUEST: "",
 		EXPECTED_PROJECT: "example",
+		EXPECTED_SESSION: "sample",
 		GIT_CONFIG_NOSYSTEM: "1",
 		GIT_ALLOW_PROTOCOL: "file",
 		NODE_OPTIONS: `--import=${pathToFileURL(resolve("tests/offline.mjs"))}`,
@@ -1277,6 +1277,16 @@ test("same pair does not make foreign facts valid for either adapter", async () 
 		t.env.CHILD_TRUST = "";
 		await check(request, [alpha, "high"], "trust");
 		t.env.CHILD_TRUST = "confirmed";
+		rmSync(join(t.cwd, ".pi/agents"), { recursive: true });
+		t.write(
+			"project/.pi/agent-models.json",
+			JSON.stringify({
+				version: 1,
+				roles: { architect: { model: alpha, thinking: "high" } },
+				groups: {},
+			}),
+		);
+		await check(request, [alpha, "high"]);
 		rmSync(join(t.cwd, ".pi/agent-models.json"));
 		await check(request, [alpha, "high"], "Project root not verified");
 	} finally {
@@ -1554,24 +1564,31 @@ const digest = (dir: string) =>
 const settingsPath = (t: Lab, id: string) =>
 	join(t.env.PI_CODING_AGENT_DIR, "agent-models/projects", `${id}.json`);
 async function editCard(t: Lab, input: Input | DiscoveryInput, group = false) {
-	const { menu } = wire(fixtureFacts(input.cwd, t.env), fixtureModels);
+	const { menu } = wire(
+		fixtureFacts(input.cwd, { ...t.env, EXPECTED_SESSION: input.session }),
+		fixtureModels,
+	);
 	const panel = (await menu(input, "en")).component(vi.fn(), vi.fn());
 	const press = async (...keys: string[]) => {
-		for (const key of keys) await panel.handleInput(key);
+		for (const key of keys) {
+			await panel.handleInput(key);
+			panel.render(100);
+		}
 		return panel.render(100).join("\n");
 	};
 	expect(await press(group ? right : enter)).toContain("My settings");
 	return press;
 }
 // Literal expectations supplied by each scenario, independent of the resolver.
-async function personalLaunch(
+async function assignmentLaunch(
 	t: Lab,
 	input: Input | DiscoveryInput,
 	model: ReturnType<typeof expectedField>,
 	thinking: ReturnType<typeof expectedField>,
 	flags: string[],
+	{ api, menu } = wire(fixtureFacts(input.cwd, t.env)),
 ) {
-	const { api, menu } = wire(fixtureFacts(input.cwd, t.env));
+	t.env.EXPECTED_SESSION = input.session;
 	const summary = await api.preview(input);
 	expect(summary).toMatchObject({
 		kind: "preview",
@@ -1690,7 +1707,7 @@ test("personal group edits cross worktrees but not profiles, projects, clones or
 			model: group,
 			thinking: inheritedThinking,
 		});
-		await personalLaunch(
+		await assignmentLaunch(
 			t,
 			{ ...task, cwd: join(linked, "scripts") },
 			group,
@@ -1698,7 +1715,7 @@ test("personal group edits cross worktrees but not profiles, projects, clones or
 			["--model", beta, "--thinking", "high"],
 		);
 		const reviewer = { ...task, role: "code-reviewer" };
-		await personalLaunch(
+		await assignmentLaunch(
 			t,
 			reviewer,
 			group,
@@ -1708,7 +1725,7 @@ test("personal group edits cross worktrees but not profiles, projects, clones or
 		expect(tree()).toEqual(current);
 		main("switch", "-q", "-c", "second");
 		main("remote", "set-url", "origin", clone);
-		await personalLaunch(
+		await assignmentLaunch(
 			t,
 			{ ...input, cwd: join(t.cwd, "scripts") },
 			group,
@@ -1723,12 +1740,13 @@ test("personal group edits cross worktrees but not profiles, projects, clones or
 		vi.stubEnv("PI_CODING_AGENT_DIR", other);
 		t.env.PI_CODING_AGENT_DIR = other;
 		const baseline = (cwd: string) =>
-			personalLaunch(t, { ...input, cwd }, inheritedModel, inheritedThinking, [
-				"--model",
-				alpha,
-				"--thinking",
-				"high",
-			]);
+			assignmentLaunch(
+				t,
+				{ ...input, cwd },
+				inheritedModel,
+				inheritedThinking,
+				["--model", alpha, "--thinking", "high"],
+			);
 		await baseline(linked);
 		vi.stubEnv("PI_CODING_AGENT_DIR", original);
 		t.env.PI_CODING_AGENT_DIR = original;
@@ -1793,7 +1811,7 @@ test.each([true, false])(
 				groups: {},
 				roles: { architect: { thinking: "off" } },
 			});
-			await personalLaunch(
+			await assignmentLaunch(
 				t,
 				{ ...input, cwd: join(t.cwd, "scripts") },
 				inheritedModel,
@@ -1839,14 +1857,17 @@ test("personal Pi and removal diverge after initially equal model and Thinking; 
 		const thinkingPi = ["t", ...Array(5).fill(down), enter];
 		expect(await edit(...modelPi, "s")).toContain("Personal · Role · Pi");
 		const groupHigh = expectedField("high", "group");
-		await personalLaunch(t, input, expectedField(alpha, "role-pi"), groupHigh, [
-			"--thinking",
-			"high",
-		]);
+		await assignmentLaunch(
+			t,
+			input,
+			expectedField(alpha, "role-pi"),
+			groupHigh,
+			["--thinking", "high"],
+		);
 		const group = await editCard(t, input, true);
 		await group("m", down, enter, "s");
 		defaults("extended", "medium");
-		await personalLaunch(
+		await assignmentLaunch(
 			t,
 			input,
 			expectedField("demo/extended", "role-pi"),
@@ -1859,14 +1880,14 @@ test("personal Pi and removal diverge after initially equal model and Thinking; 
 		);
 		await clear(...Array(4).fill(down), enter, "s");
 		const groupBeta = expectedField(beta, "group");
-		await personalLaunch(t, input, groupBeta, groupHigh, [
+		await assignmentLaunch(t, input, groupBeta, groupHigh, [
 			"--model",
 			beta,
 			"--thinking",
 			"high",
 		]);
 		await clear(...thinkingPi, "s");
-		await personalLaunch(
+		await assignmentLaunch(
 			t,
 			input,
 			groupBeta,
@@ -1876,7 +1897,7 @@ test("personal Pi and removal diverge after initially equal model and Thinking; 
 		defaults("alpha", "high");
 		const changedGroup = await editCard(t, input, true);
 		await changedGroup("t", enter, "s");
-		await personalLaunch(
+		await assignmentLaunch(
 			t,
 			input,
 			groupBeta,
@@ -1888,7 +1909,7 @@ test("personal Pi and removal diverge after initially equal model and Thinking; 
 			"Remove override · Thinking: off · Personal · Group: strong",
 		);
 		await remove(...Array(6).fill(down), enter, "s");
-		await personalLaunch(t, input, groupBeta, expectedField("off", "group"), [
+		await assignmentLaunch(t, input, groupBeta, expectedField("off", "group"), [
 			"--model",
 			beta,
 			"--thinking",
@@ -1900,7 +1921,7 @@ test("personal Pi and removal diverge after initially equal model and Thinking; 
 		} finally {
 			chmodSync(file, 0o600);
 		}
-		await personalLaunch(
+		await assignmentLaunch(
 			t,
 			input,
 			expectedField(beta, "group"),
@@ -1953,3 +1974,215 @@ test("a max mapping for a different provider is outside the verified demo fixtur
 		t.cleanup();
 	}
 });
+
+test("linked edit changes only main assignments; two open launchers and a fresh main launcher reread model, Thinking, overrides and refusals", async () => {
+	const t = lab();
+	try {
+		const git = (...args: string[]) =>
+			execFileSync("git", args, {
+				cwd: t.cwd,
+				encoding: "utf8",
+				env: { ...t.env, GIT_OPTIONAL_LOCKS: "0" },
+			});
+		git("init", "-q", "-b", "primary");
+		const filename = ".pi/agent-models.json";
+		const original = JSON.stringify({
+			version: 1,
+			...sample.assignments.project,
+		});
+		const path = join(t.cwd, filename);
+		writeFileSync(path, original);
+		git("add", filename);
+		git(
+			"-c",
+			"user.name=Demo",
+			"-c",
+			"user.email=test@example.invalid",
+			"commit",
+			"-qm",
+			"Initial",
+		);
+		const linked = join(t.home, "linked");
+		git("worktree", "add", "-q", "--detach", linked);
+		const cwd = join(linked, "scripts");
+		mkdirSync(cwd);
+		const foreign = original.replace("alpha", "extended");
+		writeFileSync(join(linked, filename), foreign);
+		const index = () =>
+			[linked, t.cwd].map((root) =>
+				readFileSync(
+					git(
+						"-C",
+						root,
+						"rev-parse",
+						"--path-format=absolute",
+						"--git-path",
+						"index",
+					).trim(),
+				),
+			);
+		const before = index();
+		const task = { ...t.data, cwd, assignments: {} },
+			main = { ...task, cwd: t.cwd, session: "main-open" },
+			fresh = { ...main, session: "main-new" };
+		const a = wire(
+				fixtureFacts(t.cwd, { ...t.env, EXPECTED_SESSION: "main-open" }),
+			),
+			b = wire(fixtureFacts(cwd, { ...t.env }));
+		for (const [app, request] of [
+			[a, main],
+			[b, task],
+		] as const)
+			expect(await app.api.preview(request)).toMatchObject({
+				current: { model: inheritedModel, thinking: inheritedThinking },
+			});
+		const edit = await editCard(t, task, true);
+		const preview = await edit("p", down, enter, "m", down, enter, "s");
+		expect(preview.replaceAll("\n", "")).toContain(path);
+		expect(preview).toContain(
+			"After saving\nModel: demo/beta\n  Project · Group: strong\nThinking: low\n  Project · Group: strong",
+		);
+		expect(preview).toContain(
+			"architect\nModel: demo/beta · Project · Group: strong\nThinking: high ◆ · Project · Role\nRole overrides group",
+		);
+		expect(preview).toContain("Project role override · Thinking: high");
+		await edit(cancelKey);
+		expect(readFileSync(path, "utf8")).toBe(original);
+		expect(await edit("s", enter)).toContain("Saved · Project settings");
+		const group = expectedField(beta, "group", "project");
+		for (const [app, request] of [
+			[a, main],
+			[b, task],
+			[
+				wire(fixtureFacts(t.cwd, { ...t.env, EXPECTED_SESSION: "main-new" })),
+				fresh,
+			],
+		] as const)
+			await assignmentLaunch(
+				t,
+				request,
+				group,
+				inheritedThinking,
+				["--model", beta, "--thinking", "high"],
+				app,
+			);
+		const rules = join(t.cwd, ".pi/agent-models.rules.json");
+		expect(existsSync(rules)).toBe(false);
+		const policy = JSON.stringify({
+			version: 1,
+			deniedModels: ["demo/extended"],
+			deniedProviders: [],
+		});
+		writeFileSync(rules, policy);
+		const role = await editCard(t, task);
+		await role("p", down, enter, "t", enter, "s", enter);
+		const off = expectedField("off", "role", "project");
+		await assignmentLaunch(
+			t,
+			main,
+			group,
+			off,
+			["--model", beta, "--thinking", "off"],
+			a,
+		);
+		await role("m", down, down, down, enter, "s", enter);
+		await assignmentLaunch(
+			t,
+			task,
+			expectedField(alpha, "role-pi", "project"),
+			off,
+			["--thinking", "off"],
+			b,
+		);
+		await role("m", down, down, down, down, enter, "s", enter);
+		await assignmentLaunch(
+			t,
+			task,
+			group,
+			off,
+			["--model", beta, "--thinking", "off"],
+			b,
+		);
+		await role("t", ...Array(6).fill(down), enter, "s", enter);
+		const low = expectedField("low", "group", "project");
+		await assignmentLaunch(
+			t,
+			main,
+			group,
+			low,
+			["--model", beta, "--thinking", "low"],
+			a,
+		);
+		const mine = await editCard(t, main);
+		await mine("m", enter, "s");
+		const personal = settingsPath(t, digest(join(t.cwd, ".git")));
+		const saved = readFileSync(personal);
+		const override = await editCard(t, task);
+		const review = await override("p", down, enter, "m", down, enter, "s");
+		expect(review).toContain("Model: demo/beta\nThinking: Not set");
+		expect(review).toContain(
+			"After saving\nModel: demo/alpha\n  Personal · Role\nThinking: low\n  Project · Group: strong",
+		);
+		expect(review).toContain("Remove the override in My settings");
+		await override(enter);
+		await assignmentLaunch(
+			t,
+			main,
+			expectedField(alpha, "role"),
+			low,
+			["--model", alpha, "--thinking", "low"],
+			a,
+		);
+		expect(readFileSync(personal)).toEqual(saved);
+		expect(readFileSync(rules, "utf8")).toBe(policy);
+		expect(readFileSync(join(linked, filename), "utf8")).toBe(foreign);
+		expect(index()).toEqual(before);
+		expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+			version: 1,
+			groups: { strong: { model: beta, thinking: "low" } },
+			roles: { architect: { model: beta } },
+		});
+		writeFileSync(path, '{\n"roles":\n}');
+		const prior = counts(t);
+		const { answer, child } = await t.launch(b.api, task);
+		expect(child).toBeNull();
+		expect(answer).toMatchObject({
+			kind: "denied",
+			reason: "Invalid project settings JSON",
+			fix: expect.stringContaining(`${path}:3`),
+			model: { scope: "personal", value: alpha },
+			thinking: { value: null },
+		});
+		t.env.EXPECTED_SESSION = task.session;
+		const refused = t.bash(task, cwd);
+		expect(refused.status).toBe(1);
+		expect(refused.stderr).toContain("Sources: personal/role, -/unset");
+		expect(JSON.parse(t.read("reply"))).toEqual(answer);
+		expect(counts(t)).toEqual(prior);
+		writeFileSync(
+			personal,
+			JSON.stringify({
+				version: 1,
+				roles: { architect: { thinking: "off" } },
+				groups: {},
+			}),
+		);
+		const onlyThinking = await t.launch(b.api, task);
+		expect(onlyThinking.child).toBeNull();
+		expect(onlyThinking.answer).toMatchObject({
+			kind: "denied",
+			reason: "Invalid project settings JSON",
+			fix: expect.stringContaining(`${path}:3`),
+			model: { value: null, scope: null, source: "unset" },
+			thinking: expectedField("off", "role"),
+		});
+		expect(onlyThinking.answer).not.toHaveProperty("actions");
+		const blocked = t.bash(task, cwd);
+		expect(blocked.status).toBe(1);
+		expect(blocked.stderr).toContain("Sources: -/unset, personal/role");
+		expect(JSON.parse(t.read("reply"))).toEqual(onlyThinking.answer);
+		expect(counts(t)).toEqual(prior);
+	} finally {
+		t.cleanup();
+	}
+}, 60000);

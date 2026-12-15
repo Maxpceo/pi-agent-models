@@ -194,3 +194,27 @@ test("personal reconciliation merges sparse pairs without restoring a removed fi
 		reconcile({}, {}, JSON.parse('{"roles":{"__proto__":{"model":"pi"}}}')),
 	).toEqual(JSON.parse('{"roles":{"__proto__":{"model":"pi"}},"groups":{}}'));
 });
+
+test("shared removal merges with an independent Thinking change while a personal group still wins", async () => {
+	const { reconcile } = await import("../src/domain/index.js");
+	const before = { roles: { architect: { model: "pi", thinking: "low" } } };
+	const merged = reconcile(
+		before,
+		{ roles: { architect: { model: "pi", thinking: "off" } } },
+		{ roles: { architect: { thinking: "low" } } },
+	);
+	expect(merged).toEqual({
+		roles: { architect: { thinking: "off" } },
+		groups: {},
+	});
+	if (!merged) throw Error();
+	expect(
+		pick({
+			project: merged,
+			personal: { groups: { strong: { model: "demo/beta" } } },
+		}),
+	).toEqual({
+		model: { ...group, scope: "personal", value: "demo/beta" },
+		thinking: { ...role, value: "off" },
+	});
+});

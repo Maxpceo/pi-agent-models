@@ -11,8 +11,9 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import type { Storage } from "../application/index.js";
-import { metadata } from "./paths.js";
+import { setTimeout as delay } from "node:timers/promises";
+import type { Project, Storage } from "../application/index.js";
+import { metadata, sharedFile } from "./paths.js";
 
 // JSON.parse keeps only the last occurrence, even for escaped duplicate keys.
 function parse(raw: string) {
@@ -63,33 +64,63 @@ async function content(file: string) {
 		await handle.close();
 	}
 }
+// V8 sometimes reports only the unexpected token. Never expose the source excerpt.
+function syntaxLine(message: string, raw: string) {
+	const line = message.match(/\(line (\d+) column \d+\)$/u)?.[1];
+	if (line) return Number(line);
+	const token = message.match(/^Unexpected token '(.)', /su)?.[1];
+	if (message === "Unexpected end of JSON input")
+		return raw.split(/\r\n?|\n/u).length;
+	if (
+		token &&
+		raw.indexOf(token) >= 0 &&
+		raw.indexOf(token) === raw.lastIndexOf(token)
+	)
+		return raw.slice(0, raw.indexOf(token)).split(/\r\n?|\n/u).length;
+	return undefined;
+}
 const read: Storage["read"] = async (file) => {
 	let bytes: Awaited<ReturnType<typeof content>>;
 	try {
 		bytes = await content(file);
 	} catch {
-		return { error: "unreadablePersonal" };
+		return { error: "unreadable" };
 	}
 	if (bytes === "changed") return { error: "changed" };
 	if (!bytes) return null;
+	let raw = "";
 	try {
-		const raw = new TextDecoder("utf-8", {
+		raw = new TextDecoder("utf-8", {
 			fatal: true,
 			ignoreBOM: true,
 		}).decode(bytes);
 		return { raw, document: parse(raw) };
-	} catch {
-		return { error: "invalidPersonal" };
+	} catch (error) {
+		if (error instanceof SyntaxError) {
+			const line = syntaxLine(error.message, raw);
+			if (line) return { error: "invalidJson", line };
+		}
+		return { error: "invalidJson" };
 	}
 };
-async function writable(path: string) {
+async function writableDirectory(dir: string) {
+	const info = await directory(dir);
+	if (!info || !(info.mode & 0o222)) throw Error("permission");
+	await access(dir, constants.W_OK | constants.X_OK);
+}
+export async function checkMutation(
+	path: string,
+	operation: "save" | "delete" = "save",
+) {
+	await writableDirectory(dirname(path));
 	const entry = await regular(path);
+	if (!entry && operation === "delete") throw Error("missing");
 	if (!entry) return;
 	if (!(entry.mode & 0o222)) throw Error("permission");
 	await (await open(path, constants.O_WRONLY | safeOpen)).close();
 }
-async function stage(path: string, text: string, temps: string[]) {
-	const temp = join(dirname(path), `.${randomUUID()}.tmp`);
+async function stage(dir: string, text: string, temps: string[]) {
+	const temp = join(dir, `.${randomUUID()}.tmp`);
 	const handle = await open(temp, "wx", 0o600);
 	temps.push(temp);
 	try {
@@ -101,6 +132,16 @@ async function stage(path: string, text: string, temps: string[]) {
 	if (!(await readFile(temp)).equals(Buffer.from(text)))
 		throw Error("verification");
 	return temp;
+}
+async function matches(file: string, previous: string | null) {
+	const bytes = await content(file);
+	if (bytes === "changed") return false;
+	return previous === null
+		? bytes === null
+		: bytes?.equals(Buffer.from(previous));
+}
+async function cleanup(temps: string[]) {
+	await Promise.all(temps.map((temp) => rm(temp, { force: true })));
 }
 export function createStorage(
 	git: (cwd: string, args: string[]) => Promise<unknown>,
@@ -122,29 +163,94 @@ export function createStorage(
 		await directory(dir);
 		await outsideGit(dir);
 	}
+	async function privateDirectory(project: Project) {
+		const dir = join(dirname(dirname(project.personalFile)), "shared");
+		await prepare(dir);
+		await mkdir(dir, { recursive: true, mode: 0o700 });
+		const info = await directory(dir);
+		if (!info || info.mode & 0o077 || info.uid !== process.getuid?.())
+			throw Error("location");
+		return { dir, dev: info.dev };
+	}
+	const lockDirectory = () => join(homedir(), ".pi", "agent-models-locks");
+	async function acquire(locks: string, key: string, wait = false) {
+		await mkdir(locks, { recursive: true, mode: 0o700 });
+		const file = join(locks, `${key}.sqlite`);
+		await regular(file);
+		// The OS releases SQLite's exclusive local file lock even on SIGKILL.
+		// No application data lives here. Never unlink the shared lock inode.
+		const { DatabaseSync } = await import("node:sqlite");
+		const db = new DatabaseSync(file);
+		for (let attempts = 0; ; attempts++) {
+			try {
+				db.exec("BEGIN EXCLUSIVE");
+				return db;
+			} catch (error) {
+				// Yield to a pending publisher in this same event loop on SQLITE_BUSY.
+				if (
+					!wait ||
+					(error as { errcode?: number }).errcode !== 5 ||
+					attempts >= 100
+				) {
+					db.close();
+					throw error;
+				}
+				await delay(10);
+			}
+		}
+	}
+	async function publishCopy(project: Project, raw: string) {
+		const temps: string[] = [];
+		try {
+			const { dir } = await privateDirectory(project);
+			const copy = join(dir, `${project.project}.json`);
+			const staged = await stage(dir, raw, temps);
+			// A save already holds the writer lock. Serialize only copy publishers,
+			// from the source recheck through installation, including ordinary views.
+			const locks = lockDirectory();
+			await prepare(locks);
+			const db = await acquire(locks, `${project.project}.copy`, true);
+			try {
+				await checkMutation(copy);
+				if (!(await matches(sharedFile(project), raw)))
+					return "changed" as const;
+				await rename(staged, copy);
+				return true;
+			} finally {
+				db.close();
+			}
+		} finally {
+			await cleanup(temps);
+		}
+	}
 	return {
 		read,
+		sharedFile,
+		async remember(project, raw) {
+			try {
+				return await publishCopy(project, raw);
+			} catch {
+				// Only a still-verifiable original can be used after copy failure.
+				try {
+					return (await matches(sharedFile(project), raw)) ? false : "changed";
+				} catch {
+					return "unreadable";
+				}
+			}
+		},
 		async lock(project, run) {
 			const dir = dirname(project.personalFile);
-			const locks = join(homedir(), ".pi", "agent-models-locks");
+			const locks = lockDirectory();
 			try {
 				await prepare(dir);
 				await prepare(locks);
 			} catch {
 				return "unsafeLocation";
 			}
-			let db: import("node:sqlite").DatabaseSync | undefined;
+			let db: import("node:sqlite").DatabaseSync;
 			try {
-				await mkdir(locks, { recursive: true, mode: 0o700 });
-				const file = join(locks, `${project.project}.sqlite`);
-				await regular(file);
-				// The OS releases SQLite's exclusive local file lock even on SIGKILL.
-				// No application data lives here. Never unlink the shared lock inode.
-				const { DatabaseSync } = await import("node:sqlite");
-				db = new DatabaseSync(file);
-				db.exec("BEGIN EXCLUSIVE");
+				db = await acquire(locks, project.project);
 			} catch {
-				db?.close();
 				return "locked";
 			}
 			try {
@@ -158,14 +264,28 @@ export function createStorage(
 				db.close();
 			}
 		},
-		async replace({ personalFile: file }, previous, next) {
+		async replace(project, previous, next, scope = "personal") {
+			const shared = scope === "project";
+			const file = shared ? sharedFile(project) : project.personalFile;
 			const dir = dirname(file);
+			let staging = dir;
+			let createDirectory = false;
+			if (shared) {
+				try {
+					const location = await privateDirectory(project);
+					const parent = await directory(dir);
+					createDirectory = !parent;
+					const target = parent ?? (await directory(project.sharedRoot));
+					if (target?.dev !== location.dev) return "unsafeLocation";
+					staging = location.dir;
+				} catch {
+					return "unsafeLocation";
+				}
+			}
 			try {
-				await prepare(dir);
-				const mode = (await directory(dir))?.mode;
-				if (!mode || !(mode & 0o222)) throw Error("permission");
-				await access(dir, constants.W_OK | constants.X_OK);
-				await writable(file);
+				if (!shared) await prepare(dir);
+				if (createDirectory) await writableDirectory(project.sharedRoot);
+				else await checkMutation(file);
 			} catch {
 				return "permission";
 			}
@@ -173,29 +293,33 @@ export function createStorage(
 			const temps: string[] = [];
 			try {
 				const text = `${JSON.stringify({ version: 1, ...next }, null, 2)}\n`;
-				const staged = await stage(file, text, temps);
-				const unchanged = async () => {
-					const bytes = await content(file);
-					if (bytes === "changed") return false;
-					return previous === null
-						? bytes === null
-						: bytes?.equals(Buffer.from(previous));
-				};
-				if (previous !== null) {
+				const staged = await stage(staging, text, temps).catch(() => null);
+				if (!staged) return "stageFailed";
+				if (!shared && previous !== null) {
 					try {
-						await writable(backup);
-						const copy = await stage(backup, previous, temps);
-						if (!(await unchanged())) return "changed";
+						await checkMutation(backup);
+						const copy = await stage(dir, previous, temps);
+						if (!(await matches(file, previous))) return "changed";
 						await rename(copy, backup);
 					} catch {
 						return "backupFailed";
 					}
 				}
-				if (!(await unchanged())) return "changed";
-				await rename(staged, file);
+				try {
+					if (createDirectory) await mkdir(dir, { mode: 0o700 });
+					await checkMutation(file);
+					if (!(await matches(file, previous))) return "changed";
+				} catch {
+					return "permission";
+				}
+				try {
+					await rename(staged, file);
+				} catch {
+					return "renameFailed";
+				}
 				return "saved";
 			} finally {
-				await Promise.all(temps.map((temp) => rm(temp, { force: true })));
+				await cleanup(temps);
 			}
 		},
 	};

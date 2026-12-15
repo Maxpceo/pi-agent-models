@@ -600,6 +600,10 @@ test("a missing project port cannot be replaced with a catalog and a matching pa
 	expect(facts).not.toHaveBeenCalled();
 });
 
+const sharedPorts = {
+	sharedFile: () => "/main/.pi/agent-models.json",
+	remember: async () => true,
+};
 const verified: Facts = async (actions, target) =>
 	mockFacts({
 		model: actions.model.action === "send" ? actions.model.value : "demo/alpha",
@@ -625,10 +629,14 @@ test("personal edits recheck the full group, merge independent edits, and refuse
 		verified,
 		source,
 		{
-			read: async () => ({
-				raw: JSON.stringify(disk),
-				document: structuredClone(disk),
-			}),
+			...sharedPorts,
+			read: async (path) =>
+				path === project.personalFile
+					? {
+							raw: JSON.stringify(disk),
+							document: structuredClone(disk),
+						}
+					: null,
 			lock: async (_, run) => run(),
 			replace,
 		},
@@ -669,7 +677,9 @@ test("an external revision triggers a full reread under lock, including rules; n
 		verified,
 		source,
 		{
-			async read() {
+			...sharedPorts,
+			async read(path) {
+				if (path !== project.personalFile) return null;
 				readCount++;
 				expect(locked).toBe(readCount > 1);
 				const document = readCount < 3 ? prior : external;
@@ -695,10 +705,15 @@ test("an external revision triggers a full reread under lock, including rules; n
 	expect(locked).toBe(false);
 	expect(replace).toHaveBeenCalledTimes(3);
 	expect(source.readRules).toHaveBeenCalledTimes(4);
-	expect(replace).toHaveBeenLastCalledWith(project, JSON.stringify(external), {
-		roles: { architect: { model: "demo/beta", thinking: "off" } },
-		groups: {},
-	});
+	expect(replace).toHaveBeenLastCalledWith(
+		project,
+		JSON.stringify(external),
+		{
+			roles: { architect: { model: "demo/beta", thinking: "off" } },
+			groups: {},
+		},
+		"personal",
+	);
 	source.readRules.mockResolvedValueOnce({
 		deniedModels: ["demo/beta"],
 		deniedProviders: [],
@@ -719,7 +734,12 @@ test("edits require a valid seed, a stable catalog and a functioning model sourc
 		"0.1.0",
 		verified,
 		source,
-		{ read: async () => null, lock: async (_, run) => run(), replace },
+		{
+			...sharedPorts,
+			read: async () => null,
+			lock: async (_, run) => run(),
+			replace,
+		},
 		choices,
 	);
 	if (!api.open) throw Error();
@@ -773,7 +793,12 @@ test("a reordered group can retry the same draft after Git and temporary child v
 			...source,
 			findProject: async () => (failed ? { error: "git" } : project),
 		},
-		{ read: async () => null, lock: async (_, run) => run(), replace },
+		{
+			...sharedPorts,
+			read: async () => null,
+			lock: async (_, run) => run(),
+			replace,
+		},
 		async () => ["demo/beta"],
 	);
 	if (!api.open) throw Error();
@@ -800,17 +825,23 @@ test("a reordered group can retry the same draft after Git and temporary child v
 	expect(replace).not.toHaveBeenCalled();
 	facts.mockImplementation(verified);
 	expect(await draft.save()).toBe("saved");
-	expect(replace).toHaveBeenCalledExactlyOnceWith(project, null, {
-		groups: { strong: { model: "demo/beta" } },
-		roles: {},
-	});
+	expect(replace).toHaveBeenCalledExactlyOnceWith(
+		project,
+		null,
+		{
+			groups: { strong: { model: "demo/beta" } },
+			roles: {},
+		},
+		"personal",
+	);
 });
 
 test("an unstable personal read denies the launch instead of authorizing a fallback or retrying", async () => {
 	const facts = vi.fn(verified);
 	const read = vi.fn(async () => ({ error: "changed" as const }));
 	const api = createOperations("0.1.0", facts, ports(), {
-		read,
+		...sharedPorts,
+		read: async (path) => (path === project.personalFile ? read() : null),
 		lock: async (_, run) => run(),
 		replace: vi.fn(),
 	});
@@ -832,4 +863,197 @@ test("an unstable personal read denies the launch instead of authorizing a fallb
 		thinking: { scope: "session", value: pair.thinking },
 		actions,
 	});
+});
+
+test.each(["changed", "unreadable"] as const)(
+	"a %s project source during copy publication invalidates dependent launches, not independent ones",
+	async (issue) => {
+		const facts = vi.fn(verified);
+		const document = { version: 1, ...sample.assignments.project };
+		const api = createOperations("0.1.0", facts, ports(), {
+			...sharedPorts,
+			read: async (path) =>
+				path === project.personalFile
+					? null
+					: { document, raw: JSON.stringify(document) },
+			remember: async () => issue,
+			lock: async (_, run) => run(),
+			replace: vi.fn(),
+		});
+		const denied = await api.resolveLaunch(input);
+		expect(denied).toMatchObject({
+			kind: "denied",
+			reason:
+				issue === "changed"
+					? "Project settings changed during read"
+					: "Cannot read project settings",
+			fix: expect.stringContaining(sharedPorts.sharedFile()),
+		});
+		expect(denied).not.toHaveProperty("actions");
+		expect(facts).not.toHaveBeenCalled();
+		expect(
+			await api.resolveLaunch({
+				...input,
+				assignments: { personal: { roles: { architect: pair } } },
+			}),
+		).toMatchObject({
+			kind: "allowed",
+			model: { scope: "personal" },
+			thinking: { scope: "personal" },
+		});
+	},
+);
+
+test("unstable shared reads retry under one lock, retain the draft on churn and merge the stable revision", async () => {
+	const p = ports();
+	const document = {
+		version: 1,
+		roles: { architect: { thinking: "off" } },
+		groups: {},
+	};
+	const replace = vi.fn(async () => "saved" as const);
+	let unstable = 0,
+		locks = 0;
+	const api = createOperations(
+		"0.1.0",
+		verified,
+		p,
+		{
+			...sharedPorts,
+			read: async (path) => {
+				if (path === project.personalFile || locks === 0) return null;
+				if (unstable-- > 0) return { error: "changed" };
+				return { document, raw: JSON.stringify(document) };
+			},
+			async lock(_, run) {
+				locks++;
+				return run();
+			},
+			replace,
+		},
+		async () => ["demo/beta"],
+	);
+	const card = await api.open?.(discovery, { role: "architect" }, "project");
+	if (!card || "kind" in card) throw Error();
+	const draft = await card.edit({ field: "model", value: "demo/beta" });
+	unstable = 3;
+	expect(await draft.save()).toBe("changed");
+	expect(replace).not.toHaveBeenCalled();
+	expect(locks).toBe(1);
+	unstable = 1;
+	expect(await draft.save()).toBe("saved");
+	expect(locks).toBe(2);
+	expect(p.readRules).toHaveBeenCalledTimes(6);
+	expect(replace).toHaveBeenCalledExactlyOnceWith(
+		project,
+		JSON.stringify(document),
+		{
+			roles: { architect: { model: "demo/beta", thinking: "off" } },
+			groups: {},
+		},
+		"project",
+	);
+});
+
+test.each([{ role: "architect" }, { group: "strong" }])(
+	"an explicit shared model obeys rules even when personal settings mask it (%j)",
+	async (subject) => {
+		const p = ports();
+		const replace = vi.fn(async () => "saved" as const);
+		const api = createOperations(
+			"0.1.0",
+			verified,
+			p,
+			{
+				...sharedPorts,
+				read: async () => null,
+				lock: async (_, run) => run(),
+				replace,
+			},
+			async () => ["other/beta"],
+		);
+		const card = await api.open?.(
+			{ ...discovery, assignments: { personal: { groups: { strong: pair } } } },
+			subject,
+			"project",
+		);
+		if (!card || "kind" in card) throw Error();
+		const draft = await card.edit({ field: "model", value: "other/beta" });
+		expect(draft.proposed.model).toMatchObject({
+			scope: "personal",
+			value: "demo/alpha",
+		});
+		expect(draft.canSave).toBe(true);
+		for (const rules of [
+			{ deniedModels: ["other/beta"], deniedProviders: [] },
+			{ deniedModels: [], deniedProviders: ["other"] },
+		]) {
+			p.readRules.mockResolvedValue(rules);
+			const blocked = await draft.save();
+			expect(blocked).toMatchObject({
+				canSave: false,
+				assignmentIssue: { reason: expect.stringMatching(/denied by/) },
+				proposed: { model: { scope: "personal", value: "demo/alpha" } },
+			});
+			expect(replace).not.toHaveBeenCalled();
+		}
+		p.readRules.mockResolvedValue({ deniedModels: [], deniedProviders: [] });
+		expect(await draft.save()).toBe("saved");
+	},
+);
+
+test("shared forecast uses the actual layer and rereads the destination and personal dependencies under lock", async () => {
+	const p = ports();
+	const shared = "/main/.pi/agent-models.json";
+	const document = {
+		version: 1,
+		roles: { architect: { thinking: "high" } },
+		groups: { strong: { model: "demo/alpha" } },
+	};
+	const remember = vi.fn(async () => true),
+		replace = vi.fn(async () => "saved" as const);
+	let personal: unknown = null;
+	const api = createOperations(
+		"0.1.0",
+		async (actions, target) =>
+			mockFacts({
+				model:
+					actions.model.action === "send" ? actions.model.value : "demo/alpha",
+				thinking:
+					actions.thinking.action === "send" ? actions.thinking.value : "low",
+			})(actions, target),
+		p,
+		{
+			sharedFile: () => shared,
+			read: async (file) => {
+				const doc = file === shared ? document : personal;
+				return doc ? { document: doc, raw: JSON.stringify(doc) } : null;
+			},
+			remember,
+			lock: async (_, run) => run(),
+			replace,
+		},
+		async () => ["demo/beta"],
+	);
+	const card = await api.open?.(discovery, { group: "strong" }, "project");
+	if (!card || "kind" in card) throw Error();
+	expect(card.scope).toBe("project");
+	expect(card.destination).toBe(shared);
+	expect(remember).toHaveBeenCalledWith(project, JSON.stringify(document));
+	const edited = await card.edit({ field: "model", value: "demo/beta" });
+	personal = { version: 1, groups: {}, roles: { review: { thinking: "max" } } };
+	expect(await edited.save()).toMatchObject({
+		scope: "project",
+		canSave: false,
+		members: expect.arrayContaining([
+			{
+				role: "review",
+				proposed: expect.objectContaining({ reason: "Incompatible Thinking" }),
+			},
+		]),
+	});
+	personal = null;
+	p.findProject.mockResolvedValue({ ...project, sharedRoot: "/other" });
+	expect(await edited.save()).toBe("conflict");
+	expect(replace).not.toHaveBeenCalled();
 });

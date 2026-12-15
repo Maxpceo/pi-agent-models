@@ -11,7 +11,7 @@ import type {
 	ProjectRequest,
 } from "../application/index.js";
 
-import { metadata, within } from "./paths.js";
+import { metadata, sharedFile, within } from "./paths.js";
 
 const run = promisify(execFile);
 export async function gitRead(cwd: string, args: string[]) {
@@ -74,7 +74,7 @@ async function nearest(cwd: string, personal: string[], stopBefore?: string) {
 		if (root === stopBefore) return marker;
 		const pi = join(root, ".pi");
 		const agents = join(pi, "agents");
-		const settings = join(pi, "agent-models.json");
+		const settings = sharedFile({ sharedRoot: root });
 		// A broken repository can also produce Git's "not a repository" diagnostic.
 		if (await metadata(join(root, ".git"))) return { error: "git" } as const;
 		if (
@@ -237,6 +237,7 @@ export async function findProject(
 
 export { readCatalog } from "./catalog.js";
 export { readRules } from "./rules.js";
+export { checkMutation } from "./storage.js";
 
 import { createStorage } from "./storage.js";
 export const storage = createStorage(gitRead);
