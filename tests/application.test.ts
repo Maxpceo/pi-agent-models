@@ -1056,6 +1056,7 @@ test("shared forecast uses the actual layer and rereads the destination and pers
 		members: expect.arrayContaining([
 			{
 				role: "review",
+				differences: ["thinking"],
 				proposed: expect.objectContaining({ reason: "Incompatible Thinking" }),
 			},
 		]),
@@ -1137,4 +1138,92 @@ test("answers reacquire the project lock and recheck all disputes after an exter
 	expect(await again.resolve("saved")).toBe("saved");
 	expect(replace).toHaveBeenCalledTimes(1);
 	expect(locks).toBe(4);
+});
+
+test("language compares modes under a separate lock and rechecks both answers", async () => {
+	let raw: string | null = null,
+		locked = false;
+	const api = createOperations(
+		"1",
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		{
+			file: async () => "/profile/settings.json",
+			auto: () => "ru",
+			read: async () =>
+				raw === null ? null : { raw, document: JSON.parse(raw) },
+			async lock(_file, run) {
+				expect(locked).toBe(false);
+				locked = true;
+				try {
+					return await run();
+				} finally {
+					locked = false;
+				}
+			},
+			async replace(_file, previous, language) {
+				expect(locked).toBe(true);
+				expect(previous).toBe(raw);
+				raw = JSON.stringify({ version: 1, language });
+				return "saved";
+			},
+		},
+	);
+	for (const keep of ["draft", "saved"] as const) {
+		raw = null;
+		const a = await api.language?.(),
+			b = await api.language?.();
+		if (!a?.save || !b?.save) throw Error();
+		expect(a.mode).toBe("auto");
+		expect(await a.save("ru")).toMatchObject({ mode: "ru" });
+		expect(await b.save("ru")).toMatchObject({ mode: "ru" });
+		const question = await b.save("en");
+		if (typeof question === "string" || !("resolve" in question)) throw Error();
+		expect(question).toMatchObject({ saved: "ru", draft: "en" });
+		expect(locked).toBe(false);
+		raw = null;
+		const later = await question.resolve(keep);
+		if (typeof later === "string" || !("resolve" in later)) throw Error();
+		expect(later.saved).toBe("auto");
+		expect(await later.resolve(keep)).toMatchObject({
+			mode: keep === "draft" ? "en" : "auto",
+		});
+		expect(raw).toBe(keep === "draft" ? '{"version":1,"language":"en"}' : null);
+	}
+});
+
+test("a failed language replacement retains the last answered comparison point for retries", async () => {
+	let language = "auto";
+	const replace = vi
+		.fn()
+		.mockResolvedValueOnce("permission")
+		.mockRejectedValueOnce(Error());
+	const app = createOperations(
+		"1",
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		{
+			file: async () => "/profile/settings.json",
+			auto: () => "en",
+			read: async () => ({ raw: "saved", document: { version: 1, language } }),
+			lock: (_file, run) => run(),
+			replace,
+		},
+	);
+	const editor = await app.language?.();
+	if (!editor?.save) throw Error();
+	language = "ru";
+	const conflict = await editor.save("en");
+	if (typeof conflict === "string" || !("resolve" in conflict)) throw Error();
+	expect(await conflict.resolve("draft")).toBe("permission");
+	expect(await editor.save("en")).toBe("writeFailed");
+	language = "auto";
+	expect(await editor.save("en")).toMatchObject({ saved: "auto", draft: "en" });
+	language = "ru";
+	expect(await editor.save("en")).toMatchObject({ saved: "ru", draft: "en" });
+	expect(replace).toHaveBeenCalledTimes(2);
 });

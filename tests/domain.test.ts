@@ -270,3 +270,36 @@ test.each(["saved", "draft"] as const)(
 		).toEqual({ ...conflict, field: "thinking", saved: "off", draft: "high" });
 	},
 );
+
+test("group differences compare only known values and reconcile modes, not display languages", async () => {
+	const { differences, reconcileValue } = await import(
+		"../src/domain/index.js"
+	);
+	const header = select({ project }, null, "strong");
+	expect(differences(pick({ project }), header)).toEqual(["thinking"]);
+	expect(differences(pick({}), header)).toEqual([]);
+	expect(differences(pick({ project }), null)).toEqual([]);
+	expect(
+		differences(
+			pick({
+				project,
+				personal: {
+					roles: { architect: { model: "demo/beta", thinking: "off" } },
+				},
+			}),
+			header,
+		),
+	).toEqual(["model", "thinking"]);
+	expect(reconcileValue("auto", "ru", "en")).toBe("conflict");
+	expect(reconcileValue("auto", "ru", "ru")).toBe("saved");
+	expect(reconcileValue("auto", "ru", "auto")).toBe("saved");
+	expect(reconcileValue("auto", "auto", "en")).toBe("draft");
+	for (const keep of ["saved", "draft"] as const) {
+		expect(reconcileValue("auto", "ru", "en", { saved: "ru", keep })).toBe(
+			keep,
+		);
+		expect(reconcileValue("auto", "auto", "en", { saved: "ru", keep })).toBe(
+			"conflict",
+		);
+	}
+});

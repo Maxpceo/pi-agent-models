@@ -4,6 +4,7 @@ import {
 	assess,
 	buildCatalog,
 	type CatalogEntry,
+	differences,
 	type Field,
 	type FieldConflict,
 	type Layer,
@@ -11,6 +12,7 @@ import {
 	type Resolution,
 	type Rules,
 	reconcile,
+	reconcileValue,
 	type Selection,
 	select,
 } from "../domain/index.js";
@@ -98,7 +100,7 @@ export type DiscoveryPorts = {
 export type Group = {
 	name: string | null;
 	header: Description | null;
-	roles: { role: string; current: Description }[];
+	roles: { role: string; current: Description; differences: Field[] }[];
 };
 type FileNotice = {
 	code: (typeof sharedErrors)[LayerError] | "copyFailed";
@@ -174,6 +176,7 @@ export type Editor = {
 	assignmentIssue?: Pick<Description, "reason" | "fix">;
 	members: {
 		role: string;
+		differences: Field[];
 		proposed: Description;
 		projectOverride?: {
 			before: Partial<Record<Field, string>>;
@@ -191,7 +194,44 @@ type Selected = {
 	group: string | null;
 	fileNotice?: FileNotice;
 };
+export type Language = "en" | "ru";
+export type LanguageMode = "auto" | Language;
+export type LanguageStorage = {
+	file: () => Promise<string>;
+	auto: () => Language;
+	read: Storage["read"];
+	lock: <T>(
+		file: string,
+		run: () => Promise<T>,
+	) => Promise<T | "unsafeLocation" | "locked" | "permission">;
+	replace: (
+		file: string,
+		previous: string | null,
+		language: LanguageMode,
+	) => ReturnType<Storage["replace"]>;
+};
+export type LanguageConflict = {
+	saved: LanguageMode;
+	draft: LanguageMode;
+	resolve: (keep: Resolution["keep"]) => Promise<LanguageResult>;
+};
+export type LanguageEditor = {
+	mode: LanguageMode;
+	auto: Language;
+	save: (mode: LanguageMode) => Promise<LanguageResult>;
+	discardAnswer: () => void;
+};
+type LanguageResult =
+	| LanguageEditor
+	| LanguageConflict
+	| Exclude<Awaited<ReturnType<LanguageStorage["replace"]>>, "saved">
+	| "languageRead"
+	| "locked"
+	| "writeFailed";
+export type LanguageState =
+	LanguageEditor | { mode: "auto"; auto: Language; save?: never };
 export type Operations = {
+	language?: () => Promise<LanguageState>;
 	open?: (
 		input: ListInput,
 		subject: Subject,
@@ -476,12 +516,87 @@ function sourceError(snapshot: Snapshot) {
 	const notice = snapshot.fileNotice;
 	return notice?.code === "copyFailed" ? undefined : notice;
 }
+async function languageEditor(store: LanguageStorage): Promise<LanguageState> {
+	const auto = store.auto();
+	async function read(
+		file: string,
+	): Promise<{ mode: LanguageMode; raw: string | null } | null> {
+		const data = await store.read(file);
+		if (data === null) return { mode: "auto", raw: null };
+		if ("error" in data) return null;
+		const doc = data.document;
+		if (
+			!record(doc) ||
+			!only(doc, ["version", "language"]) ||
+			doc.version !== 1
+		)
+			return null;
+		const mode = doc.language;
+		if (mode !== "auto" && mode !== "ru" && mode !== "en") return null;
+		return { mode, raw: data.raw };
+	}
+	try {
+		const file = await store.file();
+		function editor(mode: LanguageMode): LanguageEditor {
+			let answer:
+				| { draft: LanguageMode; saved: LanguageMode; keep: Resolution["keep"] }
+				| undefined;
+			async function save(draft: LanguageMode): Promise<LanguageResult> {
+				try {
+					if ((await store.file()) !== file) return "unsafeLocation";
+					return await store.lock<LanguageResult>(file, async () => {
+						if ((await store.file()) !== file) return "unsafeLocation";
+						const latest = await read(file);
+						if (!latest) return "languageRead";
+						const saved = latest.mode;
+						const choice = reconcileValue(
+							mode,
+							saved,
+							draft,
+							answer?.draft === draft ? answer : undefined,
+						);
+						if (choice === "conflict") {
+							answer = undefined;
+							return {
+								saved,
+								draft,
+								resolve: (keep) => {
+									answer = { draft, saved, keep };
+									return save(draft);
+								},
+							};
+						}
+						if (choice === "saved") return editor(saved);
+						const outcome = await store.replace(file, latest.raw, draft);
+						return outcome === "saved" ? editor(draft) : outcome;
+					});
+				} catch {
+					return "writeFailed";
+				}
+			}
+			return {
+				mode,
+				auto: store.auto(),
+				save,
+				discardAnswer() {
+					answer = undefined;
+				},
+			};
+		}
+		const initial = await read(file);
+		if (initial) return editor(initial.mode);
+	} catch {
+		/* Unverified profile: display Auto, but do not seed a write. */
+	}
+	return { mode: "auto", auto };
+}
 export function createOperations(
 	packageVersion: string,
 	facts?: Facts,
 	ports?: DiscoveryPorts,
 	storage?: Storage,
 	models?: Models,
+	languages?: LanguageStorage,
 ): Operations {
 	const version = { protocolVersion: 1 as const, packageVersion };
 	async function prepare<M extends Mode, T>(
@@ -874,19 +989,23 @@ export function createOperations(
 				const members =
 					role === null
 						? await Promise.all(
-								membership.map(async ([id]) => ({
-									role: id,
-									proposed: await describe(snapshot, id, options, group),
-									...(scope === "project" &&
-									(base.roles?.[id] || draft.roles?.[id])
-										? {
-												projectOverride: {
-													before: { ...base.roles?.[id] },
-													after: { ...draft.roles?.[id] },
-												},
-											}
-										: {}),
-								})),
+								membership.map(async ([id]) => {
+									const member = await describe(snapshot, id, options, group);
+									return {
+										role: id,
+										proposed: member,
+										differences: differences(member, proposed),
+										...(scope === "project" &&
+										(base.roles?.[id] || draft.roles?.[id])
+											? {
+													projectOverride: {
+														before: { ...base.roles?.[id] },
+														after: { ...draft.roles?.[id] },
+													},
+												}
+											: {}),
+									};
+								}),
 							)
 						: [];
 				const kind = role === null ? "groups" : "roles";
@@ -963,6 +1082,7 @@ export function createOperations(
 		});
 	}
 	return {
+		...(languages ? { language: () => languageEditor(languages) } : {}),
 		selected,
 		...(storage && models
 			? {
@@ -1001,10 +1121,14 @@ export function createOperations(
 							? null
 							: await describe(snapshot, null, assignments, name);
 					const roles = await Promise.all(
-						entries.map(async ([role]) => ({
-							role,
-							current: await describe(snapshot, role, assignments, name),
-						})),
+						entries.map(async ([role]) => {
+							const current = await describe(snapshot, role, assignments, name);
+							return {
+								role,
+								current,
+								differences: differences(current, header),
+							};
+						}),
 					);
 					groups.push({ name, header, roles });
 				}

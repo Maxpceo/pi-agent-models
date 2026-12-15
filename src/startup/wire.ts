@@ -8,6 +8,7 @@ import {
 import { bindCli } from "../cli/index.js";
 import {
 	findProject,
+	languageStorage,
 	readCatalog,
 	readRules,
 	storage,
@@ -26,6 +27,7 @@ export function wire(facts?: Facts, models?: Models) {
 		},
 		storage,
 		models,
+		languageStorage,
 	);
 	return {
 		api: bindApi(operations),

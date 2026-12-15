@@ -2,10 +2,11 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type {
+	LanguageStorage,
 	Project,
 	ProjectError,
 	ProjectRequest,
@@ -241,3 +242,26 @@ export { checkMutation } from "./storage.js";
 
 import { createStorage } from "./storage.js";
 export const storage = createStorage(gitRead);
+
+export const languageStorage: LanguageStorage = {
+	...storage.language,
+	read: storage.read,
+	async file() {
+		// Resolve existing ancestors before the lock can create a missing profile.
+		let root = profilePath();
+		const suffix = ["agent-models/settings.json"];
+		while (!(await metadata(root))) {
+			suffix.unshift(basename(root));
+			root = dirname(root);
+		}
+		return join(await realpath(root), ...suffix);
+	},
+	auto() {
+		const { LC_ALL, LC_MESSAGES, LANG } = process.env;
+		return /^ru(?:[-_][a-z]{2})?(?:\.[a-z0-9-]+)?(?:@[a-z0-9-]+)?$/iu.test(
+			LC_ALL || LC_MESSAGES || LANG || "",
+		)
+			? "ru"
+			: "en";
+	},
+};

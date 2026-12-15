@@ -102,6 +102,31 @@ export type FieldConflict = {
 };
 export type Resolution = FieldConflict & { keep: "saved" | "draft" };
 
+export function differences(
+	fields: Record<Field, Selection>,
+	header: Record<Field, Selection> | null,
+) {
+	return (["model", "thinking"] as const).filter((key) => {
+		const base = header?.[key].value;
+		return (
+			base != null && fields[key].value !== null && fields[key].value !== base
+		);
+	});
+}
+
+// A decision applies to the saved value the user saw, even when a later
+// writer restores the original base while the question is open.
+export function reconcileValue(
+	before: string | undefined,
+	current: string | undefined,
+	next: string | undefined,
+	answer?: Pick<Resolution, "saved" | "keep">,
+) {
+	if (before === next || current === next) return "saved";
+	if ((answer ? answer.saved : before) !== current) return "conflict";
+	return answer?.keep ?? "draft";
+}
+
 // Absence is a value here: removing an override must survive a concurrent
 // change to its neighbour, but may not overwrite a change to the same field.
 export function reconcile(
@@ -121,21 +146,17 @@ export function reconcile(
 				const before = base[kind]?.[name]?.[field];
 				const current = saved[kind]?.[name]?.[field];
 				const next = draft[kind]?.[name]?.[field];
-				let value = current;
-				if (before !== next && current !== next) {
-					const answer = answers.findLast(
-						(a) =>
-							a.kind === kind &&
-							a.name === name &&
-							a.field === field &&
-							a.draft === next,
-					);
-					// Only this field advances its comparison point, even when the
-					// saved choice was removal and the new write restores the base.
-					if ((answer ? answer.saved : before) !== current)
-						return { kind, name, field, saved: current, draft: next };
-					if (answer?.keep !== "saved") value = next;
-				}
+				const answer = answers.findLast(
+					(a) =>
+						a.kind === kind &&
+						a.name === name &&
+						a.field === field &&
+						a.draft === next,
+				);
+				const decision = reconcileValue(before, current, next, answer);
+				if (decision === "conflict")
+					return { kind, name, field, saved: current, draft: next };
+				const value = decision === "saved" ? current : next;
 				if (value !== undefined) pair[field] = value;
 			}
 			if (Object.keys(pair).length)
