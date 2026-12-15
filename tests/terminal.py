@@ -140,12 +140,13 @@ def verify_catalog():
     root = Path.cwd()
     marker = root / '.pi' / 'agent-models.json'
     marker.parent.mkdir(exist_ok=True)
-    marker.write_text('{}')
     directory = root / '.pi' / 'agents'
-    directory.mkdir()
+    directory.mkdir(exist_ok=True)
     base = {k: copy.deepcopy(v) for k, v in request.items() if k not in ('catalog', 'project', 'role', 'cwd')}
     base['discovery'] = True
     base['assignments']['project']['roles']['code-review'] = {'model': 'demo/beta', 'thinking': 'low'}
+    source = json.dumps({'version': 1, **base['assignments']['project']})
+    marker.write_text(source)
     def key(seq):
         os.write(master, seq)
     def close():
@@ -200,9 +201,13 @@ def verify_catalog():
         wait_for(lambda: not any('каталога' in line or 'Catalog read failed' in line for line in screen(terminal)), 'closed error')
         directory.unlink()
         directory.mkdir()
-        assert marker.read_text() == '{}'
+        assert marker.read_text() == source
     assert starts() == before
-    assert not (home / 'profile' / 'agent-models').exists()
+    local = home / 'profile' / 'agent-models'
+    digest = hashlib.sha256(str(root.resolve()).encode('utf-8')).hexdigest()
+    assert list(local.iterdir()) == [local / 'shared']
+    assert (local / 'shared' / (digest+'.json')).read_text() == source
+    marker.unlink()
 
 
 def verify_personal():
@@ -282,6 +287,59 @@ def verify_personal():
     unchanged()
 
 
+def verify_shared():
+    root = Path.cwd().resolve()
+    path = root / '.pi' / 'agent-models.json'
+    local = home / 'profile' / 'agent-models'
+    personal = {p:p.read_bytes() for p in (local / 'projects').iterdir()}
+    before = starts()
+    def key(seq, *expected):
+        os.write(master, seq)
+        visible(list(expected))
+    for language in ('ru', 'en'):
+        ru = language == 'ru'
+        title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
+        mine = 'Мои настройки' if ru else 'My settings'
+        shared = 'Общие настройки проекта' if ru else 'Project settings'
+        audience = 'Все участники проекта' if ru else 'All project participants'
+        git = 'Git может показать изменение файла.' if ru else 'Git may show this file as changed.'
+        publication = 'Коллеги получат его после публикации.' if ru else 'Others receive it after publication.'
+        confirm = 'Enter Сохранить изменения · Esc Назад' if ru else 'Enter Save changes · Esc Back'
+        previous = path.read_bytes() if path.exists() else None
+        view = {'request':request, 'language':language, 'edit':True}
+        (home / 'view.json').write_text(json.dumps(view))
+        command('agent-models')
+        visible([title, '› architect'])
+        key(b'\r' if ru else b'\x1b[C', mine)
+        key(b'm', '› demo/alpha')
+        key(b'\x1b[B', '› demo/beta')
+        key(b'\r', 's Сохранить · Esc Отмена' if ru else 's Save · Esc Cancel')
+        key(b'p', '› ✓ '+mine)
+        key(b'\x1b[B', '› '+shared)
+        key(b'\r', mine, '→ '+shared, 'Несохранённые правки будут потеряны.' if ru else 'Unsaved changes will be lost.')
+        visible(['› Остаться и продолжить правку' if ru else '› Keep editing'])
+        key(b'\x1b[B', '› Отменить правки и перейти' if ru else '› Discard changes and switch')
+        key(b'\r', shared, audience, git, publication)
+        key(b't', '› off')
+        key(b'\r', 's Сохранить · Esc Отмена' if ru else 's Save · Esc Cancel')
+        key(b's', confirm)
+        visible([shared, audience, git, publication])
+        assert str(path) in ''.join(screen(terminal))
+        key(b'\x1b', 'Сейчас' if ru else 'Current')
+        assert (path.read_bytes() if path.exists() else None) == previous
+        key(b's', confirm)
+        key(b'\r', ('Сохранено' if ru else 'Saved')+' · '+shared)
+        key(b'\x1b', title)
+        os.write(master,b'\x1b')
+        wait_for(lambda: title not in screen(terminal), 'closed shared card')
+        data = json.loads(path.read_text())
+        assert data['roles']['architect'] == {'thinking':'off'}
+        assert data['groups']['strong'] == {'model':'demo/alpha', 'thinking':'low' if ru else 'off'}
+        assert {p:p.read_bytes() for p in (local / 'projects').iterdir()} == personal
+    assert starts() == before
+    unchanged()
+
+
 def state_timeout(_signum, _frame):
     raise TimeoutError('Live agent did not answer get_state')
 
@@ -351,8 +409,9 @@ try:
     assert json.loads((home / 'request.json').read_text()) == request
     assert (home / 'checks').read_text() == 'verify\nverify\n'
     verify_personal()
+    verify_shared()
     assert (home / 'requests').read_text() == ''
-    print('38 columns: RU/EN sources, catalog, keyboard, errors, personal saves, group cancellation, high/max repairs; main, agent and unrelated argv unchanged')
+    print('38 columns: RU/EN sources, catalog, keyboard, errors, personal saves, shared scope and confirmation, group cancellation, high/max repairs; main, agent and unrelated argv unchanged')
 finally:
     for child in children:
         child.terminate()

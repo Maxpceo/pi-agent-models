@@ -476,7 +476,10 @@ test("a replacement map never reads or validates the unused personal catalog dir
 		const cwd = join(home, "project");
 		const profile = join(cwd, ".pi/agents");
 		mkdirSync(profile, { recursive: true });
-		writeFileSync(join(cwd, ".pi/agent-models.json"), "{}");
+		writeFileSync(
+			join(cwd, ".pi/agent-models.json"),
+			JSON.stringify(emptyPersonal),
+		);
 		vi.stubEnv("HOME", home);
 		vi.stubEnv("PI_CODING_AGENT_DIR", profile);
 		const list = {
@@ -870,7 +873,7 @@ test("a broken directory is not an empty catalog, and an explicit map replaces i
 		const cwd = join(home, "project");
 		const pi = join(cwd, ".pi");
 		mkdirSync(pi, { recursive: true });
-		writeFileSync(join(pi, "agent-models.json"), "{}");
+		writeFileSync(join(pi, "agent-models.json"), JSON.stringify(emptyPersonal));
 		writeFileSync(join(pi, "agents"), "invalid");
 		const list = {
 			discovery: true,
@@ -1574,7 +1577,10 @@ function editing() {
 	const card = async (data: Input = input, group = false) => {
 		const screen = (await app.menu(data, "en")).component(vi.fn(), vi.fn());
 		const keys = async (...keys: string[]) => {
-			for (const key of keys) await screen.handleInput(key);
+			for (const key of keys) {
+				await screen.handleInput(key);
+				screen.render(100);
+			}
 			return screen.render(100).join("\n");
 		};
 		await keys(group ? "\x1b[C" : "\r");
@@ -2042,4 +2048,507 @@ test("a personal read refusal names dependent group members, not independent one
 	expect(shown).toContain("Неверный JSON личных настроек");
 	expect(shown).toContain("Затронутые агенты: architect, code-reviewer");
 	expect(shown).not.toContain("solo");
+});
+
+test("the shared group review shows a removed project exception even when both fields are masked", async () => {
+	const { card, file } = editing();
+	writeFileSync(
+		file,
+		JSON.stringify({ ...emptyPersonal, groups: { strong: pair } }),
+	);
+	const edit = await card(input, true);
+	const initial = await edit("p", "\x1b[B", "\r");
+	expect(initial).toContain("Project role override · Thinking: high");
+	const review = await edit("u", "\r", "s");
+	expect(review).toContain(
+		"architect\nModel: demo/alpha · Personal · Group: strong\nThinking: high · Personal · Group: strong",
+	);
+	expect(review).toContain("Remove project role override · Thinking: high");
+	expect(review).not.toContain("Role overrides group");
+	await edit("\x1b");
+	expect(existsSync(join(cwd, ".pi/agent-models.json"))).toBe(false);
+});
+
+test("a forbidden shared assignment is diagnosed separately from the personal forecast", async () => {
+	const { card, file } = editing();
+	writeFileSync(
+		file,
+		JSON.stringify({ ...emptyPersonal, roles: { architect: pair } }),
+	);
+	const path = join(cwd, ".pi/agent-models.rules.json");
+	writeFileSync(
+		path,
+		JSON.stringify({
+			version: 1,
+			deniedModels: ["demo/beta"],
+			deniedProviders: [],
+		}),
+	);
+	try {
+		const edit = await card();
+		const view = await edit("p", "\x1b[B", "\r", ...selectBeta, "s");
+		expect(view).toContain("Model denied");
+		expect(view).toContain(
+			"After saving\nModel: demo/alpha\n  Personal · Role",
+		);
+		expect(view).toContain("Save disabled");
+	} finally {
+		rmSync(path);
+	}
+});
+
+test.each(["ru", "en"] as const)(
+	"%s compact scope keeps the cursor and warning visible; resize or unrendered selection cannot discard",
+	async (lang) => {
+		const { app } = editing();
+		const ru = lang === "ru",
+			down = "\x1b[B",
+			enter = "\r",
+			esc = "\x1b";
+		let height = 4;
+		const screen = (await app.menu(input, lang)).component(
+			vi.fn(),
+			vi.fn(),
+			() => height,
+		);
+		async function press(...keys: string[]) {
+			let view: string[] = [];
+			for (const key of keys) {
+				await screen.handleInput(key);
+				view = screen.render(38);
+				expect(view.length).toBeLessThanOrEqual(height);
+			}
+			return view.join("\n");
+		}
+		const scope = await press(enter, ...selectBeta, "p", down);
+		expect(scope).toContain(
+			ru ? "› Общие настройки проекта" : "› Project settings",
+		);
+		const discard = await press(enter, down);
+		expect(discard).toContain(ru ? "Мои настройки" : "My settings");
+		expect(discard).toContain(
+			ru ? "Общие настройки проекта" : "Project settings",
+		);
+		expect(discard).toContain(
+			ru
+				? "Несохранённые правки будут потеряны."
+				: "Unsaved changes will be lost.",
+		);
+		expect(discard).toContain(
+			ru ? "› Отменить правки и перейти" : "› Discard changes and switch",
+		);
+		height = 2;
+		expect(screen.render(38).join("\n")).toContain(
+			ru ? "Увеличьте" : "Enlarge",
+		);
+		await press(enter);
+		height = 80;
+		expect(await press(esc)).toContain("demo/beta");
+		await press("p", down, enter);
+		await screen.handleInput(down);
+		await screen.handleInput(enter);
+		expect(await press(esc)).toContain("demo/beta");
+	},
+);
+
+test.each(["ru", "en"] as const)(
+	"%s shared save requires visible confirmation, permits scrolling and discloses supplied assignments only on first save",
+	async (lang) => {
+		const { app } = editing();
+		const path = join(cwd, ".pi/agent-models.json");
+		const request = {
+			...input,
+			assignments: {
+				project: {
+					...input.assignments.project,
+					roles: {
+						architect: { thinking: "high" },
+						other: { model: "demo/alpha" },
+					},
+				},
+			},
+		};
+		let height = 30;
+		const screen = (await app.menu(request, lang)).component(
+			vi.fn(),
+			vi.fn(),
+			() => height,
+		);
+		const press = async (...keys: string[]) => {
+			for (const key of keys) await screen.handleInput(key);
+		};
+		const view = () => screen.render(38).join("");
+		const confirm =
+			lang === "ru" ? "Enter Сохранить изменения" : "Enter Save changes";
+		const imported =
+			lang === "ru"
+				? "Первая запись включит и другие переданные назначения проекта."
+				: "First save includes other supplied project assignments.";
+		try {
+			await press("\r", "p", "\x1b[B", "\r", ...selectBeta, "s", "\r");
+			expect(existsSync(path)).toBe(false);
+			expect(view()).toContain(imported);
+			expect(view()).toContain(confirm);
+			height = 1;
+			await press("\r");
+			expect(existsSync(path)).toBe(false);
+			expect(view()).not.toContain(confirm);
+			await press("\r");
+			expect(existsSync(path)).toBe(false);
+			height = 6;
+			const top = view();
+			await press("\x1b[B");
+			expect(view()).not.toBe(top);
+			expect(view()).toContain(confirm);
+			await press("\r");
+			expect(JSON.parse(readFileSync(path, "utf8")).roles).toEqual({
+				architect: { model: "demo/beta", thinking: "high" },
+				other: { model: "demo/alpha" },
+			});
+			height = 30;
+			await press("r", "s");
+			expect(view()).toContain(confirm);
+			expect(view()).not.toContain(imported);
+		} finally {
+			rmSync(path, { force: true });
+		}
+	},
+);
+
+test("personal draft stays retryable when a required shared field becomes unreadable, while an empty draft previews Pi defaults", async () => {
+	const { card, file, app } = editing();
+	const path = join(cwd, ".pi/agent-models.json");
+	const source = JSON.stringify({ version: 1, ...input.assignments.project });
+	writeFileSync(path, source);
+	try {
+		const edit = await card();
+		await edit(...selectBeta);
+		writeFileSync(path, '{\n"missing":\n}');
+		const preview = await app.api.preview({ ...input, draft: {} });
+		expect(preview).toMatchObject({
+			kind: "preview",
+			current: {
+				reason: "Invalid project settings JSON",
+				fix: expect.stringContaining(`${path}:3`),
+			},
+		});
+		if (preview.kind !== "preview") throw Error();
+		expect(preview.proposed).toEqual({
+			model: {
+				scope: null,
+				source: "unset",
+				value: "demo/alpha",
+				preset: null,
+			},
+			thinking: { scope: null, source: "unset", value: "low", preset: null },
+		});
+		const refused = await edit("s");
+		expect(refused).toContain("Invalid project settings JSON");
+		expect(refused.replaceAll("\n", "")).toContain(`${path}:3`);
+		expect(refused).toContain("After saving\nModel: demo/beta");
+		expect(refused).toContain("s Save");
+		expect(existsSync(file)).toBe(false);
+		writeFileSync(path, source);
+		expect(await edit("s")).toContain("Saved · My settings");
+		expect(JSON.parse(readFileSync(file, "utf8")).roles.architect).toEqual({
+			model: "demo/beta",
+		});
+	} finally {
+		rmSync(path, { force: true });
+	}
+});
+
+test("exhausted shared read retries show the source and reason without losing the draft", async () => {
+	const { card } = editing();
+	const path = join(cwd, ".pi/agent-models.json");
+	const edit = await card();
+	await edit("p", "\x1b[B", "\r", ...selectBeta);
+	const { storage } = await import("../src/infrastructure/index.js");
+	const read = storage.read;
+	const reads = vi
+		.spyOn(storage, "read")
+		.mockImplementation(async (file) =>
+			file === path ? { error: "changed" } : read(file),
+		);
+	try {
+		const refusal = await edit("s", "\r");
+		expect(reads.mock.calls.filter(([file]) => file === path)).toHaveLength(3);
+		expect(refusal).toContain("Project settings changed during read");
+		expect(refusal.replaceAll("\n", "")).toContain(path);
+		expect(refusal).toContain("After saving\nModel: demo/beta");
+		expect(existsSync(path)).toBe(false);
+	} finally {
+		reads.mockRestore();
+		rmSync(path, { force: true });
+	}
+});
+
+test("shared reopen after save retains the success and diagnoses a newly malformed file", async () => {
+	const { card } = editing();
+	const edit = await card();
+	const path = join(cwd, ".pi/agent-models.json");
+	const { storage } = await import("../src/infrastructure/index.js");
+	const replace = storage.replace;
+	const save = vi
+		.spyOn(storage, "replace")
+		.mockImplementationOnce(async (...args) => {
+			const result = await replace(...args);
+			writeFileSync(path, '{\n"missing":\n}');
+			return result;
+		});
+	try {
+		const view = await edit("p", "\x1b[B", "\r", ...selectBeta, "s", "\r");
+		expect(view).toContain("Saved · Project settings");
+		expect(view).toContain("Invalid project settings JSON");
+		expect(view.replaceAll("\n", "")).toContain(`${path}:3`);
+	} finally {
+		save.mockRestore();
+		rmSync(path, { force: true });
+	}
+});
+
+test("a short panel prioritizes the launch refusal above a copy warning", async () => {
+	const { storage } = await import("../src/infrastructure/index.js");
+	const remember = vi.spyOn(storage, "remember").mockResolvedValue(false);
+	const path = join(cwd, ".pi/agent-models.json");
+	writeFileSync(
+		path,
+		JSON.stringify({ version: 1, ...input.assignments.project }),
+	);
+	try {
+		const { role: _, ...list } = input;
+		for (const request of [input, list]) {
+			const screen = (await wire().menu(request, "en")).component(
+				vi.fn(),
+				vi.fn(),
+				() => 4,
+			);
+			const view = screen.render(38).join("");
+			expect(view).toContain("Launch not verified");
+			expect(view).toContain("Esc");
+		}
+	} finally {
+		remember.mockRestore();
+		rmSync(path);
+	}
+});
+
+test("scope switch reports a missing catalog role instead of a child check failure", async () => {
+	const { app } = editing();
+	const path = join(cwd, ".pi/agents/moved.md");
+	writeFileSync(path, "---\nname: architect\ndescription: example\n---");
+	try {
+		const screen = (
+			await app.menu(
+				{
+					protocolVersion: 1,
+					discovery: true,
+					cwd,
+					role: "architect",
+					user: "demo",
+					session: "sample",
+					assignments: {},
+				},
+				"en",
+			)
+		).component(vi.fn(), vi.fn());
+		await screen.handleInput("\r");
+		rmSync(path);
+		for (const key of ["p", "\x1b[B", "\r"]) await screen.handleInput(key);
+		const shown = screen.render(100).join("\n");
+		expect(shown).toContain("Unknown launch name");
+		expect(shown).not.toContain("Verify the child");
+	} finally {
+		rmSync(path, { force: true });
+	}
+});
+
+test("a roomy narrow list wraps the entire project path and error line", async () => {
+	const { app } = editing();
+	const path = join(cwd, ".pi/agent-models.json");
+	writeFileSync(path, '{\n"missing":\n}');
+	try {
+		const { role: _, ...list } = input;
+		const screen = (await app.menu(list, "en")).component(
+			vi.fn(),
+			vi.fn(),
+			() => 30,
+		);
+		expect(screen.render(38).join("")).toContain(`${path}:3`);
+	} finally {
+		rmSync(path);
+	}
+});
+
+test("short panels retain project file diagnostics for an independent personal selection", async () => {
+	const { app, file } = editing();
+	writeFileSync(
+		file,
+		JSON.stringify({ ...emptyPersonal, roles: { architect: pair } }),
+	);
+	const path = join(cwd, ".pi/agent-models.json");
+	writeFileSync(path, '{\n"missing":\n}');
+	try {
+		const { role: _, ...list } = input;
+		for (const request of [input, list]) {
+			const screen = (await app.menu(request, "en")).component(
+				vi.fn(),
+				vi.fn(),
+				() => 6,
+			);
+			const shown = screen.render(38).join("");
+			expect(shown).toContain("Invalid project settings JSON");
+			expect(shown).toContain(`${path}:3`);
+			expect(shown).toContain("Esc");
+		}
+	} finally {
+		rmSync(path);
+	}
+});
+
+test.each([false, true])(
+	"shared scope in the same card (group=%s): keep or explicitly discard, review and confirm",
+	async (group) => {
+		const { card, file } = editing();
+		const path = join(cwd, ".pi/agent-models.json");
+		const edit = await card(input, group);
+		const down = "\x1b[B",
+			enter = "\r",
+			esc = "\x1b";
+		try {
+			await edit(...selectBeta);
+			for (const stay of [esc, enter]) {
+				const confirm = await edit("p", down, enter);
+				expect(confirm).toContain("My settings");
+				expect(confirm).toContain("Project settings");
+				expect(confirm).toContain("› Keep editing");
+				expect(await edit(stay)).toContain("After saving\nModel: demo/beta");
+			}
+			const switched = await edit("p", down, enter, down, enter);
+			expect(switched).toContain(group ? "Group: strong" : "Agent: architect");
+			expect(switched).toContain("After saving\nModel: demo/alpha");
+			expect(switched).toContain("Save disabled");
+			const review = await edit(...selectBeta, "s");
+			expect(review).toContain("Git may show this file as changed.");
+			expect(review).toContain(path);
+			expect(review).toContain("after publication");
+			await edit(esc);
+			expect(existsSync(path)).toBe(false);
+			expect(await edit("s", enter)).toContain("Saved · Project settings");
+			expect(
+				JSON.parse(readFileSync(path, "utf8"))[group ? "groups" : "roles"][
+					group ? "strong" : "architect"
+				].model,
+			).toBe("demo/beta");
+			expect(existsSync(file)).toBe(false);
+		} finally {
+			rmSync(path, { force: true });
+		}
+	},
+);
+
+test("shared conflicts and permission failures retain the card, assignment and forecast; an unreadable source never seeds from input or copy", async () => {
+	const { card, app, file, profile } = editing();
+	const path = join(cwd, ".pi/agent-models.json");
+	const copy = join(
+		profile,
+		"agent-models/shared",
+		`${createHash("sha256").update(cwd).digest("hex")}.json`,
+	);
+	const source = JSON.stringify({ version: 1, ...input.assignments.project });
+	const down = "\x1b[B",
+		enter = "\r",
+		shared = ["p", down, enter];
+	try {
+		writeFileSync(path, source);
+		const a = await card(),
+			b = await card();
+		await a(...shared, ...selectBeta);
+		await b(...shared, "m", enter);
+		chmodSync(path, 0o400);
+		const refusal = await a("s", enter);
+		expect(refusal).toContain("No write access");
+		expect(refusal).toContain("Project settings");
+		expect(refusal).toContain("After saving\nModel: demo/beta");
+		chmodSync(path, 0o600);
+		expect(readFileSync(path, "utf8")).toBe(source);
+		const incoming = JSON.stringify({
+			version: 1,
+			...input.assignments.project,
+			roles: { architect: { thinking: "off" } },
+		});
+		writeFileSync(path, incoming);
+		expect(await a("s", enter)).toContain("Saved · Project settings");
+		expect(await b("s", enter)).toContain("Conflicting edit");
+		const current = readFileSync(path, "utf8");
+		expect(JSON.parse(current).roles.architect).toEqual({
+			model: "demo/beta",
+			thinking: "off",
+		});
+		expect(readFileSync(copy, "utf8")).toBe(current);
+		await a("r");
+		writeFileSync(path, '{\n"missing":\n}');
+		const broken = await a("s", enter);
+		expect(broken).toContain("Invalid project settings JSON");
+		expect(broken.replaceAll("\n", "")).toContain(`${path}:3`);
+		expect(await (await card())(...shared)).toContain(
+			"Invalid project settings JSON",
+		);
+		expect(readFileSync(copy, "utf8")).toBe(current);
+		rmSync(path);
+		symlinkSync(copy, path);
+		expect(await app.api.resolveLaunch(input)).toMatchObject({
+			kind: "denied",
+			reason: "Cannot read project settings",
+		});
+		expect(
+			await app.api.resolveLaunch({
+				...input,
+				assignments: { personal: { roles: { architect: pair } } },
+			}),
+		).toMatchObject({
+			kind: "allowed",
+			model: { scope: "personal" },
+			thinking: { scope: "personal" },
+		});
+		expect(existsSync(file)).toBe(false);
+		rmSync(path);
+		writeFileSync(path, source);
+		chmodSync(copy, 0o400);
+		const screen = (await app.menu(input, "en")).component(vi.fn(), vi.fn());
+		expect(screen.render(100).join("\n")).toContain(
+			"Cannot update the local copy",
+		);
+		expect(await app.api.resolveLaunch(input)).toMatchObject({
+			kind: "allowed",
+			...fields,
+		});
+		expect(readFileSync(copy, "utf8")).toBe(current);
+		expect(await a("s", enter)).toContain("Conflicting edit");
+	} finally {
+		rmSync(path, { force: true });
+	}
+});
+
+test("project to personal: cancel scope selection or stay, then explicitly discard without transferring the group draft", async () => {
+	const { card, file } = editing();
+	const edit = await card(input, true);
+	const enter = "\r",
+		up = "\x1b[A",
+		down = "\x1b[B",
+		esc = "\x1b";
+	await edit("p", down, enter, ...selectBeta);
+	expect(await edit("p")).toContain("› ✓ Project settings");
+	expect(await edit(esc)).toContain("After saving\nModel: demo/beta");
+	expect(await edit("p", enter)).toContain("Project settings");
+	expect(await edit("p", up, enter)).toContain(
+		"Project settings\n→ My settings",
+	);
+	expect(await edit(enter)).toContain("After saving\nModel: demo/beta");
+	expect(await edit("p", up, enter, down, enter)).toContain(
+		"After saving\nModel: demo/alpha",
+	);
+	expect(await edit()).toContain("My settings");
+	expect(existsSync(file)).toBe(false);
+	expect(existsSync(join(cwd, ".pi/agent-models.json"))).toBe(false);
 });

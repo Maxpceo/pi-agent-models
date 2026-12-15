@@ -1,5 +1,10 @@
 import { lstat } from "node:fs/promises";
-import { isAbsolute, relative, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
+import type { Project } from "../application/index.js";
+
+export function sharedFile({ sharedRoot }: Pick<Project, "sharedRoot">) {
+	return join(sharedRoot, ".pi/agent-models.json");
+}
 
 export function within(root: string, path: string) {
 	const diff = relative(root, path);

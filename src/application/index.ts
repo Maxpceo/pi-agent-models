@@ -5,7 +5,8 @@ import {
 	buildCatalog,
 	type CatalogEntry,
 	type Field,
-	type Personal,
+	type Layer,
+	modelRestriction,
 	type Rules,
 	reconcile,
 	type Selection,
@@ -97,24 +98,33 @@ export type Group = {
 	header: Description | null;
 	roles: { role: string; current: Description }[];
 };
+type FileNotice = {
+	code: (typeof sharedErrors)[LayerError] | "copyFailed";
+	address: string;
+};
+export type EditScope = "personal" | "project";
 export type List = Version & {
 	kind: "list";
+	fileNotice?: FileNotice;
 	groups: Group[];
 	malformed: string[];
 	conflicts: string[];
 };
 type OpenResult = Editor | (Denied & { affected?: string[] });
 type SaveResult = SaveStatus | Editor | Denied;
-type PersonalError =
-	| "changed"
-	| "unreadablePersonal"
-	| "invalidPersonal"
-	| "personalVersion"
-	| "personalType";
+type LayerError = "changed" | "invalidJson" | "unreadable" | "version" | "type";
+type PersonalError = (typeof personalErrors)[LayerError];
 type Read =
-	{ raw: string; document: unknown } | { error: PersonalError } | null;
+	| { raw: string; document: unknown }
+	| { error: "changed" | "invalidJson" | "unreadable"; line?: number }
+	| null;
 export type Storage = {
+	sharedFile: (project: Project) => string;
 	read: (file: string) => Promise<Read>;
+	remember: (
+		project: Project,
+		raw: string,
+	) => Promise<boolean | "changed" | "unreadable">;
 	lock: <T>(
 		project: Project,
 		run: () => Promise<T>,
@@ -122,36 +132,64 @@ export type Storage = {
 	replace: (
 		project: Project,
 		previous: string | null,
-		next: Required<Personal>,
-	) => Promise<"saved" | "changed" | "permission" | "backupFailed">;
+		next: Required<Layer>,
+		scope?: EditScope,
+	) => Promise<
+		| "saved"
+		| "changed"
+		| "permission"
+		| "backupFailed"
+		| "unsafeLocation"
+		| "stageFailed"
+		| "renameFailed"
+	>;
 };
 export type Models = () => Promise<string[]>;
 type Subject = { role: string } | { group: string };
 type Edit = { member?: string; field?: Field; value?: string };
 type SaveStatus =
-	| "saved"
+	| Awaited<ReturnType<Storage["replace"]>>
 	| "conflict"
 	| "writeFailed"
 	| "locked"
-	| "unsafeLocation"
-	| "permission"
-	| "backupFailed"
 	| PersonalError;
 export type Editor = {
+	scope: EditScope;
+	destination: string;
+	changed: boolean;
+	assignment: Partial<Record<Field, string>>;
+	importsProject: boolean;
+	fileNotice?: FileNotice;
 	name: string;
 	group: string | null;
 	current: Description;
 	proposed: Description;
-	members: { role: string; proposed: Description }[];
+	assignmentIssue?: Pick<Description, "reason" | "fix">;
+	members: {
+		role: string;
+		proposed: Description;
+		projectOverride?: {
+			before: Partial<Record<Field, string>>;
+			after: Partial<Record<Field, string>>;
+		};
+	}[];
 	models: string[];
 	levels: string[];
 	canSave: boolean;
 	edit: (edit: Edit) => Promise<Editor>;
-	save: () => Promise<SaveResult>;
+	save: (options?: { describeSharedChange: boolean }) => Promise<SaveResult>;
 };
-type Selected = { response: Preview | Denied; group: string | null };
+type Selected = {
+	response: Preview | Denied;
+	group: string | null;
+	fileNotice?: FileNotice;
+};
 export type Operations = {
-	open?: (input: ListInput, subject: Subject) => Promise<OpenResult>;
+	open?: (
+		input: ListInput,
+		subject: Subject,
+		scope?: EditScope,
+	) => Promise<OpenResult>;
 	list: (input: unknown) => Promise<List | Denied>;
 	selected: (input: unknown) => Promise<Selected>;
 	preview: (input: unknown) => Promise<Preview | Denied>;
@@ -244,7 +282,8 @@ function valid<M extends Mode>(o: unknown, mode: M): o is Request<M> {
 }
 type Snapshot = ReturnType<typeof buildCatalog> & {
 	location: Project | null;
-	previous: string | null;
+	previous: Record<EditScope, string | null>;
+	fileNotice?: FileNotice | undefined;
 	personalError: PersonalError | null;
 	context: Omit<Context, "role">;
 	verification: ProjectError | { profile: string; rules: Rules };
@@ -255,6 +294,18 @@ export const rulePath = ".pi/agent-models.rules.json";
 const restoreModel =
 	"Restore access and retry or explicitly choose another model.";
 export const errors = {
+	sharedChanged: ["Project settings changed during read", "Retry: "],
+	unreadableShared: ["Cannot read project settings", "Check file access: "],
+	invalidShared: ["Invalid project settings JSON", "Repair JSON: "],
+	sharedVersion: ["Unsupported project settings version", "Check version: "],
+	sharedType: [
+		"Invalid project assignment or file structure",
+		"Check role and group assignments: ",
+	],
+	copyFailed: [
+		"Cannot update the local project copy",
+		"Check profile access. Source: ",
+	],
 	changed: [
 		"Personal settings changed during read",
 		"Retry with a stable personal file.",
@@ -364,9 +415,9 @@ function bound(proof: Proof, target: Target, actions: Actions) {
 		proof.supported.every(level)
 	);
 }
-function validPersonal(data: unknown): data is Personal {
+function validLayer(data: unknown): data is Layer {
 	if (!assignments({ personal: data })) return false;
-	for (const map of Object.values(data as Personal))
+	for (const map of Object.values(data as Layer))
 		for (const { model, thinking } of Object.values(map)) {
 			if (model !== undefined && model !== "pi" && !modelId(model))
 				return false;
@@ -375,7 +426,11 @@ function validPersonal(data: unknown): data is Personal {
 		}
 	return true;
 }
-function loadPersonal(read: Read, options: Assignments): PersonalError | null {
+function loadLayer(
+	read: Read,
+	options: Assignments,
+	scope: EditScope,
+): LayerError | null {
 	if (read === null) return null;
 	if ("error" in read) return read.error;
 	const doc = read.document;
@@ -385,12 +440,34 @@ function loadPersonal(read: Read, options: Assignments): PersonalError | null {
 		!record(doc.roles) ||
 		!record(doc.groups)
 	)
-		return "personalType";
-	if (doc.version !== 1) return "personalVersion";
+		return "type";
+	if (doc.version !== 1) return "version";
 	const data = { roles: doc.roles, groups: doc.groups };
-	if (!validPersonal(data)) return "personalType";
-	options.personal = data;
+	if (!validLayer(data)) return "type";
+	options[scope] = data;
 	return null;
+}
+const personalErrors = {
+	changed: "changed",
+	invalidJson: "invalidPersonal",
+	unreadable: "unreadablePersonal",
+	type: "personalType",
+	version: "personalVersion",
+} as const;
+const sharedErrors = {
+	changed: "sharedChanged",
+	invalidJson: "invalidShared",
+	unreadable: "unreadableShared",
+	type: "sharedType",
+	version: "sharedVersion",
+} as const;
+function diagnostic(issue: keyof typeof errors | FileNotice) {
+	const [reason, fix] = errors[typeof issue === "string" ? issue : issue.code];
+	return { reason, fix: typeof issue === "string" ? fix : fix + issue.address };
+}
+function sourceError(snapshot: Snapshot) {
+	const notice = snapshot.fileNotice;
+	return notice?.code === "copyFailed" ? undefined : notice;
 }
 export function createOperations(
 	packageVersion: string,
@@ -416,8 +493,7 @@ export function createOperations(
 			...knownFields(data),
 			kind: "denied",
 			role: record(data) && text(data.role) ? data.role : null,
-			reason: errors[code][0],
-			fix: errors[code][1],
+			...diagnostic(code),
 		});
 		if (!valid(data, mode)) return deny("invalid");
 		const { cwd, user, session, role, catalog } = data;
@@ -454,19 +530,48 @@ export function createOperations(
 		if (role && !membership.members.has(role))
 			return deny("discovery" in data ? "unknown" : "invalid");
 		const location = "error" in found ? null : found;
-		const read =
-			location && storage ? await storage.read(location.personalFile) : null;
-		const personalError = loadPersonal(read, assignments);
-		if (personalError) {
-			delete assignments.personal;
-			delete assignments.project;
+		const previous: Snapshot["previous"] = { personal: null, project: null };
+		let personalError: PersonalError | null = null;
+		let fileNotice: FileNotice | undefined;
+		if (location && storage) {
+			const path = storage.sharedFile(location);
+			const [mine, shared] = await Promise.all([
+				storage.read(location.personalFile),
+				storage.read(path),
+			]);
+			const mineIssue = loadLayer(mine, assignments, "personal");
+			if (mineIssue) personalError = personalErrors[mineIssue];
+			if (mine && "raw" in mine) previous.personal = mine.raw;
+			const issue = loadLayer(shared, assignments, "project");
+			if (issue) {
+				delete assignments.project;
+				const line = shared && "error" in shared ? shared.line : undefined;
+				fileNotice = {
+					code: sharedErrors[issue],
+					address: line ? `${path}:${line}` : path,
+				};
+			} else if (shared && "raw" in shared) {
+				previous.project = shared.raw;
+				const copy = await storage
+					.remember(location, shared.raw)
+					.catch(() => "unreadable" as const);
+				if (typeof copy === "string") {
+					delete assignments.project;
+					fileNotice = { code: sharedErrors[copy], address: path };
+				} else if (!copy) fileNotice = { code: "copyFailed", address: path };
+			}
+			if (personalError) {
+				delete assignments.personal;
+				delete assignments.project;
+			}
 		}
 		return run(
 			{
 				...membership,
 				location,
 				personalError,
-				previous: read && "raw" in read ? read.raw : null,
+				previous,
+				...(fileNotice ? { fileNotice } : {}),
 				verification:
 					"error" in found
 						? found
@@ -497,6 +602,9 @@ export function createOperations(
 		const { model, thinking } = fields;
 		if (snapshot.personalError && blockedByPersonal(fields))
 			return deny(snapshot.personalError);
+		const problemFile = sourceError(snapshot);
+		if (problemFile && (!model.scope || !thinking.scope))
+			return { ...fields, ...diagnostic(problemFile) };
 		if (model.value !== null && !modelId(model.value))
 			return deny("invalidModel");
 		if (thinking.value !== null && !level(thinking.value))
@@ -553,6 +661,7 @@ export function createOperations(
 				const group = snapshot.members.get(role) ?? null;
 				return {
 					group,
+					...(snapshot.fileNotice ? { fileNotice: snapshot.fileNotice } : {}),
 					response: {
 						...version,
 						kind: "preview",
@@ -565,7 +674,7 @@ export function createOperations(
 						),
 						proposed: input.draft
 							? await describe(
-									{ ...snapshot, personalError: null },
+									{ ...snapshot, personalError: null, fileNotice: undefined },
 									role,
 									input.draft,
 									group,
@@ -582,6 +691,7 @@ export function createOperations(
 		subject: Subject,
 		store: Storage,
 		choices: Models,
+		scope: EditScope = "personal",
 	) {
 		const input = structuredClone(raw);
 		const role = "role" in subject ? subject.role : null;
@@ -592,13 +702,12 @@ export function createOperations(
 			);
 		return prepare(input, "list", async (initial): Promise<OpenResult> => {
 			const membership = affected(initial);
-			const refuse = (code: keyof typeof errors): Denied => ({
+			const refuse = (issue: keyof typeof errors | FileNotice): Denied => ({
 				...version,
 				kind: "denied",
 				role,
 				...select({}, role, null),
-				reason: errors[code][0],
-				fix: errors[code][1],
+				...diagnostic(issue),
 			});
 			if ("error" in initial.verification)
 				return refuse(initial.verification.error);
@@ -614,8 +723,10 @@ export function createOperations(
 						)
 						.map(([id]) => id),
 				};
-			if (!validPersonal(initial.assignments.personal ?? {}))
-				return refuse("personalType");
+			const issue = sourceError(initial);
+			if (scope === "project" && issue) return refuse(issue);
+			const invalid = scope === "personal" ? "personalType" : "sharedType";
+			if (!validLayer(initial.assignments[scope] ?? {})) return refuse(invalid);
 			const group = role === null ? name : (initial.members.get(role) ?? null);
 			let ids: string[];
 			try {
@@ -624,26 +735,29 @@ export function createOperations(
 				return refuse("failed");
 			}
 			async function commit(
-				base: Personal,
-				draft: Personal,
+				base: Layer,
+				draft: Layer,
+				describeSharedChange: boolean,
 			): Promise<SaveResult> {
 				return prepare(input, "list", async (fresh): Promise<SaveResult> => {
 					if ("error" in fresh.verification)
 						return refuse(fresh.verification.error);
 					if (
 						fresh.location?.personalFile !== project.personalFile ||
+						fresh.location.sharedRoot !== project.sharedRoot ||
+						fresh.location.taskRoot !== project.taskRoot ||
 						affected(fresh).length !== membership.length ||
 						membership.some(([id, group]) => fresh.members.get(id) !== group)
 					)
 						return "conflict";
 					if (fresh.personalError) return fresh.personalError;
-					const merged = reconcile(
-						base,
-						fresh.assignments.personal ?? {},
-						draft,
-					);
+					const issue = sourceError(fresh);
+					if (issue?.code === "sharedChanged")
+						return describeSharedChange ? refuse(issue) : "changed";
+					if (scope === "project" && issue) return refuse(issue);
+					const merged = reconcile(base, fresh.assignments[scope] ?? {}, draft);
 					if (!merged) return "conflict";
-					if (!validPersonal(merged)) return "personalType";
+					if (!validLayer(merged)) return refuse(invalid);
 					const checked = await forecast(fresh, merged);
 					const transient = [
 						"failed",
@@ -660,6 +774,8 @@ export function createOperations(
 						...checked.members,
 					]) {
 						if (!row.proposed.reason) continue;
+						if (issue && row.proposed.reason === errors[issue.code][0])
+							return refuse(issue);
 						const code = transient.find(
 							(code) => errors[code][0] === row.proposed.reason,
 						);
@@ -667,17 +783,19 @@ export function createOperations(
 						retry ??= { ...refuse(code), ...row.proposed, role: row.role };
 					}
 					if (retry) return retry;
+					if (checked.assignmentIssue) return checked;
 					// A lost acknowledgement must not rotate the backup on retry.
-					if (!checked.canSave && fresh.previous !== null) return "saved";
-					return store.replace(project, fresh.previous, merged);
+					if (!checked.changed && fresh.previous[scope] !== null)
+						return "saved";
+					return store.replace(project, fresh.previous[scope], merged, scope);
 				});
 			}
 			async function forecast(
 				snapshot: Snapshot,
-				draft: Personal,
+				draft: Layer,
 			): Promise<Editor> {
-				const base = snapshot.assignments.personal ?? {};
-				const options = { ...snapshot.assignments, personal: draft };
+				const base = snapshot.assignments[scope] ?? {};
+				const options = { ...snapshot.assignments, [scope]: draft };
 				const levels: string[] = [];
 				const current = await describe(
 					snapshot,
@@ -701,18 +819,52 @@ export function createOperations(
 								membership.map(async ([id]) => ({
 									role: id,
 									proposed: await describe(snapshot, id, options, group),
+									...(scope === "project" &&
+									(base.roles?.[id] || draft.roles?.[id])
+										? {
+												projectOverride: {
+													before: { ...base.roles?.[id] },
+													after: { ...draft.roles?.[id] },
+												},
+											}
+										: {}),
 								})),
 							)
 						: [];
+				const kind = role === null ? "groups" : "roles";
+				const assignment = { ...draft[kind]?.[name] };
+				// Check newly assigned IDs even when the author's effective pair is personal.
+				const restriction =
+					scope === "project" &&
+					assignment.model &&
+					assignment.model !== "pi" &&
+					assignment.model !== base[kind]?.[name]?.model &&
+					!("error" in snapshot.verification)
+						? modelRestriction(assignment.model, snapshot.verification.rules)
+						: null;
 				const valid =
+					!restriction &&
 					!proposed.reason &&
 					members.every((m) => !m.proposed.reason) &&
-					validPersonal(draft);
+					validLayer(draft);
 				const changed =
 					JSON.stringify(reconcile(base, base, draft)) !==
 					JSON.stringify(reconcile(base, base, base));
 				return {
 					name,
+					scope,
+					changed,
+					destination:
+						scope === "project"
+							? store.sharedFile(project)
+							: project.personalFile,
+					assignment,
+					importsProject:
+						scope === "project" &&
+						snapshot.previous.project === null &&
+						Object.values(base).some((map) => Object.keys(map).length > 0),
+					...(restriction ? { assignmentIssue: diagnostic(restriction) } : {}),
+					...(snapshot.fileNotice ? { fileNotice: snapshot.fileNotice } : {}),
 					group,
 					current,
 					proposed,
@@ -737,12 +889,16 @@ export function createOperations(
 						if (!field || !Object.keys(pair).length) delete map[id];
 						return forecast(snapshot, { ...draft, [kind]: map });
 					},
-					async save() {
+					async save(options) {
 						if (!valid || !changed) return "changed";
 						try {
 							return await store.lock(project, async () => {
-								for (let attempts = 0; attempts < 3; attempts++) {
-									const outcome = await commit(base, draft);
+								for (let remaining = 3; remaining > 0; remaining--) {
+									const outcome = await commit(
+										base,
+										draft,
+										remaining === 1 && options?.describeSharedChange === true,
+									);
 									if (outcome !== "changed") return outcome;
 								}
 								return "changed";
@@ -753,15 +909,15 @@ export function createOperations(
 					},
 				};
 			}
-			return forecast(initial, initial.assignments.personal ?? {});
+			return forecast(initial, initial.assignments[scope] ?? {});
 		});
 	}
 	return {
 		selected,
 		...(storage && models
 			? {
-					open: (raw: ListInput, subject: Subject) =>
-						open(raw, subject, storage, models),
+					open: (raw: ListInput, subject: Subject, scope?: EditScope) =>
+						open(raw, subject, storage, models, scope),
 				}
 			: {}),
 		async preview(raw) {
@@ -808,6 +964,7 @@ export function createOperations(
 				return {
 					...version,
 					kind: "list",
+					...(snapshot.fileNotice ? { fileNotice: snapshot.fileNotice } : {}),
 					groups,
 					malformed,
 					conflicts: [...conflicts],

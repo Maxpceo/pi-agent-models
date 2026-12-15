@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Edit shared role and group assignments from any linked worktree. The menu
+  previews the main checkout path and asks for confirmation. Both protocol 1
+  inputs reread the same strict v1 file, refresh a private validated copy and
+  refuse dependent launches on read errors. No automatic recovery or Git
+  writes. See [format, marker migration and rollback](README.md#shared-project-settings).
+
 - Edit and reset personal role and group assignments in the offline menu.
   Preview and launch now read the project file in the Pi profile for both
   protocol 1 inputs. Only absence uses supplied personal assignments; the
