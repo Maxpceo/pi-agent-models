@@ -7,6 +7,19 @@ In particular, do not assume users start Pi at the project root. When
 checking project discovery, test launches from both the root and a
 subdirectory. A local workaround is not a reason to narrow support.
 
+## Follow the BMad protocol
+
+Follow the installed BMad workflow for the task. Use its instructions and
+the recorded project state to determine the next step, including when
+resuming work or handing it off to another session. Do not skip required
+steps or present your own procedure as a BMad requirement.
+
+Before introducing an extra step or departing from the workflow, explain
+which BMad step applies, why the standard process cannot achieve the goal,
+and what you propose instead. Wait for the user's explicit approval of
+that specific proposal before acting on it. If the standard process can
+continue, follow it without the proposed change.
+
 ## Subagents in BMad workflows
 
 When the user requests a BMad workflow, you are authorized to use
