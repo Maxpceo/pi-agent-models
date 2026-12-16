@@ -1,6 +1,7 @@
-"""Exercise the visible narrow Pi terminal and two live sessions, never a prompt."""
+"""Exercise the visible Pi terminal and two live sessions, never a prompt."""
 import copy
 import hashlib
+from functools import lru_cache
 import fcntl
 import json
 import os
@@ -17,10 +18,12 @@ from pathlib import Path
 
 
 home = Path.home()
-extension, launcher, *flags = sys.argv[1:]
+width, extension, launcher, *flags = sys.argv[1:]
 pi = ['node', os.environ['PI_BIN']]
 request = json.loads((home / 'request.json').read_text())
-rows, cols = 30, 38
+rows, cols = 30, int(width)
+wide = cols == 83
+rule = "─" * cols
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
 
@@ -30,7 +33,13 @@ def starts():
 
 
 # Interpret Pi's cursor movements and erases, not historical scrollback or events.
-def screen(raw):
+def screen(raw, indent=False):
+    lines = frame(bytes(raw))
+    return lines if indent else [line.lstrip() for line in lines]
+
+
+@lru_cache(maxsize=2)
+def frame(raw):
     grid = [[' '] * cols for _ in range(rows)]
     y = x = 0
     data = re.sub(r'\x1b\].*?(?:\x07|\x1b\\)', '', raw.decode('utf8', 'ignore'), flags=re.S)
@@ -58,7 +67,7 @@ def screen(raw):
         elif ch >= ' ' and x < cols:
             grid[y][x] = ch
             x += 1
-    return [''.join(row).strip() for row in grid]
+    return [''.join(row).rstrip() for row in grid]
 
 
 def wait_for(predicate, label, fd=master, output=None):
@@ -67,6 +76,9 @@ def wait_for(predicate, label, fd=master, output=None):
     while time.monotonic() < end:
         if select.select([fd], [], [], .05)[0]:
             output.extend(os.read(fd, 65536))
+            # A single redraw can span several PTY reads, even inside an escape sequence.
+            while select.select([fd], [], [], .005)[0] and time.monotonic() < end:
+                output.extend(os.read(fd, 65536))
         if predicate(): return
     raise RuntimeError('Terminal did not show ' + label)
 
@@ -77,11 +89,38 @@ def command(name, fd=master):
     os.write(fd, b'\r')
 
 
-def visible(expected):
+def visible(expected, indent=False):
     def contains():
-        lines = screen(terminal)
+        lines = screen(terminal, indent)
         return any(lines[i:i+len(expected)] == expected for i in range(len(lines)))
     wait_for(contains, expected[0])
+
+
+def has_row(output, name):
+    return any(line.startswith(name.ljust(21)) if wide else line == name for line in screen(output, True))
+
+
+def title_bar(ru):
+    title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
+    button = ('⚙ Tab Настройки ▾' if wide else 'Tab ⚙ ▾') if ru else '⚙ Tab Settings ▾'
+    return title.ljust(cols-len(button)) + button
+
+
+def search_bar(ru, query):
+    clear = 'Ctrl+U Очистить' if ru else 'Ctrl+U Clear'
+    return (('Поиск: ' if ru else 'Search: ') + query).ljust(cols-len(clear)) + clear
+
+
+def field(label, source):
+    return [label.ljust(cols-len(source))+source] if wide else [label, source]
+
+
+def record(name, model, thinking, model_source, thinking_source):
+    if wide:
+        return [name.ljust(21) + model.ljust(32) + thinking,
+                ' '*21 + model_source.ljust(32) + thinking_source]
+    return [name, model.ljust(20) + 'Thinking: ' + thinking,
+            model_source.ljust(20) + thinking_source]
 
 
 language_file = home / 'profile' / 'agent-models' / 'settings.json'
@@ -100,7 +139,7 @@ def verify_menu():
     for language in ('ru', 'en'):
         set_language(language)
         ru = language == 'ru'
-        title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
+        title = title_bar(ru)
         role = 'Роль' if ru else 'Role'
         project = 'Проект' if ru else 'Project'
         personal = 'Мои настройки' if ru else 'Personal'
@@ -117,7 +156,7 @@ def verify_menu():
             view = {'request': {**request, 'assignments': assignments}}
             (home / 'view.json').write_text(json.dumps(view))
             command('agent-models')
-            expected = [title, '› architect', label+': '+value, owner, 'Thinking: high', role_source]
+            expected = [title, '› architect', *field(label+': '+value, owner), *field('Thinking: high', role_source)]
             visible(expected)
             os.write(master, b'\r')
             visible([('Агент' if ru else 'Agent') + ': architect'])
@@ -130,12 +169,12 @@ def verify_menu():
         rules.write_text(policy)
         (home / 'view.json').write_text(json.dumps({'request':request}))
         command('agent-models')
-        blocked = [label+': demo/alpha', project + (' · Группа: strong' if ru else ' · Group: strong'),
-                   'Thinking: high', role_source, 'Модель запрещена' if ru else 'Model denied',
+        blocked = [*field(label+': demo/alpha', project + (' · Группа: strong' if ru else ' · Group: strong')),
+                   *field('Thinking: high', role_source), 'Модель запрещена' if ru else 'Model denied',
                    '.pi/agent-models.rules.json', 'Выберите разрешённую модель.' if ru else 'Choose an allowed model.']
         visible([title, '› architect', *blocked])
         os.write(master, b'\r')
-        visible([('Агент' if ru else 'Agent') + ': architect', *blocked, 'Esc Назад' if ru else 'Esc Back'])
+        visible([('Агент' if ru else 'Agent') + ': architect', *blocked, rule, 'Esc Назад' if ru else 'Esc Back'])
         os.write(master, b'\x1b')
         visible([title, '› architect', *blocked])
         os.write(master, b'\x1b')
@@ -165,7 +204,7 @@ def verify_catalog():
     for language in ('ru', 'en'):
         set_language(language)
         ru = language == 'ru'
-        title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
+        title = title_bar(ru)
         label = 'Модель' if ru else 'Model'
         scope = 'Проект' if ru else 'Project'
         group = scope + (' · Группа: strong' if ru else ' · Group: strong')
@@ -183,24 +222,30 @@ def verify_catalog():
         expected = {p:p.read_bytes() for p in directory.iterdir()}
         command('agent-models')
         visible(['Ошибка описания: broken.md' if ru else 'Invalid description: broken.md'])
-        header = [label+': demo/alpha', group, 'Thinking: low', group, warning]
-        visible(['strong · 2', *header, '› architect', label+': demo/alpha', group, 'Thinking: high ◆', role, warning])
+        origin = group if wide else scope + ' · strong'
+        def heading(count):
+            return [*record('▾ strong · '+count, 'demo/alpha', 'low', origin, origin), warning]
+        if wide:
+            visible([('Агент' if ru else 'Agent').ljust(21)+label.ljust(32)+'Thinking', *heading('2')], True)
+        visible([*heading('2'), *record('  › architect', 'demo/alpha', 'high ◆', origin, role), warning,
+                 *record('    code-review', 'demo/beta ◆', 'low', role, role), warning, rule], True)
         key(b'zzz')
         visible(['Нет совпадений' if ru else 'No matches', dismiss])
         key(b'\x15')
-        visible(['strong · 2', *header])
+        visible(heading('2'), True)
         key(b'rev co')
-        filtered = ['strong · 1 / 2', *header, '› code-review', label+': demo/beta ◆', role, 'Thinking: low', role, warning]
-        visible(filtered)
+        filtered = [*heading('1 / 2'), *record('  › code-review', 'demo/beta ◆', 'low', role, role), warning]
+        visible([title, search_bar(ru, 'rev co')])
+        visible(filtered, True)
         assert not any('architect' in line for line in screen(terminal))
         key(b'\r')
-        visible([('Агент' if ru else 'Agent') + ': code-review', label+': demo/beta', role, 'Thinking: low', role, warning,
+        visible([('Агент' if ru else 'Agent') + ': code-review', *field(label+': demo/beta', role), *field('Thinking: low', role), warning,
                  'Проверьте модель и Thinking агента.' if ru else 'Verify the child model and Thinking.',
-                 'Esc Назад' if ru else 'Esc Back'])
+                 rule, 'Esc Назад' if ru else 'Esc Back'])
         key(b'\x1b')
-        visible(filtered)
+        visible(filtered, True)
         key(b'\x15')
-        visible(['strong · 2', *header])
+        visible(heading('2'), True)
         close()
         assert {p:p.read_bytes() for p in directory.iterdir()} == expected
         for path in expected: path.unlink()
@@ -233,14 +278,14 @@ def verify_long_write_errors():
     for language in ('ru', 'en'):
         set_language(language)
         ru = language == 'ru'
-        title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
+        title = title_bar(ru)
         mine = 'Мои настройки' if ru else 'My settings'
         save = 's Сохранить изменения · Esc Отмена' if ru else 's Save changes · Esc Cancel'
         denied = 'Нет права записи' if ru else 'No write access'
         command('agent-models')
         visible([title])
         os.write(master, b'\r')
-        visible([mine])
+        visible([mine+' · p'])
         os.write(master, b'm')
         wait_for(lambda: '› '+model in ''.join(screen(terminal)), 'long model option')
         os.write(master, b'\r')
@@ -281,7 +326,7 @@ def verify_personal():
     for language, role in [('ru','architect'), ('en','code-reviewer')]:
         set_language(language)
         ru = language == 'ru'
-        title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
+        title = title_bar(ru)
         label = 'Модель' if ru else 'Model'
         mine = 'Мои настройки' if ru else 'My settings'
         save = 's Сохранить изменения · Esc Отмена' if ru else 's Save changes · Esc Cancel'
@@ -289,16 +334,28 @@ def verify_personal():
         view = {'request': {**data,'role':role},'edit':True}
         (home / 'view.json').write_text(json.dumps(view))
         command('agent-models')
-        visible([title,'› '+role,label+': demo/extended'])
+        group_source = 'Проект · Группа: strong' if ru else 'Project · Group: strong'
+        owner = 'Проект · Роль' if ru else group_source
+        visible([title,'› '+role,*field(label+': demo/extended', group_source), *field('Thinking: max', owner)])
         key(b'\r', ('Агент' if ru else 'Agent')+': '+role, 'Сейчас' if ru else 'Current')
-        visible([mine])
+        visible([mine+' · p'])
+        enter, esc, up, down = (b'\x1b[13u', b'\x1b[27u', b'\x1bOA', b'\x1bOB') if ru else (b'\r', b'\x1b', b'\x1b[A', b'\x1b[B')
+        empty = 'Не задано' if ru else 'Not set'
+        visible(['› '+label+': '+empty+' · m'])
+        key(down, '› Thinking: '+empty+' · t')
+        key(enter, '› off')
+        key(esc, '› Thinking: '+empty+' · t')
+        key(up, '› '+label+': '+empty+' · m')
+        key(enter, '› demo/alpha')
+        key(esc, '› '+label+': '+empty+' · m')
         choose(b'm',['demo/alpha'])
         key(b'\r','Несовместимый Thinking' if ru else 'Incompatible Thinking')
         visible(['Сохранение недоступно · Esc Отмена' if ru else 'Save disabled · Esc Cancel'])
-        visible([label+': demo/alpha'])
-        visible(['Thinking: max'])
+        visible(['› '+label+': demo/alpha · m'])
+        visible(field(label+': demo/alpha','Мои настройки · Роль' if ru else 'Personal · Role'))
+        visible(field('Thinking: max', owner))
         assert 'high' in ''.join(screen(terminal))
-        key(b's',mine)
+        key(b's',mine+' · p')
         assert (path.read_bytes() if path.exists() else None) == previous
         if ru:
             choose(b't',['off','minimal','low','medium','high'])
@@ -329,14 +386,28 @@ def verify_personal():
     del data['role']
     (home / 'view.json').write_text(json.dumps({'request':data,'edit':True}))
     command('agent-models')
-    visible(['strong · 2'])
-    key(b'arch','strong · 1 / 2')
-    key(b'\x1b[A','› strong · 1 / 2')
+    def focus(seq, name):
+        os.write(master, seq)
+        wait_for(lambda: any(line.startswith(name.ljust(21)+'demo/extended') if wide else line==name for line in screen(terminal)), name)
+    focus(b'', '▾ strong · 2')
+    project = 'Project · Group: strong' if wide else 'Project · strong'
+    visible([*record('▾ strong · 2', 'demo/extended', 'max', project, project),
+             *record('  › architect', 'demo/alpha ◆', 'high ◆', 'Personal · Role', 'Personal · Role'),
+             *record('    code-reviewer', 'demo/extended', 'max', 'Personal · Role', project)], True)
+    focus(b'arch', '▾ strong · 1 / 2')
+    focus(b'\x1b[A', '› ▾ strong · 1 / 2')
     key(b'\r','Group: strong','Current')
+    visible(['› Model: Not set · m'])
+    key(b'\x1b[B', '› Thinking: Not set · t')
+    key(b'\r','› off')
+    key(b'\x1b', '› Thinking: Not set · t')
     visible(['code-reviewer'])
+    key(b'u', '› Remove override · architect')
+    key(b'\x1b[B', '› Remove override · code-reviewer')
+    key(b'\x1b', 'Group: strong')
     choose(b'm',['demo/alpha'])
     key(b'\r','Incompatible Thinking')
-    key(b'\x1b','› strong · 1 / 2')
+    focus(b'\x1b', '› ▾ strong · 1 / 2')
     os.write(master,b'\x1b')
     wait_for(lambda: title not in screen(terminal),'closed group')
     assert path.read_bytes()==snapshot
@@ -356,7 +427,7 @@ def verify_shared():
     for language in ('ru', 'en'):
         set_language(language)
         ru = language == 'ru'
-        title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
+        title = title_bar(ru)
         mine = 'Мои настройки' if ru else 'My settings'
         shared = 'Общие настройки проекта' if ru else 'Project settings'
         audience = 'Все участники проекта' if ru else 'All project participants'
@@ -368,7 +439,7 @@ def verify_shared():
         (home / 'view.json').write_text(json.dumps(view))
         command('agent-models')
         visible([title, '› architect'])
-        key(b'\r' if ru else b'g', mine)
+        key(b'\r' if ru else b'g', mine+' · p')
         key(b'm', '› demo/alpha ✓' if ru else '› demo/alpha')
         key(b'\x1b[B', '› demo/beta')
         key(b'\r', 's Сохранить изменения · Esc Отмена' if ru else 's Save changes · Esc Cancel')
@@ -377,7 +448,7 @@ def verify_shared():
         key(b'\r', mine, '→ '+shared, 'Несохранённые правки будут потеряны.' if ru else 'Unsaved changes will be lost.')
         visible(['› Остаться и продолжить правку' if ru else '› Keep editing'])
         key(b'\x1b[B', '› Отменить правки и перейти' if ru else '› Discard changes and switch')
-        key(b'\r', shared, audience, git, publication)
+        key(b'\r', '› '+shared+' · p', audience, git, publication)
         key(b't', '› off')
         key(b'\r', 's Сохранить изменения · Esc Отмена' if ru else 's Save changes · Esc Cancel')
         key(b's', confirm)
@@ -409,7 +480,7 @@ def verify_conflicts():
         set_language(language)
         ru = language == 'ru'
         enter, esc, down = (b'\x1b[13u', b'\x1b[27u', b'\x1bOB') if ru else (b'\r', b'\x1b', b'\x1b[B')
-        title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
+        title = title_bar(ru)
         mine = 'Мои настройки' if ru else 'My settings'
         agent = 'Агент: architect · Модель' if ru else 'Agent: architect · Model'
         saved = '› Уже сохранено: Следовать Pi' if ru else '› Already saved: Follow Pi'
@@ -419,7 +490,7 @@ def verify_conflicts():
         (home / 'view.json').write_text(json.dumps(view))
         command('agent-models')
         visible([title, '› architect'])
-        key(enter, mine)
+        key(enter, mine+' · p')
         key(b'm', '› demo/alpha ✓' if ru else '› demo/alpha')
         if ru: key(down, '› demo/beta')
         key(enter, edit)
@@ -461,21 +532,27 @@ def verify_language(peer):
         visible([line])
     language_file.unlink()
     command('agent-models')
-    visible(['Agents · Next launch'])
-    key(b'\x1bOD', '› strong · 2')
-    key(b'rev', '› code-reviewer')
-    key(up, '› strong · 1 / 2')
+    def row(seq, name):
+        os.write(master, seq)
+        wait_for(lambda: has_row(terminal, name), name)
+    visible([title_bar(False)])
+    row(b'\x1bOD', '› ▸ strong · 2')
+    row(b'rev', '  › code-reviewer')
+    row(up, '› ▾ strong · 1 / 2')
     key(enter, 'Group: strong')
     visible(['architect'])
-    key(esc, '› strong · 1 / 2')
-    key(down, '› code-reviewer')
+    row(esc, '› ▾ strong · 1 / 2')
+    row(down, '  › code-reviewer')
     key(enter, 'Agent: code-reviewer')
     key(b'm', '› demo/alpha')
-    key(b'demo', 'Search: demo')
+    key(b'zzz', 'No matches')
+    visible([search_bar(False, 'zzz'), 'No matches', rule, 'Esc Back'])
+    key(b'\x15', '› demo/alpha')
+    key(b'demo', search_bar(False, 'demo'))
     key(down, '› demo/beta')
     key(esc, 'Current')
     key(b'm', '› demo/beta')
-    visible(['Search: demo'])
+    visible([search_bar(False, 'demo')])
     visible(['demo/extended ✓'])
     key(esc, 'Current')
     key(b'p', '› ✓ My settings')
@@ -491,15 +568,16 @@ def verify_language(peer):
     assert not language_file.exists()
     # A second Pi opened Auto in a different project and a Russian locale.
     command('agent-models', peer)
-    other(None, 'Агенты · Следующий запуск')
+    other(None, title_bar(True))
     other(b'\t', '› Tab Настройки')
     other(b'\r', '› Language / Язык')
     other(b'\r', '› ✓ Auto — Русский')
     other(b'\x1b[B', '› English')
     other(b'\r', '› Tab Settings')
-    other(esc, '› architect')
     os.write(peer, esc)
-    wait_for(lambda: 'Agents · Next launch' not in screen(output), 'closed peer', peer, output)
+    wait_for(lambda: has_row(output, '  › architect'), 'peer architect', peer, output)
+    os.write(peer, esc)
+    wait_for(lambda: title_bar(False) not in screen(output), 'closed peer', peer, output)
     key(enter, '› Already saved: English')
     visible(['My draft: Русский'])
     key(esc, '› Русский')
@@ -510,18 +588,19 @@ def verify_language(peer):
     visible(['Git может показать изменение файла.'])
     assert json.loads(language_file.read_text())['language'] == 'ru'
     command('agent-models', peer)
-    other(None, 'Агенты · Следующий запуск')
+    other(None, title_bar(True))
     other(b'\t', '› Tab Настройки')
     other(enter, '› Language / Язык')
     other(enter, '› ✓ Русский')
-    key(esc, 'p Сменить область · ↑↓ Далее')
-    key(esc, '› code-reviewer')
-    visible(['Поиск: rev'])
-    key(b'\x15', '› strong · 2')
+    key(esc, '› Общие настройки проекта · p')
+    visible(['↑↓ Выбор · Enter Открыть'])
+    row(esc, '  › code-reviewer')
+    visible([search_bar(True, 'rev')])
+    row(b'\x15', '› ▸ strong · 2')
     os.write(master, esc)
-    wait_for(lambda: '› strong · 2' not in screen(terminal), 'closed language view')
+    wait_for(lambda: not has_row(terminal, '› ▸ strong · 2'), 'closed language view')
     command('agent-models')
-    visible(['Агенты · Следующий запуск'])
+    visible([title_bar(True)])
     key(b'\t', '› Tab Настройки')
     key(enter, '› Language / Язык')
     key(enter, '› ✓ Русский')
@@ -530,9 +609,9 @@ def verify_language(peer):
     key(enter, '› Tab Settings')
     visible(['Agents · Next launch'])
     assert json.loads(language_file.read_text())['language'] == 'auto'
-    key(esc, '› architect')
+    row(esc, '  › architect')
     os.write(master, esc)
-    wait_for(lambda: 'Agents · Next launch' not in screen(terminal), 'closed Auto view')
+    wait_for(lambda: title_bar(False) not in screen(terminal), 'closed Auto view')
     assert project.read_bytes() == old
     assert {p:p.read_bytes() for p in (language_file.parent / 'projects').iterdir()} == personal
     assert starts() == before
@@ -548,14 +627,14 @@ def verify_reset():
     for ru, role in [(True, 'code-reviewer'), (False, 'architect')]:
         set_language('ru' if ru else 'en')
         enter, esc = (b'\x1b[13u', b'\x1b[27u') if ru else (b'\r', b'\x1b')
-        title = 'Агенты · Следующий запуск' if ru else 'Agents · Next launch'
+        title = title_bar(ru)
         mine = 'Мои настройки' if ru else 'My settings'
         command('agent-models')
         visible([title])
         os.write(master, role.encode())
-        visible(['› '+role])
+        wait_for(lambda: has_row(terminal, '  › '+role), role)
         os.write(master, enter)
-        visible([mine])
+        visible([mine+' · p'])
         os.write(master, b'r')
         visible(['s Сохранить изменения · Esc Отмена' if ru else 's Save changes · Esc Cancel'])
         os.write(master, b's')
@@ -563,7 +642,7 @@ def verify_reset():
         del data['roles'][role]
         assert json.loads(personal.read_text()) == data
         os.write(master, esc)
-        visible(['› '+role])
+        wait_for(lambda: has_row(terminal, '  › '+role), role)
         os.write(master, esc)
         wait_for(lambda: title not in screen(terminal), 'closed reset view')
     assert starts() == before
@@ -622,7 +701,7 @@ try:
     main = subprocess.Popen(pi + ['--no-session', '--no-tools', '--approve', '--model', 'demo/beta',
                                  '--thinking', 'off', '-e', extension],
                             stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
-                            env=dict(os.environ, TERM='xterm-256color', NO_COLOR='1', LC_ALL='en_US.UTF-8'))
+                            env=dict(os.environ, TERM='xterm-256color', LC_ALL='en_US.UTF-8', **({} if wide else {'NO_COLOR':'1'})))
     children.append(main)
     wait_for(lambda: (home / 'ready').exists(), 'extension ready')
     time.sleep(.5)
@@ -661,7 +740,7 @@ try:
         os.close(peer_slave)
     verify_reset()
     assert (home / 'requests').read_text() == ''
-    print('38 columns: RU/EN sources, catalog, keyboard, errors, long-ID write failures, personal saves, shared scope and confirmation, group cancellation, conflict choices, cross-project language, alternate keys, reset, high/max repairs; main, agent and unrelated argv unchanged')
+    print(f'{cols} columns: RU/EN sources, catalog, keyboard, errors, long-ID write failures, personal saves, shared scope and confirmation, group cancellation, conflict choices, cross-project language, alternate keys, reset, high/max repairs; main, agent and unrelated argv unchanged')
 finally:
     for child in children:
         child.terminate()

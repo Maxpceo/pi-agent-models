@@ -554,33 +554,40 @@ test("Bash rejects malformed, ambiguous or unsuccessful responses before executi
 	}
 }, 15000);
 
-test("narrow Pi menu, keyboard, and live process isolation", () => {
-	const t = lab();
-	try {
-		const before = t.settings();
-		t.write("request.json", JSON.stringify(t.data));
-		const result = spawnSync(
-			"python3",
-			[
-				"-B",
-				resolve("tests/terminal.py"),
-				resolve("tests/extension.mjs"),
-				resolve("tests/launch.sh"),
-				...service,
-			],
-			{ cwd: t.cwd, env: t.env, encoding: "utf8", timeout: 65000 },
-		);
-		expect(result.error).toBeUndefined();
-		expect(result.status, result.stderr).toBe(0);
-		const trace = JSON.parse(t.read("menu-build"));
-		expect(trace.version).toBe(pkg.version);
-		expect(trace.path).toBe(buildPath(".", "dist/startup/wire.js", "wire.js"));
-		console.log(result.stdout.trim());
-		expect(t.settings()).toEqual(before);
-	} finally {
-		t.cleanup();
-	}
-}, 70000);
+test.each([38, 83])(
+	"%i-column Pi menu, keyboard, and live process isolation",
+	(width) => {
+		const t = lab();
+		try {
+			const before = t.settings();
+			t.write("request.json", JSON.stringify(t.data));
+			const result = spawnSync(
+				"python3",
+				[
+					"-B",
+					resolve("tests/terminal.py"),
+					String(width),
+					resolve("tests/extension.mjs"),
+					resolve("tests/launch.sh"),
+					...service,
+				],
+				{ cwd: t.cwd, env: t.env, encoding: "utf8", timeout: 65000 },
+			);
+			expect(result.error).toBeUndefined();
+			expect(result.status, result.stderr).toBe(0);
+			const trace = JSON.parse(t.read("menu-build"));
+			expect(trace.version).toBe(pkg.version);
+			expect(trace.path).toBe(
+				buildPath(".", "dist/startup/wire.js", "wire.js"),
+			);
+			console.log(result.stdout.trim());
+			expect(t.settings()).toEqual(before);
+		} finally {
+			t.cleanup();
+		}
+	},
+	70000,
+);
 
 function buildPath(root: string, entry: string, file: string) {
 	const path = realpathSync(resolve(root, entry));
@@ -677,8 +684,15 @@ async function measure(t: Lab, root: string) {
 			kind: "list",
 			groups: [{ name: "strong", roles: [{ role }] }],
 		});
-		expect(lines).toContain(`› ${role}`);
-		expect(lines).toContain("Model: demo/alpha");
+		// The CI timing comparison also renders the previous revision's stacked layout.
+		if (root !== "." && lines.includes(`› ${role}`)) {
+			expect(lines[lines.indexOf(`› ${role}`) + 1]).toBe("Model: demo/alpha");
+		} else {
+			expect(lines).toContain(`  › ${role}`);
+			expect(lines[lines.indexOf(`  › ${role}`) + 1]).toBe(
+				"demo/alpha          Thinking: high ◆",
+			);
+		}
 		expect(decision).toMatchObject({
 			kind: "allowed",
 			role,
@@ -2036,11 +2050,52 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 			expect(await app.api.preview(request)).toMatchObject({
 				current: { model: inheritedModel, thinking: inheritedThinking },
 			});
+		const linkedMenu = wire(fixtureFacts(cwd, { ...t.env }), fixtureModels);
+		let height = 50;
+		const screen = (await linkedMenu.menu(task, "en")).component(
+			vi.fn(),
+			vi.fn(),
+			() => height,
+		);
+		const press = async (...keys: string[]) => {
+			let frame = "";
+			for (const key of keys) {
+				await screen.handleInput(key);
+				frame = screen.render(35).join("");
+			}
+			return frame;
+		};
+		const up = "\x1b[A";
+		expect(await press(down, enter, up, enter, down, enter)).toContain(
+			"› Project settings",
+		);
+		expect(
+			await press(down, enter, down, enter, down, down, down, down),
+		).toContain("› s Save changes");
+		height = 4;
+		expect(screen.render(35).join("")).toContain("› s Save changes");
+		expect(await press(enter, enter)).toContain("Enlarge");
+		expect(await press(down, enter)).not.toContain("Enter Save changes");
+		height = 50;
+		const confirmation = await press(cancelKey, "s");
+		for (const part of [
+			path,
+			"Git may show",
+			"after publication",
+			"Enter Save changes",
+		])
+			expect(confirmation).toContain(part);
+		expect(confirmation).not.toContain(join(linked, filename));
+		height = 4;
+		await press(enter, cancelKey, "s", enter);
+		expect(readFileSync(path, "utf8")).toBe(original);
+		expect(readFileSync(join(linked, filename), "utf8")).toBe(foreign);
+		expect(index()).toEqual(before);
 		const edit = await editCard(t, task, true);
 		const preview = await edit("p", down, enter, "m", down, enter, "s");
 		expect(preview.replaceAll("\n", "")).toContain(path);
-		expect(preview).toContain(
-			"After saving\nModel: demo/beta\n  Project · Group: strong\nThinking: low\n  Project · Group: strong",
+		expect(preview).toMatch(
+			/After saving\nModel: demo\/beta +Project · Group: strong\nThinking: low +Project · Group: strong/,
 		);
 		expect(preview).toContain(
 			"architect\nModel: demo/beta · Project · Group: strong\nThinking: high ◆ · Project · Role\nRole overrides group",
@@ -2120,8 +2175,8 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 		const override = await editCard(t, task);
 		const review = await override("p", down, enter, "m", down, enter, "s");
 		expect(review).toContain("Model: demo/beta\nThinking: Not set");
-		expect(review).toContain(
-			"After saving\nModel: demo/alpha\n  Personal · Role\nThinking: low\n  Project · Group: strong",
+		expect(review).toMatch(
+			/After saving\nModel: demo\/alpha +Personal · Role\nThinking: low +Project · Group: strong/,
 		);
 		expect(review).toContain("Remove the override in My settings");
 		await override(enter);
@@ -2258,7 +2313,7 @@ test("language uses the profile and environment, never changes child arguments o
 		const { role: _, ...list } = t.data;
 		const app = wire(fixtureFacts(t.cwd, t.env), fixtureModels);
 		const panel = (await app.menu(list)).component(vi.fn(), vi.fn());
-		expect(panel.render(38)).toContain("Агенты · Следующий запуск");
+		expect(panel.render(38)[0]).toBe("Агенты · Следующий запуск      Tab ⚙ ▾");
 		for (const key of ["\t", "\r", "\r", "\x1b[B", "\r"]) {
 			await panel.handleInput(key);
 			panel.render(38);

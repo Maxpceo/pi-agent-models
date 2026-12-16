@@ -1327,12 +1327,15 @@ for (const scope of ["personal", "project"] as const) {
 						for (const editor of agents) {
 							const screen = await editor.press([], "architect");
 							const source = shared ? "Project" : "Personal";
-							expect(screen).toContain(`Model: demo/beta\n  ${source} · Role`);
+							const origin = `${source} · Role`;
+							const field = (value: string) =>
+								`${value.padEnd(120 - origin.length)}${origin}`;
+							expect(screen).toContain(field("Model: demo/beta"));
 							if (role === "architect")
-								expect(screen).toContain(`Thinking: off\n  ${source} · Role`);
+								expect(screen).toContain(field("Thinking: off"));
 							else
 								expect(await editor.press([], role)).toContain(
-									`Model: demo/alpha\n  ${source} · Role`,
+									field("Model: demo/alpha"),
 								);
 						}
 						expect(readFileSync(path, "utf8")).toBe(bytes);

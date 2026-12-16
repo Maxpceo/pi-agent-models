@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Edit agent and group assignments with ↑/↓, Enter and Esc. Cards start on
+  Model, return focus after a choice and distinguish unsaved changes from
+  current settings. Letter shortcuts still work.
+- Block shared writes when the full destination and Git consequences do not
+  fit in the confirmation. Scroll through the forecast before confirming.
+
+- Compare agents in aligned Model and Thinking columns with a source below
+  each value. Narrow panes put names above the values. The menu uses Pi’s
+  theme and keeps group arrows, the cursor, selections and differences
+  visible without color.
+
 - Scroll long names in assignment conflicts without resizing the terminal.
 - Fix a false first-save conflict when a new profile has a symlinked parent.
 - Navigate and fold groups, search agents and provider/model IDs independently

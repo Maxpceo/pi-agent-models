@@ -2,16 +2,24 @@
 
 [Русский](README.ru.md) · **In development — no installable release** · [Apache-2.0](LICENSE)
 
-Preview the model and Thinking level for **one agent's next Pi launch**. The
-`/agent-models` example shows where each choice came from:
+Compare models and Thinking levels for **each agent’s next Pi launch**.
+The `/agent-models` list shows the source below each value. In this example,
+only Thinking differs from the group for `architect`, and only the model for
+`code-reviewer`. In narrow panes names move above the values.
 
 ```text
-Agents · Next launch
-› architect
-Model: demo/alpha
-  Project · Group: strong
-Thinking: high
-  Project · Role
+Agents · Next launch                                               ⚙ Tab Settings ▾
+Search: …
+◆ Differs from group
+Agent                Model                           Thinking
+▾ strong · 2         demo/alpha                      low
+                     Project · Group: strong         Project · Group: strong
+  › architect        demo/alpha                      high ◆
+                     Project · Group: strong         Project · Role
+    code-reviewer    demo/beta ◆                     low
+                     Personal · Role                 Project · Group: strong
+───────────────────────────────────────────────────────────────────────────────────
+↑↓ Select · ← Collapse · Enter Agent · Esc Close
 ```
 
 This is a development example, not an installer or a real launcher integration.
@@ -37,8 +45,8 @@ The last command **must fail** with `denied` and exit 1. The ordinary build
 has no child verification source. Only the offline test supplies facts from
 synthetic profiles. It runs Pi 1.10.0, checks the entire argument list and reads
 `get_state` before any model request. The example sends `--model demo/alpha
---thinking high`. The narrow Russian and English menu tests use Enter to open
-details, Esc to return and Esc again to close. These versions describe the test
+--thinking high`. The Russian and English menu tests run at 38 and 83 columns.
+Enter opens details, Esc returns and Esc again closes the menu. These versions describe the test
 setup, not a support matrix. For the full checks, including Git hooks, follow
 [Contributing](CONTRIBUTING.md). See [architecture and integration boundaries](CONTRIBUTING.md#architecture).
 
@@ -172,22 +180,29 @@ In the offline editor (with model choices and child verification supplied),
 only the focused agent or the entire focused group, even when collapsed.
 Use ← to collapse and → to expand. Search includes hidden agents and shows
 matches / total. Clearing the search restores the previous expansion state.
-In a single-agent preview, press `g` for its named group.
-Read the current sources, then **My settings** and the separate forecast.
-Group changes include members hidden by search. Scroll the card with ↑/↓.
+In a single-agent preview, ↓ then Enter opens its named group (`g`).
 
-- Press `m` for model or `t` for Thinking, then ↑/↓ and Enter. Only supported
+The card opens on **Model**. Press Enter to open it, ↓ then Enter for
+**Thinking**, or ↑ to reach the save scope. On long cards you may need to
+press ↑ several times. Use ↑/↓ to move between controls and scroll long
+sections. Enter acts on the focused control; choosing an
+option or pressing Esc in a picker returns to that control. Changes appear
+in an unsaved forecast below the current settings. Group forecasts include
+members hidden by search. Letter shortcuts are optional.
+
+- Choose **Model** (`m`) or **Thinking** (`t`), then ↑/↓ and Enter. Only supported
   levels are offered. Type part of a provider/model ID to filter, Ctrl+U to
   clear. Use ←/→ to scroll a name taller than the picker. `›` marks focus and
   `✓` the assignment. Esc returns without applying;
   the agent and model lists remember their filters and cursors independently.
   **Follow Pi** omits the flag even if the group sets it.
-  **Remove override** resumes lookup; `r` removes both overrides.
-- In a group, `u` previews removing one member’s personal overrides. Enter
-  applies it to the draft; Esc cancels just that step. Esc on the card discards
+  **Remove override** resumes lookup; **Reset both** (`r`) removes both overrides.
+- In a group, **Reset a member** (`u`) previews removing one member’s overrides
+  in the selected scope. Use ←/→ to read a long preview. Enter applies it to
+  the draft; Esc cancels just that step. Esc on the card discards
   the draft. Preview, navigation and cancellation never edit assignments.
   Reading a valid shared file does refresh its private copy (see below).
-- Press `s` (**Save changes**) once to save for your profile in this project
+- Select **Save changes** and press Enter (or press `s`) to save for your profile in this project
   until reset. Fix incompatible pairs explicitly by changing the level or model. No downgrade
   is automatic. On failure you can keep editing the draft.
   Reopening the menu and every new launch read the file again, without restart.
@@ -229,7 +244,7 @@ the file aside instead; old input overrides will apply again.
 
 ## Shared project settings
 
-In an agent or group card, press `p`, select **Project settings** with ↑/↓
+In a card, open the current scope with Enter (or `p`), select **Project settings** with ↑/↓
 and press Enter. The check mark identifies the current scope. With unsaved
 edits, Enter or Esc keeps the draft; only **Discard changes and switch**
 drops it. Switching never transfers assignments. Edit or remove individual
@@ -240,8 +255,10 @@ A project rule can block a new shared model even when a personal override
 hides it. Compatibility is checked for your own effective model and Thinking.
 Compare the assignment with **After saving**, including exceptions. Personal
 settings still win: remove the corresponding field under **My settings** for
-the role or group shown as the source. Press `s` to review the path, audience
-and forecast. Scroll with ↑/↓. Esc returns to editing; Enter confirms.
+the role or group shown as the source. Choose **Save changes** (`s`) to review
+the path, audience and forecast. Scroll with ↑/↓ until the confirmation appears.
+If the full path and Git notice do not fit, enlarge the panel. Esc returns to
+editing; a separate Enter confirms the shared write.
 
 Only `.pi/agent-models.json` in the verified **main worktree** changes, even
 from a linked checkout or subdirectory. Outside Git it belongs to the project

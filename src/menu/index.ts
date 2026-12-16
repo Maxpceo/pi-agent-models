@@ -1,4 +1,8 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+	ExtensionAPI,
+	Theme,
+	ThemeColor,
+} from "@earendil-works/pi-coding-agent";
 import type {
 	Conflict,
 	Description,
@@ -20,34 +24,94 @@ import en from "./en.js";
 import ru from "./ru.js";
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+// Pi is not a runtime dependency. Reserve two cells outside known narrow text.
+function cells(segment: string) {
+	if (/^[ -~\u00a0-\u04ff›↑↓←→◆…▾▸▴✓⚙─—][\u0300-\u036f]*$/u.test(segment))
+		return 1;
+	return /^\p{RGI_Emoji}$/v.test(segment) ? 2 : 2 * [...segment].length;
+}
+function measure(text: string) {
+	let used = 0;
+	for (const { segment } of graphemes.segment(text)) used += cells(segment);
+	return used;
+}
 function wrap(line: string, width: number) {
 	const lines: string[] = [];
 	let text = "",
 		used = 0;
 	for (const { segment } of graphemes.segment(line.replace(/\p{Cc}/gu, "?"))) {
-		// Pi is not a runtime dependency. Reserve two cells outside known narrow text.
-		const cells = /^[ -~\u00a0-\u04ff›↑↓◆…]$/u.test(segment)
-			? 1
-			: /^\p{RGI_Emoji}$/v.test(segment)
-				? 2
-				: 2 * [...segment].length;
-		if (used + cells > width && text) {
+		const size = cells(segment);
+		if (used + size > width && text) {
 			lines.push(text);
 			text = "";
 			used = 0;
 		}
-		text += cells > width ? "?" : segment;
-		used += cells;
+		text += size > width ? "?" : segment;
+		used += size > width ? 1 : size;
 	}
 	return [...lines, text];
 }
 function ellipsize(text: string, width?: number, suffix = "") {
 	text = text.replace(/\p{Cc}/gu, "?");
-	if (width === undefined || wrap(text + suffix, width).length === 1)
+	if (width !== undefined && width <= 0) return "";
+	if (width === undefined || measure(text + suffix) <= width)
 		return text + suffix;
-	const [prefix] = wrap(text, Math.max(1, width - suffix.length - 1));
+	const room = width - measure(suffix) - 1;
+	if (room < 0) return ellipsize(text + suffix, width);
+	if (!room) return `…${suffix}`;
+	const [prefix] = wrap(text, room);
 	return `${prefix}…${suffix}`;
 }
+
+type Label = {
+	text: string;
+	color: ThemeColor;
+	bold?: boolean;
+	source?: Label;
+	mark?: string;
+	active?: boolean;
+};
+type Line = string | Label;
+type CardAction = "p" | "m" | "t" | "r" | "u" | "s";
+type CardStop = { action?: CardAction; top: number };
+
+// Non-interactive pages bridge gaps between controls without skipping wrapped text.
+function cardStops(
+	anchors: { action: CardAction; row: number }[],
+	length: number,
+	room: number,
+) {
+	const stops: CardStop[] = [];
+	const bottom = Math.max(0, length - room);
+	function add(action: CardAction, top: number) {
+		let start = stops.at(-1)?.top ?? 0;
+		if (!stops.length && top > 0) stops.push({ top: 0 });
+		while (start + room < top) {
+			start += Math.max(1, room - 1);
+			stops.push({ top: start });
+		}
+		stops.push({ action, top });
+	}
+	for (const { action, row } of anchors) {
+		const top = row < room ? 0 : row - Math.floor(room / 2);
+		add(action, Math.min(top, bottom));
+	}
+	add("s", bottom);
+	return stops;
+}
+const muted = (text: string): Label => ({ text, color: "muted" });
+const heading = (text: string): Label => ({
+	text,
+	color: "accent",
+	bold: true,
+});
+const alert = (text: string): Label => ({ text, color: "warning" });
+const option = (text: string, active: boolean, selected = false): Label => ({
+	text: `${active ? "›" : " "} ${text}`,
+	active,
+	color: active ? "accent" : selected ? "success" : "text",
+	bold: active || selected,
+});
 
 // Normalize legacy, application-cursor, Kitty and modifyOtherKeys sequences
 // once. Modified keys and release events must not trigger plain actions.
@@ -134,6 +198,7 @@ export function bindMenu(operations: Operations) {
 			redraw: () => void,
 			close: () => void,
 			height?: () => number,
+			theme?: Theme,
 		) {
 			let t = translations(initialLanguage, language);
 			function warning(
@@ -201,37 +266,41 @@ export function bindMenu(operations: Operations) {
 			const audience = (scope: EditScope) =>
 				scope === "project" ? t.sharedAudience : t.audience;
 
-			function values(
+			function fieldLabels(
 				fields: Description,
 				name: string | null,
-				differences: (keyof Fields)[] | null = null,
-				compactWidth?: number,
-				inline = false,
+				differences?: (keyof Fields)[] | null,
 			) {
-				function field(label: string, key: keyof Fields) {
+				function field(key: keyof Fields) {
 					const f = fields[key];
-					const owner = f.source.startsWith("group")
-						? `${t.group}: ${name}`
-						: t.role;
+					const group = f.source.startsWith("group");
+					const owner = group ? `${t.group}: ${name}` : t.role;
+					const area =
+						f.scope === "personal"
+							? t.shortPersonal
+							: f.scope === "session"
+								? t.shortSession
+								: t.project;
 					const source =
 						f.scope === null ? t.unset : `${t[f.scope]} · ${owner}`;
+					const compact =
+						f.scope === null ||
+						(group && (name === t.role || name === `${t.role} · Pi`))
+							? source
+							: `${area} · ${group ? name : t.role}`;
 					const inherited = f.source.endsWith("-pi") ? " · Pi" : "";
 					const mark = differences?.includes(key) ? " ◆" : "";
-					const labelValue = `${label}: ${f.value ?? t.unknown}`;
-					if (inline)
-						return [
-							ellipsize(
-								`${labelValue}${mark} · ${source}`,
-								compactWidth,
-								inherited,
-							),
-						];
-					return [
-						ellipsize(labelValue, compactWidth, mark),
-						ellipsize(`  ${source}`, compactWidth, inherited),
-					];
+					const value = f.value ?? t.unknown;
+					const label = `${key === "model" ? t.model : "Thinking"}: ${value}`;
+					const color: ThemeColor =
+						f.scope === "personal"
+							? "success"
+							: f.scope === "session"
+								? "customMessageLabel"
+								: "muted";
+					return { key, value, label, mark, source, compact, inherited, color };
 				}
-				return [...field(t.model, "model"), ...field("Thinking", "thinking")];
+				return [field("model"), field("thinking")] as const;
 			}
 			let details = false,
 				query = "",
@@ -244,11 +313,16 @@ export function bindMenu(operations: Operations) {
 				requiredHeight !== undefined &&
 				(height?.() ?? Infinity) >= requiredHeight;
 			let editor: Editor | undefined;
+			let initialMembers = new Map<string, Description>();
+			let focus: CardStop = { action: "m", top: 0 };
+			let stops: CardStop[] = [];
+			let reviewSize = "",
+				reviewed = 0;
 			let affected: string[] = [];
 			let busy = false,
 				offset = 0,
 				choice = 0;
-			let notice: (() => string) | undefined;
+			let notice: (() => Label) | undefined;
 			const collapsed = new Set<string | null>(),
 				filteredCollapsed = new Set<string | null>();
 			const folds = () => (query ? filteredCollapsed : collapsed);
@@ -256,6 +330,7 @@ export function bindMenu(operations: Operations) {
 				filter(response.kind === "list" ? response.groups : [], query, folds());
 			let rows = filtered(),
 				onHeader = false;
+			let previewGroup = false;
 			let modelQuery = "",
 				modelCursor = 0,
 				modelOffset = 0,
@@ -399,6 +474,7 @@ export function bindMenu(operations: Operations) {
 				rows = filtered();
 				cursor = Math.min(cursor, Math.max(0, rows.length - 1));
 				const active = rows[cursor];
+				if (!group) previewGroup = false;
 				onHeader =
 					!!active?.folded ||
 					!!(
@@ -416,13 +492,22 @@ export function bindMenu(operations: Operations) {
 				const result = await operations.open(request, subject, scope);
 				if ("kind" in result) {
 					if (editor && editor.scope !== scope) {
-						notice = () => warning(result, true).join(" · ");
+						notice = () => alert(warning(result, true).join(" · "));
 						return;
 					}
 					affected = result.affected ?? [];
 					response = result;
 					editor = undefined;
-				} else editor = result;
+				} else {
+					focus = {
+						action: editor && editor.scope !== scope ? "p" : "m",
+						top: 0,
+					};
+					initialMembers = new Map(
+						result.members.map((row) => [row.role, row.proposed]),
+					);
+					editor = result;
+				}
 			}
 			async function change(card: Editor, key: string) {
 				const delta = direction(key);
@@ -457,10 +542,13 @@ export function bindMenu(operations: Operations) {
 					const option = picker[choice];
 					if (delta) {
 						pickerOffset = 0;
+						requiredHeight = undefined;
 						await previewMember(option);
 					}
+					if (key === "\r" && option?.member && !choiceVisible()) return;
 					if (key === "\r" && option) editor = await option.apply();
 					if ((key === "\r" && option) || key === "\x1b") {
+						requiredHeight = undefined;
 						if (models) modelOffset = pickerOffset;
 						picker = undefined;
 						models = undefined;
@@ -486,11 +574,11 @@ export function bindMenu(operations: Operations) {
 				}
 				const keep = choice ? "draft" : "saved";
 				if (delta) {
-					offset = Math.max(0, offset + delta);
+					requiredHeight = undefined;
+					if (dialog === "confirm") offset = Math.max(0, offset + delta);
+					else focus = stops[stops.indexOf(focus) + delta] ?? focus;
 					return;
 				}
-				choice = offset = 0;
-				restore = undefined;
 				const confirming = dialog === "confirm";
 				if (confirming) {
 					if (key === "\r" && !choiceVisible()) return;
@@ -498,7 +586,13 @@ export function bindMenu(operations: Operations) {
 					if (key === "\x1b") dialog = undefined;
 					if (key !== "\r") return;
 					dialog = undefined;
+				} else if (!conflict && key === "\r") {
+					if (!choiceVisible() || !focus.action) return;
+					key = focus.action;
 				}
+				requiredHeight = undefined;
+				choice = offset = 0;
+				restore = undefined;
 				if (key === "\x1b") {
 					editor = undefined;
 					await reload();
@@ -508,6 +602,7 @@ export function bindMenu(operations: Operations) {
 					if (card.scope === "project" && !confirming && !conflict) {
 						requiredHeight = undefined;
 						dialog = "confirm";
+						reviewSize = "";
 						return;
 					}
 					const result = conflict
@@ -523,25 +618,42 @@ export function bindMenu(operations: Operations) {
 						}
 						if ("kind" in result) {
 							notice = () =>
-								[
-									...(result.role ? [result.role] : []),
-									...warning(result, true),
-								].join(" · ");
+								alert(
+									[
+										...(result.role ? [result.role] : []),
+										...warning(result, true),
+									].join(" · "),
+								);
 							return;
 						}
+						// Revalidation returns fresh proposals, not the members’ current values.
+						initialMembers.clear();
 						editor = result;
-						notice = () => t.review;
+						notice = () => alert(t.review);
 						return;
 					}
-					notice = () =>
-						result === "conflict"
-							? t.collision
-							: result === "saved"
-								? `${t.saved} · ${scopeName(card.scope)}`
-								: t[result];
-					if (result === "saved") await open(subjectOf(card), card.scope);
+					if (result === "saved") {
+						notice = () => ({
+							text: `${t.saved} · ${scopeName(card.scope)}`,
+							color: "success",
+						});
+						await open(subjectOf(card), card.scope);
+					} else
+						notice = () => ({
+							text: result === "conflict" ? t.collision : t[result],
+							color: "error",
+						});
 					return;
 				}
+				if (
+					key !== "m" &&
+					key !== "t" &&
+					key !== "p" &&
+					key !== "r" &&
+					!(key === "u" && card.members.length)
+				)
+					return;
+				focus = { action: key, top: 0 };
 				notice = undefined;
 				if (key === "p") {
 					dialog = "scope";
@@ -562,13 +674,9 @@ export function bindMenu(operations: Operations) {
 					pickerOffset = key === "m" ? modelOffset : 0;
 					const field = key === "m" ? "model" : "thinking";
 					const reset = await card.edit({ field });
-					const fallback = values(
-						reset.proposed,
-						card.group,
-						null,
-						undefined,
-						true,
-					)[key === "m" ? 0 : 1];
+					const fallback = fieldLabels(reset.proposed, card.group)[
+						key === "m" ? 0 : 1
+					];
 					picker = [
 						...(key === "m" ? card.models : card.levels).map((value) => ({
 							label: value,
@@ -582,7 +690,7 @@ export function bindMenu(operations: Operations) {
 							apply: () => card.edit({ field, value: "pi" }),
 						},
 						{
-							label: `${t.resetField} · ${fallback}`,
+							label: `${t.resetField} · ${fallback.label} · ${fallback.source}${fallback.inherited}`,
 							selected: card.assignment[field] === undefined,
 							apply: async () => reset,
 						},
@@ -594,48 +702,169 @@ export function bindMenu(operations: Operations) {
 				}
 			}
 
-			function render(width: number) {
-				const limit = height?.() ?? Infinity;
+			function render(width: number, limit: number) {
 				requiredHeight = undefined;
-				if (limit <= 0) return [];
-				const lines = (...labels: string[]) =>
-					labels.flatMap((label) => wrap(label, width));
-				function visibleChoices(...labels: string[]) {
+				if (limit <= 0 || width <= 0) return [];
+				const wide = width >= 68;
+				const background = (text: string, active: boolean) =>
+					active && theme ? theme.bg("selectedBg", text) : text;
+				function paint(label: Label, text = label.text) {
+					const mark = label.mark ?? "";
+					if (!theme) return text + mark;
+					return background(
+						theme.fg(label.color, label.bold ? theme.bold(text) : text) +
+							(mark ? theme.fg("warning", mark) : ""),
+						!!label.active,
+					);
+				}
+				const lines = (...labels: Line[]) =>
+					labels.flatMap((label) => {
+						if (typeof label === "string") return wrap(label, width);
+						if (label.source) return [align(label, label.source)];
+						return wrap(label.text, width).map((text) => paint(label, text));
+					});
+				const rule = () =>
+					paint({ text: "─".repeat(width), color: "borderMuted" });
+				const enlarged = () => lines(alert(t.enlarge)).slice(0, limit);
+				const warnings = (
+					description: Pick<Description, "reason" | "fix">,
+					full: boolean,
+				) => warning(description, full).map(alert);
+				function values(
+					fields: Description,
+					name: string | null,
+					differences?: (keyof Fields)[] | null,
+					compactWidth?: number,
+					inline = false,
+				) {
+					return fieldLabels(fields, name, differences).flatMap(
+						({ key, label, source, inherited, mark, color }): Line[] => {
+							if (inline)
+								return [
+									{
+										color,
+										text: ellipsize(
+											`${label}${mark} · ${source}`,
+											compactWidth,
+											inherited,
+										),
+									},
+								];
+							const value: Label = {
+								text: ellipsize(label, compactWidth, mark),
+								color: key === "thinking" ? "thinkingHigh" : "text",
+							};
+							const origin = ellipsize(source, undefined, inherited);
+							if (wide && measure(value.text) + measure(origin) + 2 <= width)
+								return [{ ...value, source: { text: origin, color } }];
+							return [
+								value,
+								{
+									text: ellipsize(`  ${source}`, compactWidth, inherited),
+									color,
+								},
+							];
+						},
+					);
+				}
+				function visibleChoices(...labels: Line[]) {
 					const question = lines(...labels);
-					if (question.length > limit) return lines(t.enlarge).slice(0, limit);
+					if (question.length > limit) return enlarged();
+					if (question.length < limit)
+						question.splice(
+							question.length - lines(labels.at(-1) ?? "").length,
+							0,
+							rule(),
+						);
 					requiredHeight = question.length;
 					return question;
 				}
 				if (settings === "menu")
-					return lines(t.settings, "› Language / Язык", t.openSettings).slice(
-						0,
-						limit,
-					);
+					return lines(
+						heading(`⚙ ${t.settings} ▴`),
+						option("Language / Язык", true),
+						muted(t.openSettings),
+					).slice(0, limit);
 				if (settings === "language")
 					return visibleChoices(
-						"Language / Язык",
-						t.profile,
+						heading("Language / Язык"),
+						muted(t.profile),
 						...(profile?.save
 							? [
-									...modes.map(
-										(mode, i) =>
-											`${i === languageChoice ? "›" : " "} ${mode === profile?.mode ? "✓ " : ""}${modeName(mode)}`,
+									...modes.map((mode, i) =>
+										option(
+											`${mode === profile?.mode ? "✓ " : ""}${modeName(mode)}`,
+											i === languageChoice,
+											mode === profile?.mode,
+										),
 									),
-									...(languageNotice ? [languageNotice] : []),
-									t.pick,
+									...(languageNotice ? [alert(languageNotice)] : []),
+									muted(t.pick),
 								]
-							: [t.languageRead, t.back]),
+							: [alert(t.languageRead), muted(t.back)]),
 					);
 				if (typeof settings === "object") {
 					return visibleChoices(
-						"Language / Язык",
-						t.profile,
-						t.which,
-						`${answer === 0 ? "›" : " "} ${t.alreadySaved}: ${modeName(settings.saved)}`,
-						`${answer === 1 ? "›" : " "} ${t.myDraft}: ${modeName(settings.draft)}`,
-						t.conflictKeys,
+						heading("Language / Язык"),
+						muted(t.profile),
+						heading(t.which),
+						option(
+							`${t.alreadySaved}: ${modeName(settings.saved)}`,
+							answer === 0,
+						),
+						option(`${t.myDraft}: ${modeName(settings.draft)}`, answer === 1),
+						muted(t.conflictKeys),
 					);
 				}
+
+				function align(left: Label, right: Label) {
+					const gap = Math.max(
+						0,
+						width - measure(left.text) - measure(right.text),
+					);
+					return paint(left) + " ".repeat(gap) + paint(right);
+				}
+				function titleBar() {
+					if (!profile || settings === "button")
+						return paint(heading(ellipsize(t.title, width)));
+					const full = `⚙ ${t.settings} ▾`;
+					const button =
+						measure(t.title + full) + 1 <= width ? full : "Tab ⚙ ▾";
+					if (width <= measure(button) + 1)
+						return paint(heading(ellipsize(t.title, width)));
+					return align(
+						heading(ellipsize(t.title, width - measure(button) - 1)),
+						{ text: button, color: "accent" },
+					);
+				}
+				function searchText(query: string, size: number) {
+					const prefix = `${t.filter}: `;
+					if (!query || measure(prefix + query) <= size)
+						return ellipsize(prefix + (query || "…"), size);
+					const label = size > measure(prefix) + 2 ? prefix : "";
+					let room = size - measure(label) - 1;
+					let start = query.length;
+					const parts = graphemes.segment(query);
+					while (start > 0) {
+						const part = parts.containing(start - 1);
+						if (!part) break;
+						room -= cells(part.segment);
+						if (room < 0) break;
+						start = part.index;
+					}
+					return `${label}…${query.slice(start)}`;
+				}
+				function searchBar(query: string) {
+					const reset =
+						query && width >= measure(t.reset + t.filter) + 6 ? t.reset : "";
+					const field = searchText(
+						query,
+						width - (reset ? measure(reset) + 2 : 0),
+					);
+					const label = query ? heading(field) : muted(field);
+					return reset ? align(label, muted(reset)) : paint(label);
+				}
+				const status = notice ? [notice()] : [];
 				if (editor) {
 					const card = editor;
 					const title = `${card.members.length ? t.group : t.card}: ${card.name}`;
@@ -646,39 +875,41 @@ export function bindMenu(operations: Operations) {
 							value === "pi" ? t.follow : (value ?? t.resetField);
 						const subject = kind === "groups" ? t.group : t.card;
 						const label = field === "model" ? t.model : "Thinking";
-						const current = `${choice === 0 ? "›" : " "} ${t.alreadySaved}`;
-						const mine = `${choice === 1 ? "›" : " "} ${t.myDraft}`;
+						const current = option(t.alreadySaved, choice === 0);
+						const mine = option(t.myDraft, choice === 1);
 						const question = [
-							t.which,
-							scopeName(card.scope),
+							heading(t.which),
+							muted(scopeName(card.scope)),
 							`${subject}: ${name} · ${label}`,
-							`${current}: ${describe(saved)}`,
-							`${mine}: ${describe(draft)}`,
-							t.conflictKeys,
+							option(`${t.alreadySaved}: ${describe(saved)}`, choice === 0),
+							option(`${t.myDraft}: ${describe(draft)}`, choice === 1),
+							muted(t.conflictKeys),
 						];
 						if (lines(...question).length <= limit)
 							return visibleChoices(...question);
 
 						// Scroll the three names together, never the selection or action labels.
-						const heading = [
-							t.which,
-							scopeName(card.scope),
+						const shortHeading = [
+							heading(t.which),
+							muted(scopeName(card.scope)),
 							`${subject} · ${label}`,
 						];
-						const hints = [t.longModel, t.conflictKeys];
+						const hints = [muted(t.longModel), muted(t.conflictKeys)];
 						const who = lines(name);
 						const before = lines(describe(saved));
 						const after = lines(describe(draft));
-						const progress = (title: string, value: string[], end: number) =>
-							`${title} ${Math.min(end, value.length)}/${value.length}`;
+						const progress = (title: Label, value: string[], end: number) => ({
+							...title,
+							text: `${title.text} ${Math.min(end, value.length)}/${value.length}`,
+						});
 						const fixed = lines(
-							...heading,
+							...shortHeading,
 							progress(current, before, Infinity),
 							progress(mine, after, Infinity),
 							...hints,
 						);
 						const room = Math.floor((limit - fixed.length) / 3);
-						if (room < 1) return lines(t.enlarge).slice(0, limit);
+						if (room < 1) return enlarged();
 						conflictOffset = Math.min(
 							conflictOffset,
 							Math.max(room, who.length, before.length, after.length) - room,
@@ -691,7 +922,7 @@ export function bindMenu(operations: Operations) {
 							return part.slice(start, start + room);
 						};
 						return visibleChoices(
-							...heading,
+							...shortHeading,
 							...portion(who),
 							progress(current, before, conflictOffset + room),
 							...portion(before),
@@ -710,26 +941,26 @@ export function bindMenu(operations: Operations) {
 								: [[t.keep], [t.discard]];
 						const prompt =
 							dialog === "scope"
-								? [t.where]
+								? [heading(t.where)]
 								: [
 										scopeName(card.scope),
 										`→ ${shared ? t.mine : t.shared}`,
-										t.lost,
+										alert(t.lost),
 									];
 						const choices = options.map(([label, ...help], i) => [
-							`${i === choice ? "›" : " "} ${label}`,
-							...help,
+							option(label ?? "", i === choice),
+							...help.map(muted),
 						]);
 						const full = lines(
-							ellipsize(title, width),
+							heading(ellipsize(title, width)),
 							...prompt,
 							...choices.flat(),
-							t.pick,
+							muted(t.pick),
 						);
-						const selected = choices[choice]?.[0] ?? "";
+						const selected = choices[choice]?.[0] ?? muted("");
 						const compact = lines(...prompt, selected);
 						if (compact.length > limit) {
-							const rows = [ellipsize(selected, width)];
+							const rows = [paint(selected, ellipsize(selected.text, width))];
 							if (dialog === "discard")
 								rows.unshift(ellipsize(t.enlarge, width));
 							return rows.slice(0, limit);
@@ -737,54 +968,106 @@ export function bindMenu(operations: Operations) {
 						// Only a rendered choice with both scopes and the warning can drop a draft.
 						if (dialog === "discard" && choice === 1)
 							requiredHeight = compact.length;
+						if (full.length < limit)
+							full.splice(full.length - lines(t.pick).length, 0, rule());
 						return full.length <= limit ? full : compact;
 					}
 					if (picker) {
-						const hints = lines(
-							...(models
-								? [ellipsize(`${t.filter}: ${modelQuery}`, width), t.reset]
-								: []),
-							scopeName(card.scope),
-							audience(card.scope),
-							t.pick,
-						);
+						const name = models
+							? t.chooseModelTitle
+							: picker[0]?.member
+								? t.chooseMember
+								: "Thinking";
+						const header = [
+							paint(heading(ellipsize(`${name} · ${title}`, width))),
+							...lines(
+								shared
+									? alert(scopeName(card.scope))
+									: heading(scopeName(card.scope)),
+								muted(audience(card.scope)),
+							),
+							...(models ? [searchBar(modelQuery)] : []),
+						];
+						const hints = lines(muted(picker.length ? t.pick : t.back));
 						const preview = restore
-							? lines(...values(restore, card.group), ...warning(restore, true))
+							? lines(
+									...values(restore, card.group),
+									...warnings(restore, true),
+								)
 							: [];
-						const room = Math.max(1, limit - hints.length - 1 - preview.length);
 						const choices = picker.map(({ label, selected }, i) =>
 							lines(
-								`${i === choice ? "›" : " "} ${label}${selected ? " ✓" : ""}`,
+								option(
+									`${label}${selected ? " ✓" : ""}`,
+									i === choice,
+									selected,
+								),
 							),
 						);
 						const focused = choices[choice];
-						if (focused && focused.length > room) {
-							const help = lines(t.longModel);
-							const count = Math.max(1, room - help.length);
-							pickerOffset = Math.min(pickerOffset, focused.length - count);
-							return [
-								ellipsize(title, width),
-								...focused.slice(pickerOffset, pickerOffset + count),
-								...help,
-								...preview,
-								...hints,
-							].slice(0, limit);
+						const space = limit - hints.length - preview.length;
+						const nameHintRows = restore
+							? wrap(`› ${t.longModel}`, width).length
+							: 1;
+						if (restore && focused) {
+							const minimum = focused.length === 1 ? 1 : 1 + nameHintRows;
+							if (space < minimum) {
+								// Keep the choice and keys fixed while reading its name and forecast.
+								const body = [...focused.slice(1), ...preview];
+								const reading = lines(muted(`←→ ${t.forecast}`));
+								const room = limit - hints.length - reading.length - 1;
+								if (room < 1) return enlarged();
+								pickerOffset = Math.min(pickerOffset, body.length - room);
+								requiredHeight = limit;
+								return [
+									...focused.slice(0, 1),
+									...body.slice(pickerOffset, pickerOffset + room),
+									...reading,
+									...hints,
+								];
+							}
+							requiredHeight = limit;
 						}
-						const before = choices.slice(0, choice).flat();
-						const start = Math.max(
-							0,
-							before.length + (choices[choice]?.length ?? 0) - room,
+						// Prefer two name lines and the scroll hint to optional picker context.
+						const room = Math.max(
+							1,
+							space - header.length,
+							Math.min(3, focused?.length ?? 1, space - 1),
 						);
+						const before = choices.slice(0, choice).flat().length;
+						const start = Math.max(0, before + (focused?.length ?? 0) - room);
+						let shown = choices.length
+							? choices.flat().slice(start, start + room)
+							: lines(alert(t.noMatch));
+						if (focused && focused.length > room) {
+							const count = Math.max(1, room - nameHintRows);
+							pickerOffset = Math.min(pickerOffset, focused.length - count);
+							const cursor = pickerOffset ? "› " : "";
+							const checked =
+								picker[choice]?.selected &&
+								pickerOffset + count < focused.length
+									? "✓ "
+									: "";
+							shown = [
+								...focused.slice(pickerOffset, pickerOffset + count),
+								...lines(muted(`${cursor}${checked}${t.longModel}`)),
+							];
+						}
+						if (shown.length < room) hints.unshift(rule());
+						const headerRoom = Math.max(
+							0,
+							limit - shown.length - hints.length - preview.length,
+						);
+						if (
+							models &&
+							modelQuery &&
+							headerRoom > 0 &&
+							headerRoom < header.length
+						)
+							header[headerRoom - 1] = searchBar(modelQuery);
 						return [
-							ellipsize(title, width),
-							...(!choices.length
-								? lines(t.noMatch)
-								: choices
-										.flat()
-										.slice(
-											Math.min(start, before.length),
-											Math.min(start, before.length) + room,
-										)),
+							...header.slice(0, headerRoom),
+							...shown,
 							...preview,
 							...hints,
 						].slice(0, limit);
@@ -794,56 +1077,72 @@ export function bindMenu(operations: Operations) {
 						fields.thinking.scope === "personal";
 					const showAssignment = (value?: string) =>
 						value === "pi" ? t.follow : (value ?? t.noValue);
-					const assigned = [
-						`${t.model}: ${showAssignment(card.assignment.model)}`,
-						`Thinking: ${showAssignment(card.assignment.thinking)}`,
-					];
-					const labels = lines(
-						...(notice ? [notice()] : []),
-						title,
+					const model = `${t.model}: ${showAssignment(card.assignment.model)}`;
+					const thinking = `Thinking: ${showAssignment(card.assignment.thinking)}`;
+					const fileWarnings = lines(
 						...(card.fileNotice &&
 						errors[card.fileNotice.code][0] !== card.current.reason
-							? [t[card.fileNotice.code], card.fileNotice.address]
+							? [alert(t[card.fileNotice.code]), alert(card.fileNotice.address)]
 							: []),
-						...(dialog === "confirm"
-							? []
-							: [
-									t.current,
-									...values(card.current, card.group),
-									...warning(card.current, true),
-								]),
-						scopeName(card.scope),
-						audience(card.scope),
+					);
+					const destination = lines(
+						muted(audience(card.scope)),
 						...(shared
 							? [
-									t.git,
-									t.publish,
-									card.destination,
-									...(card.importsProject ? [t.importsProject] : []),
-									...assigned,
+									alert(t.git),
+									alert(t.publish),
+									alert(card.destination),
+									...(card.importsProject ? [alert(t.importsProject)] : []),
 								]
 							: []),
+					);
+					function comparison(role: string, proposed: Description): Line[] {
+						const before = initialMembers.get(role);
+						if (!before || !card.changed) return [];
+						const changed = (["model", "thinking"] as const).some((field) => {
+							const a = before[field],
+								b = proposed[field];
+							return (
+								a.value !== b.value ||
+								a.scope !== b.scope ||
+								a.source !== b.source
+							);
+						});
+						return changed || before.reason !== proposed.reason
+							? [
+									muted(t.current),
+									...values(before, card.group, null, undefined, true),
+									...warnings(before, true),
+								]
+							: [muted(t.unchanged)];
+					}
+					const forecast = lines(
 						...(card.assignmentIssue &&
 						card.assignmentIssue.reason !== card.proposed.reason
-							? warning(card.assignmentIssue, true)
+							? warnings(card.assignmentIssue, true)
 							: []),
-						t.forecast,
-						...values(card.proposed, card.group),
-						...warning(card.proposed, true),
+						...(card.changed
+							? [
+									alert(t.unsaved),
+									{ ...heading(t.forecast), color: "success" as const },
+									...values(card.proposed, card.group),
+									...warnings(card.proposed, true),
+								]
+							: []),
 						...(shared &&
 						(personalWins(card.proposed) ||
 							card.members.some((row) => personalWins(row.proposed)))
-							? [t.override]
+							? [alert(t.override)]
 							: []),
 						...card.members.flatMap(
 							({ role, proposed, projectOverride, differences }) => [
-								role,
+								heading(card.changed ? `${t.forecast} · ${role}` : role),
 								...values(proposed, card.group, differences, undefined, true),
-								...warning(proposed, true),
+								...warnings(proposed, true),
 								...(shared &&
 								(proposed.model.source.startsWith("role") ||
 									proposed.thinking.source.startsWith("role"))
-									? [t.exception]
+									? [alert(t.exception)]
 									: []),
 								...(projectOverride
 									? (["model", "thinking"] as const).flatMap((field) => {
@@ -858,30 +1157,140 @@ export function bindMenu(operations: Operations) {
 											];
 										})
 									: []),
+								...comparison(role, proposed),
 							],
 						),
-						...(!shared ? [t.mine, ...assigned] : []),
 					);
-					const hints =
-						dialog === "confirm"
-							? lines(t.confirm, t.scroll)
-							: lines(
-									t.fields,
-									...(card.members.length ? [t.member] : []),
-									`${card.canSave ? t.save : t.disabled} · ${t.cancel}`,
-									`${t.scopeKey} · ${t.scroll}`,
-									...(profile && !settings ? [t.settings] : []),
-								);
 					if (dialog === "confirm") {
-						if (limit <= hints.length) return lines(t.enlarge).slice(0, limit);
-						requiredHeight = hints.length + 1;
+						// Keep the complete destination and Git consequences on every page.
+						const fixed = lines(alert(scopeName(card.scope))).concat(
+							destination,
+						);
+						const body = [
+							...lines(heading(title)),
+							...fileWarnings,
+							...lines(model, thinking),
+							...forecast,
+						];
+						const hints = lines(heading(t.confirm), muted(t.scroll));
+						const room = limit - fixed.length - hints.length;
+						const size = `${width}:${limit}`;
+						if (reviewSize !== size) {
+							reviewSize = size;
+							reviewed = offset = 0;
+						}
+						if (
+							room < 1 ||
+							wrap(card.destination, width).join("") !== card.destination
+						)
+							return enlarged();
+						offset = Math.min(
+							offset,
+							reviewed,
+							Math.max(0, body.length - room),
+						);
+						const shown = body.slice(offset, offset + room);
+						reviewed = Math.max(reviewed, offset + shown.length);
+						if (reviewed < body.length)
+							return [
+								...fixed,
+								...shown,
+								...lines(muted(t.readMore), muted(t.back)),
+							];
+						if (shown.length < room) hints.unshift(rule());
+						requiredHeight = fixed.length + shown.length + hints.length;
+						return [...fixed, ...shown, ...hints];
 					}
-					const room = Math.max(1, limit - hints.length);
-					offset = Math.max(0, Math.min(offset, labels.length - room));
-					return [...labels.slice(offset, offset + room), ...hints].slice(
-						0,
-						limit,
-					);
+
+					const primary = card.canSave ? t.save : t.disabled;
+					const save =
+						measure(`› ${primary} · ${t.cancel}`) <= width
+							? `${primary} · ${t.cancel}`
+							: `${primary} ${t.cancel}`;
+					const saveRows = wrap(`  ${save}`, width).length;
+					const showSettings = !settings && profile && limit > saveRows + 9;
+					const footer = settings ? 1 : saveRows + 1 + Number(!!showSettings);
+					if (limit <= footer) return enlarged();
+					const messages = lines(...status);
+					const header = [...messages, ...lines(heading(title))];
+					const pinned =
+						header.length === messages.length + 1 &&
+						header.length + footer + 1 < limit
+							? header
+							: messages.length + footer < limit
+								? messages
+								: [];
+					const room = limit - footer - pinned.length;
+					const body = [
+						...header.slice(pinned.length),
+						...fileWarnings,
+						...lines(
+							heading(t.current),
+							...values(card.current, card.group),
+							...warnings(card.current, true),
+							heading(t.where),
+						),
+					];
+					const anchors: { action: CardAction; row: number; text: string }[] =
+						[];
+					const control = (action: CardAction, label: string) => {
+						const text = `${label} · ${action}`;
+						anchors.push({ action, row: body.length, text });
+						body.push(...lines(option(text, false)));
+					};
+					control("p", scopeName(card.scope));
+					body.push(...destination);
+					// A very long assignment must not put a reading stop between the two fields.
+					const long =
+						wrap(`  ${model} · m`, width).length > Math.ceil(room / 2);
+					control("m", long ? ellipsize(model, width - 6) : model);
+					control("t", thinking);
+					control("r", t.resetBoth);
+					if (card.members.length) control("u", t.member);
+					if (long) body.push(...lines(model));
+					body.push(...forecast);
+
+					stops = cardStops(anchors, body.length, room);
+					focus =
+						stops.find(
+							(s) =>
+								s.action === focus.action && (s.action || s.top === focus.top),
+						) ??
+						stops.find((s) => !s.action && s.top >= focus.top) ??
+						stops.find((s) => s.action === "m") ??
+						focus;
+					const selected = anchors.find((item) => item.action === focus.action);
+					if (selected && !settings) {
+						const marked = lines(option(selected.text, true));
+						body.splice(selected.row, marked.length, ...marked);
+					}
+					const shown = body.slice(focus.top, focus.top + room);
+					const hints: string[] = [];
+					if (shown.length < room) hints.push(rule());
+					if (settings)
+						hints.push(paint(muted(ellipsize(t.openSettings, width))));
+					else {
+						const saving = focus.action === "s";
+						const button = option(save, saving);
+						if (!saving && card.canSave) button.color = "success";
+						if (!card.canSave) button.color = "muted";
+						let keys = t.openKeys;
+						if (!focus.action) keys = `› ${t.scroll}`;
+						if (focus.action === "r") keys = t.resetKeys;
+						if (saving)
+							keys = !card.canSave
+								? t.scroll
+								: shared
+									? t.reviewKeys
+									: t.saveKeys;
+						hints.push(...lines(button), paint(muted(ellipsize(keys, width))));
+						if (showSettings)
+							hints.push(paint(muted(ellipsize(t.settings, width))));
+					}
+					const view = [...pinned, ...shown, ...hints];
+					if (!settings && (selected || (focus.action === "s" && card.canSave)))
+						requiredHeight = view.length;
+					return view;
 				}
 				function shortPanel(
 					labels: string[],
@@ -891,15 +1300,17 @@ export function bindMenu(operations: Operations) {
 					const notice = lines(
 						...(fileNotice && errors[fileNotice.code][0] === fields.reason
 							? []
-							: warning(fields, details)),
-						...(fileNotice ? [t[fileNotice.code], fileNotice.address] : []),
+							: warnings(fields, details)),
+						...(fileNotice
+							? [alert(t[fileNotice.code]), alert(fileNotice.address)]
+							: []),
 					).slice(0, limit - 1);
 					const footer =
 						wrap(hint, width).length === 1 ? hint : ellipsize(t.dismiss, width);
 					return [
 						...labels.slice(0, limit - 1 - notice.length),
 						...notice,
-						footer,
+						paint(muted(footer)),
 					];
 				}
 				if (response.kind === "denied") {
@@ -909,45 +1320,75 @@ export function bindMenu(operations: Operations) {
 							: response.reason === errors.invalid[0]
 								? [t.invalid]
 								: warning(response, true);
-					return lines(
-						...(notice ? [notice()] : []),
-						...(profile && !settings ? [t.settings] : []),
-						...message,
+					const content = lines(
+						...status,
+						...message.map(alert),
 						...(affected.length
-							? [`${t.affected}: ${affected.join(", ")}`]
+							? [alert(`${t.affected}: ${affected.join(", ")}`)]
 							: []),
-						...(canReload() ? [t.retryRead] : []),
-						t.dismiss,
-					).slice(0, limit);
+						...(settings
+							? [muted(t.openSettings)]
+							: [
+									...(canReload() ? [heading(t.retryRead)] : []),
+									muted(t.dismiss),
+								]),
+					);
+					if (content.length < limit) content.unshift(titleBar());
+					return content.slice(0, limit);
 				}
 				const item = response.kind === "preview" ? response : rows[cursor];
 				if (item && (details || response.kind === "preview")) {
-					const hint = details
-						? t.back
-						: operations.open
-							? group
-								? t.singleKeys
-								: t.editKeys
-							: t.close;
-					const card = (compactWidth?: number) =>
-						lines(
-							details
-								? ellipsize(`${t.card}: ${item.role}`, compactWidth)
-								: t.title,
-							...(details ? [] : [ellipsize(`› ${item.role}`, compactWidth)]),
+					const hint = settings
+						? t.openSettings
+						: details
+							? t.back
+							: operations.open
+								? group
+									? previewGroup
+										? `↑ ${t.groupKeys}`
+										: t.singleKeys
+									: t.editKeys
+								: t.close;
+					const groupOption =
+						group && operations.open
+							? option(
+									ellipsize(`${t.group}: ${group}`, width - 2),
+									previewGroup && !settings,
+								)
+							: undefined;
+					const card = (compactWidth?: number) => {
+						const body = lines(
+							...(details
+								? [heading(ellipsize(`${t.card}: ${item.role}`, compactWidth))]
+								: [
+										option(
+											ellipsize(
+												item.role,
+												compactWidth === undefined
+													? undefined
+													: compactWidth - 2,
+											),
+											!settings && !previewGroup,
+										),
+									]),
 							...values(
 								item.current,
 								"group" in item ? item.group.name : group,
 								null,
 								compactWidth,
 							),
-							...warning(item.current, true),
+							...warnings(item.current, true),
 							...(fileNotice &&
 							errors[fileNotice.code][0] !== item.current.reason
-								? [t[fileNotice.code], fileNotice.address]
+								? [alert(t[fileNotice.code]), alert(fileNotice.address)]
 								: []),
-							hint,
 						);
+						if (!details) body.unshift(titleBar());
+						if (groupOption) body.push(paint(groupOption));
+						const actions = lines(muted(hint));
+						if (body.length + actions.length < limit) body.push(rule());
+						return [...body, ...actions];
+					};
 					const full = card();
 					if (full.length <= limit) return full;
 					const compact = card(width);
@@ -955,9 +1396,13 @@ export function bindMenu(operations: Operations) {
 					// Reserve space for the refusal and navigation before optional labels.
 					const name = "group" in item ? item.group.name : group;
 					const short = lines(
-						ellipsize(`${details ? `${t.card}:` : "›"} ${item.role}`, width),
+						ellipsize(
+							`${details ? `${t.card}:` : settings || previewGroup ? " " : "›"} ${item.role}`,
+							width,
+						),
 						...values(item.current, name, null, width, details || limit < 7),
 					);
+					if (previewGroup && groupOption) short.unshift(paint(groupOption));
 					return shortPanel(short, item.current, hint);
 				}
 				if (response.kind !== "list") return [];
@@ -967,169 +1412,329 @@ export function bindMenu(operations: Operations) {
 					...response.conflicts.map((id) => `${t.conflict}: ${id}`),
 					...response.malformed.map((file) => `${t.malformed}: ${file}`),
 				];
+				const agentWidth = wide ? Math.floor(width * 0.24) : 0;
+				const fieldStart = wide ? agentWidth + 2 : 0;
+				const modelWidth = Math.max(
+					1,
+					Math.floor((width - fieldStart - 2) / 2),
+				);
+				const thinkingWidth = Math.max(1, width - fieldStart - modelWidth - 2);
+				// Column offsets are terminal cells, never styled string lengths.
+				function columns(agent: Label, model: Label, thinking: Label) {
+					const left = wide
+						? paint(agent) + " ".repeat(fieldStart - measure(agent.text))
+						: "";
+					return (
+						left +
+						paint(model) +
+						" ".repeat(
+							modelWidth + 2 - measure(model.text) - measure(model.mark ?? ""),
+						) +
+						paint(thinking)
+					);
+				}
+				const selected = rows[cursor];
+				const hasDifference = rows.some(
+					(row) => !row.folded && row.differences?.length,
+				);
+				function firstDiagnostic(size: number) {
+					const hidden = diagnostics.length - 1;
+					return alert(
+						ellipsize(
+							diagnostics[0] ?? "",
+							size,
+							hidden > 0 ? ` · ${t.hiddenShort}: ${hidden}` : "",
+						),
+					);
+				}
 				function introduction(space: number, searchable: boolean) {
 					if (space <= 0) return [];
-					const active = searchable && query !== "";
-					const search = [`${t.filter}: ${query}`, t.reset];
-					const labels = [
-						t.title,
-						...(profile && !settings ? [t.settings] : []),
-					];
-					if (searchable) {
-						if (active) labels.unshift(...search);
-						else labels.push(...search);
-						labels.push(t.difference);
-					}
-					// Count messages, not wrapped lines. Keep active search ahead of optional hints.
-					const reserved = Math.min(
-						space - (diagnostics.length ? 1 : 0),
-						active ? search.length : 1,
+					// Count messages, not wrapped lines. Preserve the active filter and first diagnostic.
+					const active = searchable && !!query;
+					const table = wide && !!selected;
+					const slots = Math.max(
+						diagnostics.length ? 1 : 0,
+						space - (table ? 1 + Number(active) : 1),
 					);
-					const slots = space - reserved;
 					const hidden =
 						diagnostics.length > slots ? diagnostics.length - slots + 1 : 0;
 					const notices = diagnostics
 						.slice(0, diagnostics.length - hidden)
-						.flatMap((label) => {
-							if (label === fileNotice?.address) {
-								const address = wrap(label, width);
+						.flatMap((label, i) => {
+							if (fileNotice && i === 1) {
+								const address = lines(alert(label));
 								if (diagnostics.length - 1 + address.length <= slots)
 									return address;
 							}
-							return [ellipsize(label, width)];
+							return [paint(alert(ellipsize(label, width)))];
 						});
-					if (hidden) {
+					if (hidden && slots === 1 && wide) {
+						notices.push(paint(firstDiagnostic(width)));
+					} else if (hidden) {
 						const label =
 							slots === 1 && hasConflict
 								? `${t.conflict} · ${t.hidden}`
 								: t.hidden;
-						notices.push(ellipsize(label, width, `: ${hidden}`));
+						notices.push(paint(alert(ellipsize(label, width, `: ${hidden}`))));
 					}
-					return [
-						...labels
-							.slice(0, space - notices.length)
-							.map((label) => ellipsize(label, width)),
-						...notices,
-					];
+					const remaining = space - notices.length;
+					const headings = table && remaining > Number(active);
+					const room = remaining - Number(headings);
+					const intro = room > (active ? 1 : 0) ? [titleBar()] : [];
+					if (searchable && intro.length < room) intro.push(searchBar(query));
+					if (hasDifference && intro.length < room)
+						intro.push(paint(alert(ellipsize(t.difference, width))));
+					intro.push(...notices);
+					if (headings)
+						intro.push(
+							columns(muted(t.card), muted(t.model), muted("Thinking")),
+						);
+					return intro;
 				}
-				const selected = rows[cursor];
 				if (!selected) {
 					const state = response.groups.length
-						? lines(t.noMatch, t.dismiss)
-						: lines(t.empty, t.hint, t.retryRead, t.dismiss);
+						? lines(
+								alert(t.noMatch),
+								muted(settings ? t.openSettings : t.dismiss),
+							)
+						: lines(
+								heading(t.empty),
+								muted(t.hint),
+								...(settings
+									? [muted(t.openSettings)]
+									: [heading(t.retryRead), muted(t.dismiss)]),
+							);
 					return [
 						...introduction(limit - state.length, response.groups.length > 0),
 						...state,
 					].slice(0, limit);
 				}
-				function groupTitle(
-					row: (typeof rows)[number],
-					compactWidth?: number,
-					status = "",
-				) {
+				type Row = (typeof rows)[number];
+				function groupTitle(row: Row, compactWidth?: number) {
 					const { name, roles } = row.group;
 					const count = query ? `${row.found} / ${roles.length}` : roles.length;
-					const suffix = ` · ${count}${status ? `  ${status}` : ""}`;
-					if (
-						status &&
-						compactWidth !== undefined &&
-						suffix.length + 2 > compactWidth
-					)
-						return ellipsize(status, compactWidth);
+					const suffix = ` · ${count}`;
+					const fold = name ? (row.folded ? "▸ " : "▾ ") : "";
+					const title = `${row === selected && onHeader && !settings ? "› " : ""}${fold}${name ?? t.ungrouped}`;
 					return ellipsize(
-						`${row === selected && onHeader && !settings ? "› " : ""}${name ?? t.ungrouped}`,
+						title,
 						compactWidth,
-						suffix,
+						compactWidth !== undefined && measure(suffix) + 6 > compactWidth
+							? ""
+							: suffix,
 					);
 				}
-				function entry(
-					row: (typeof rows)[number],
-					selected: boolean,
-					compactWidth?: number,
-				) {
+				function entry(row: Row, compact = false, introSpace = Infinity) {
 					const { name, header } = row.group;
-					return {
-						heading: lines(
-							groupTitle(row, compactWidth),
-							...(header ? values(header, name, null, compactWidth) : []),
-							...(header ? warning(header, false) : []),
-						),
-						body: row.folded
-							? []
-							: lines(
-									ellipsize(
-										`${selected && !onHeader && !settings ? "›" : " "} ${row.role}`,
-										compactWidth,
-									),
-									...values(row.current, name, row.differences, compactWidth),
-									...warning(row.current, false),
+					function record(isGroup: boolean, description: Description | null) {
+						const focused =
+							row === selected && isGroup === onHeader && !settings;
+						const max = compact ? (wide ? agentWidth : width) : undefined;
+						const title = isGroup
+							? groupTitle(row, max)
+							: ellipsize(`  ${focused ? "›" : " "} ${row.role}`, max);
+						const who =
+							isGroup && !focused
+								? ({ ...heading(title), color: "mdLink" } satisfies Label)
+								: focused
+									? heading(title)
+									: ({ text: title, color: "text" } satisfies Label);
+						// Use spare cells beside a warning or below a name, never replace field values.
+						const note =
+							isGroup && diagnostics.length && introSpace <= 0
+								? firstDiagnostic
+								: query &&
+										isGroup === row.folded &&
+										introSpace <= Number(!!diagnostics.length)
+									? (size: number) => heading(searchText(query, size))
+									: undefined;
+						if (!description)
+							return note
+								? [align(who, note(width - measure(title) - 2))]
+								: lines(who);
+						const differences = isGroup ? null : row.differences;
+						const [model, thinking] = fieldLabels(
+							description,
+							name,
+							differences,
+						);
+						function column(field: typeof model, size: number) {
+							const level = field.key === "thinking";
+							const value = !wide && level ? field.label : field.value;
+							const from = wide ? field.source : field.compact;
+							const fit = compact && wide ? size : undefined;
+							const mark =
+								fit !== undefined || measure(value + field.mark) <= size
+									? field.mark
+									: "";
+							const text = mark ? value : value + field.mark;
+							const values = wrap(
+								ellipsize(
+									text,
+									fit === undefined ? undefined : size - measure(mark),
 								),
+								size,
+							);
+							const sources = wrap(ellipsize(from, fit, field.inherited), size);
+							return [
+								...values.map(
+									(text): Label => ({
+										text,
+										mark,
+										color: level ? "thinkingHigh" : "text",
+										bold: isGroup,
+									}),
+								),
+								...sources.map((text) => ({ text, color: field.color })),
+							];
+						}
+						const models = column(model, modelWidth);
+						const levels = column(thinking, thinkingWidth);
+						const names = wide ? wrap(title, agentWidth) : [];
+						const notices = warnings(description, false);
+						const warning = notices[0];
+						const beside =
+							note &&
+							warning &&
+							measure(warning.text) + agentWidth + 2 <= width;
+						const below = note && !beside ? note(agentWidth) : undefined;
+						const content = wide ? [] : lines(who);
+						if (!wide && (models.length > 2 || levels.length > 2)) {
+							content.push(
+								...lines(
+									...values(
+										description,
+										name,
+										differences,
+										compact ? width : undefined,
+									),
+								),
+							);
+						} else {
+							for (
+								let i = 0;
+								i < Math.max(names.length, models.length, levels.length);
+								i++
+							) {
+								content.push(
+									columns(
+										i === 1 && below ? below : { ...who, text: names[i] ?? "" },
+										models[i] ?? muted(""),
+										levels[i] ?? muted(""),
+									),
+								);
+							}
+						}
+						return [
+							...content.map((text) => background(text, focused)),
+							...(beside
+								? [align(warning, note(width - measure(warning.text) - 2))]
+								: lines(...notices)),
+						];
+					}
+					return {
+						headerLines: record(true, header),
+						body: row.folded ? [] : record(false, row.current),
 					};
 				}
-				const hint = operations.open
-					? onHeader
-						? t.groupKeys
-						: t.editKeys
-					: selected.folded
-						? t.dismiss
-						: t.navigate;
-				let { heading, body } = entry(selected, true);
-				const reserved = (query ? 2 : 0) + (diagnostics.length ? 1 : 0);
-				let footer = lines(hint);
-				if (selected.group.name) {
-					const controls = lines(
-						selected.folded ? t.expand : t.fold,
-						operations.open || selected.folded ? hint : t.close,
-					);
-					const space = limit - heading.length - body.length - reserved;
+				const hint =
+					settings === "button"
+						? t.openSettings
+						: operations.open
+							? onHeader
+								? t.groupKeys
+								: t.editKeys
+							: selected.folded
+								? t.dismiss
+								: t.navigate;
+				let { headerLines, body } = entry(selected);
+				const reserved = Number(!!query) + Number(!!diagnostics.length);
+				let footer = lines(muted(hint));
+				if (selected.group.name && !settings) {
+					const action = operations.open || selected.folded ? hint : t.close;
+					const fold = selected.folded ? t.expand : t.fold;
+					const controls = wide
+						? lines(muted(`${fold} · ${action}`))
+						: lines(muted(fold), muted(action));
+					const space = limit - headerLines.length - body.length - reserved;
 					if (operations.open || selected.folded || controls.length <= space)
 						footer = controls;
 				}
 				const room = limit - footer.length;
-				// Compact the selection before dropping an active filter or the first notice.
-				if (heading.length + body.length > room - reserved)
-					({ heading, body } = entry(selected, true, width));
-				const available = room - heading.length - body.length;
-				if (available <= 0 && diagnostics.length) {
+				if (headerLines.length + body.length > room - reserved)
+					({ headerLines, body } = entry(selected, true));
+				const available = room - headerLines.length - body.length;
+				if (wide && available < reserved)
+					({ headerLines, body } = entry(selected, true, available));
+				if (!wide && available <= 0 && diagnostics.length) {
 					const hidden = `${t.hiddenShort}: ${diagnostics.length}`;
-					heading[0] = groupTitle(
-						selected,
-						width,
-						hasConflict ? `${t.conflict}  ${hidden}` : hidden,
-					);
+					const spare = width - measure(groupTitle(selected, width)) - 2;
+					const full = `${t.conflict}  ${hidden}`;
+					const status = hasConflict
+						? measure(full) <= spare
+							? full
+							: t.conflict
+						: hidden;
+					if (spare > 1)
+						headerLines[0] += paint(alert(`  ${ellipsize(status, spare)}`));
 				}
 				if (
+					selected.folded &&
+					query &&
+					!settings &&
+					available < reserved &&
+					(!wide || (diagnostics.length && available <= 0))
+				) {
+					const controls = wide ? `${t.expand} · ${hint}` : t.expand;
+					const spare = width - measure(controls) - 2;
+					if (spare > 1)
+						footer[0] = align(
+							muted(controls),
+							heading(searchText(query, spare)),
+						);
+				}
+				if (
+					!wide &&
 					query &&
 					!selected.folded &&
-					available <= (diagnostics.length ? 1 : 0)
+					available <= Number(!!diagnostics.length)
 				) {
 					const name = ellipsize(
-						`${onHeader ? " " : "›"} ${selected.role}`,
+						`${onHeader || settings ? " " : "›"} ${selected.role}`,
 						Math.floor(width / 2),
 					);
-					body[0] = ellipsize(`${name} · ${t.filter}: ${query}`, width);
+					body[0] = paint(
+						heading(
+							ellipsize(
+								`${name} · ${searchText(query, width - measure(name) - 3)}`,
+								width,
+							),
+						),
+					);
 				}
 				if (available < 0) {
 					if (selected.folded)
-						return [...heading.slice(0, Math.max(1, room)), ...footer].slice(
-							0,
-							limit,
-						);
+						return [
+							...headerLines.slice(0, Math.max(1, room)),
+							...footer,
+						].slice(0, limit);
 					if (!fileNotice && body.length + 1 <= room)
 						return [
-							...heading.slice(0, room - body.length),
+							...headerLines.slice(0, room - body.length),
 							...body,
 							...footer,
 						];
 					const short = [
-						...heading.slice(0, 1),
+						...headerLines.slice(0, 1),
 						...body.slice(0, 1),
-						...values(
-							selected.current,
-							selected.group.name,
-							selected.differences,
-							width,
-							true,
+						...lines(
+							...values(
+								selected.current,
+								selected.group.name,
+								selected.differences,
+								width,
+								true,
+							),
 						),
 					];
 					if (selected.current.reason || fileNotice)
@@ -1141,23 +1746,25 @@ export function bindMenu(operations: Operations) {
 					);
 				}
 				const intro = introduction(available, true);
-				const capacity = room - intro.length;
+
+				const capacity = limit - footer.length - intro.length;
 				const page: string[] = [];
 				for (const [i, row] of rows.entries()) {
-					const section = i === cursor ? { heading, body } : entry(row, false);
+					const section = i === cursor ? { headerLines, body } : entry(row);
 					const showHeader = rows[i - 1]?.group !== row.group;
 					if (
 						page.length +
 							section.body.length +
-							(showHeader ? section.heading.length : 0) >
+							(showHeader ? section.headerLines.length : 0) >
 						capacity
 					) {
 						if (i > cursor) break;
 						page.length = 0;
 					}
-					if (!page.length || showHeader) page.push(...section.heading);
+					if (!page.length || showHeader) page.push(...section.headerLines);
 					page.push(...section.body);
 				}
+				if (page.length < capacity) footer.unshift(rule());
 				return [...intro, ...page, ...footer];
 			}
 			function navigate(key: string) {
@@ -1211,19 +1818,40 @@ export function bindMenu(operations: Operations) {
 			}
 			return {
 				render(width: number) {
-					if (busy) return wrap(t.busy, width).slice(0, height?.() ?? Infinity);
-					const rows = render(width);
-					const top =
-						settings === "button"
-							? [`› ${t.settings}`, languageNotice].filter(Boolean)
-							: [];
-					if (profile && !profile.save && !settings && !editor && !details)
-						top.push(t.languageRead);
-
-					return [...top.flatMap((label) => wrap(label, width)), ...rows].slice(
-						0,
-						height?.() ?? Infinity,
-					);
+					if (busy)
+						return wrap(t.busy, width)
+							.slice(0, height?.() ?? Infinity)
+							.map((text) => theme?.fg("muted", text) ?? text);
+					const limit = height?.() ?? Infinity;
+					const top: string[] = [];
+					if (settings === "button") {
+						const button = ellipsize(`› ${t.settings}`, width);
+						top.push(
+							" ".repeat(Math.max(0, width - measure(button))) +
+								(theme
+									? theme.bg("selectedBg", theme.fg("accent", button))
+									: button),
+						);
+						if (languageNotice)
+							top.push(
+								...wrap(languageNotice, width).map(
+									(text) => theme?.fg("success", text) ?? text,
+								),
+							);
+					} else if (
+						profile &&
+						!profile.save &&
+						!settings &&
+						!editor &&
+						!details
+					) {
+						top.push(
+							...wrap(t.languageRead, width).map(
+								(text) => theme?.fg("error", text) ?? text,
+							),
+						);
+					}
+					return [...top.slice(0, limit), ...render(width, limit - top.length)];
 				},
 				handleInput(data: string) {
 					if (busy) return;
@@ -1231,6 +1859,7 @@ export function bindMenu(operations: Operations) {
 					if (key === undefined) return;
 					// Pi can deliver a burst of typed characters in one event loop turn.
 					if (picker && (key === "\x1b[D" || key === "\x1b[C")) {
+						requiredHeight = undefined;
 						pickerOffset = Math.max(
 							0,
 							pickerOffset + (key === "\x1b[D" ? -1 : 1),
@@ -1266,7 +1895,15 @@ export function bindMenu(operations: Operations) {
 					} else if (editor) pending = change(editor, key);
 					else if (key === "\r" && canReload()) pending = reload();
 					else if (operations.open && active && response.kind !== "denied") {
-						if (response.kind === "preview" && key === "g" && group)
+						if (response.kind === "preview" && group && direction(key)) {
+							previewGroup = direction(key) > 0;
+							return redraw();
+						}
+						if (
+							response.kind === "preview" &&
+							group &&
+							(key === "g" || (key === "\r" && previewGroup))
+						)
 							pending = open({ group });
 						else if (key === "\r")
 							pending =
@@ -1279,7 +1916,7 @@ export function bindMenu(operations: Operations) {
 						redraw();
 						return pending
 							.catch(() => {
-								notice = () => t.writeFailed;
+								notice = () => alert(t.writeFailed);
 							})
 							.finally(() => {
 								busy = false;
@@ -1301,6 +1938,7 @@ export function bindMenu(operations: Operations) {
 				},
 				invalidate() {
 					requiredHeight = undefined;
+					reviewSize = "";
 				},
 			};
 		}
@@ -1313,12 +1951,13 @@ export function registerMenu(
 ) {
 	pi.registerCommand("agent-models", {
 		async handler(_args, ctx) {
-			await ctx.ui.custom<void>((tui, _theme, _keys, done) => {
+			await ctx.ui.custom<void>((tui, theme, _keys, done) => {
 				// The profile (and thus the locale) is itself part of the initial read.
 				const height = () => Math.max(1, (tui.terminal?.rows ?? Infinity) - 3);
 				let panel:
 					| ReturnType<Awaited<ReturnType<typeof open>>["component"]>
 					| undefined;
+				let renderedColumns: number | undefined;
 				let closed = false,
 					failed = false;
 				const redraw = () => {
@@ -1330,7 +1969,7 @@ export function registerMenu(
 				};
 				open(ctx.cwd).then(
 					({ component }) => {
-						panel = component(redraw, close, height);
+						panel = component(redraw, close, height, theme);
 						redraw();
 					},
 					() => {
@@ -1340,12 +1979,18 @@ export function registerMenu(
 				);
 				return {
 					render(width) {
+						renderedColumns = tui.terminal?.columns;
 						if (panel) return panel.render(width);
 						return [en, ru]
-							.flatMap((t) => wrap(failed ? t.readFailed : t.loading, width))
+							.flatMap((t) =>
+								wrap(failed ? t.readFailed : t.loading, width).map(
+									(line) => theme?.fg(failed ? "error" : "muted", line) ?? line,
+								),
+							)
 							.slice(0, height());
 					},
 					handleInput(data) {
+						if (renderedColumns !== tui.terminal?.columns) panel?.invalidate();
 						if (panel) return panel.handleInput(data);
 						if (decodeKey(data) === "\x1b") close();
 					},
