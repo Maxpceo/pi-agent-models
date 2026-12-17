@@ -160,15 +160,24 @@ async function pendingSave(cwd: string, shared: boolean) {
 		return panel.render(120).join("\n");
 	};
 	const draft = shared
-		? await press("\r", "p", "\x1b[B", "\r", "t", "\r")
-		: await press("g", "u", "\r", "m", "\r");
-	expect(draft).toContain("s Save");
+		? await press(
+				"\r",
+				"p",
+				"\x1b[B",
+				"\r",
+				"t",
+				"\x1b[H",
+				"\x1b[B",
+				"\x1b[B",
+				"\r",
+				"s",
+			)
+		: await press("g", "u", "\r", "m", "\x1b[B", "\r", "s");
+	expect(draft).toContain("› Save changes");
 	return async (installed: boolean) => {
 		const writes = vi.spyOn(storage, "replace");
 		try {
-			expect(await press(...(shared ? ["s", "\r"] : ["s"]))).toContain(
-				"Saved ·",
-			);
+			expect(await press("\r")).toContain("Saved ·");
 			expect(writes).toHaveBeenCalledTimes(installed ? 0 : 1);
 		} finally {
 			writes.mockRestore();

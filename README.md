@@ -153,10 +153,10 @@ resumed sessions or atomicity between the check and Pi reading its settings.
 
 ## Menu language
 
-From the agent list or an assignment card, press Tab to focus **Settings**,
-Enter to open it and Enter on **Language / Язык**. Use ↑/↓ and Enter to
-apply the mode immediately. Esc returns focus to Settings; Tab returns to
-the list or card. This does not save the assignment draft.
+Press Tab in the list for **Sections · Settings**, then ↓ and Enter on
+**Language / Язык**. From a card use Tab, Enter. Choose a mode with ↑/↓
+and Enter to apply it immediately. Esc backs out one level. Changing language
+never saves the assignment draft. Tab leaves a model or Thinking picker alone.
 
 - **Auto** (default) shows the detected language. The first nonempty value of
   `LC_ALL`, `LC_MESSAGES`, `LANG` determines the locale. Russian locales use
@@ -182,30 +182,29 @@ Use ← to collapse and → to expand. Search includes hidden agents and shows
 matches / total. Clearing the search restores the previous expansion state.
 In a single-agent preview, ↓ then Enter opens its named group (`g`).
 
-The card opens on **Model**. Press Enter to open it, ↓ then Enter for
-**Thinking**, or ↑ to reach the save scope. On long cards you may need to
-press ↑ several times. Use ↑/↓ to move between controls and scroll long
-sections. Enter acts on the focused control; choosing an
-option or pressing Esc in a picker returns to that control. Changes appear
-in an unsaved forecast below the current settings. Group forecasts include
-members hidden by search. Letter shortcuts are optional.
+The card opens on **Model**. Press ↑ for the destination or ↓ for **Thinking**.
+Use Home/End for the first/last action, ↑/↓ to move and Enter to open.
+PgUp/PgDn scroll details without changing focus. The narrow list pins both
+sources below the selected record; wide lists put sources under the values.
 
-- Choose **Model** (`m`) or **Thinking** (`t`), then ↑/↓ and Enter. Only supported
-  levels are offered. Type part of a provider/model ID to filter, Ctrl+U to
-  clear. Use ←/→ to scroll a name taller than the picker. `›` marks focus and
-  `✓` the assignment. Esc returns without applying;
-  the agent and model lists remember their filters and cursors independently.
-  **Follow Pi** omits the flag even if the group sets it.
-  **Remove override** resumes lookup; **Reset both** (`r`) removes both overrides.
-- In a group, **Reset a member** (`u`) previews removing one member’s overrides
-  in the selected scope. Use ←/→ to read a long preview. Enter applies it to
-  the draft; Esc cancels just that step. Esc on the card discards
-  the draft. Preview, navigation and cancellation never edit assignments.
-  Reading a valid shared file does refresh its private copy (see below).
-- Select **Save changes** and press Enter (or press `s`) to save for your profile in this project
-  until reset. Fix incompatible pairs explicitly by changing the level or model. No downgrade
-  is automatic. On failure you can keep editing the draft.
-  Reopening the menu and every new launch read the file again, without restart.
+- Open **Model** (`m`) or **Thinking** (`t`). `›` marks focus. Enter on `✓`
+  keeps the current choice, even if it is missing from the catalog. Inheriting
+  `high` differs from setting `high` explicitly. Type part of a provider/model
+  ID to filter. Esc clears a search first, then backs out. Agent and model
+  filters are independent. Prohibited choices show the reason and cannot
+  replace the draft. Correct incompatible pairs explicitly; no automatic downgrade.
+- **Reset and Pi defaults** lets you remove overrides or **Follow Pi** (omit
+  the flag). **Reset both** (`r`) removes both. In a group use ←/→ on a member
+  to choose the field to edit separately. A saved member change survives
+  cancellation of the group draft. **Reset a member** (`u`) previews removal
+  in the selected scope; Enter applies it to the group draft. Repeat to undo.
+- Compare **Current** and **After saving**. Select **Save changes** (`s` focuses
+  it) and press Enter on the visible summary. For example, change Thinking from
+  inherited `high` to supported `max`, then press End, ↑, Enter. My settings
+  apply only to your profile in this project until reset. With a draft, Esc
+  offers **Stay** or **Discard changes and exit**. Discard requires the full
+  warning and both choices to be visible. It does not write assignments.
+  Reading a valid shared file refreshes its private copy (see below).
 
 In both **My settings** and **Project settings**, saves briefly wait for
 other editors in the same project, including linked worktrees. Independent
@@ -213,7 +212,7 @@ changes and identical choices merge automatically. If two edits disagree
 on one field, compare **Already saved** and **My draft**. Removing an
 override is different from following Pi. Use ↑/↓ and Enter to keep a value
 and retry the save, or Esc to keep editing the entire draft without writing.
-If the names do not fit, use ←/→ to scroll through them together.
+For a shared edit, check the recalculated summary and confirm again.
 The question holds no lock. The editor rereads both files, asks again if
 there is a new conflict and checks compatibility before writing.
 
@@ -256,9 +255,15 @@ hides it. Compatibility is checked for your own effective model and Thinking.
 Compare the assignment with **After saving**, including exceptions. Personal
 settings still win: remove the corresponding field under **My settings** for
 the role or group shown as the source. Choose **Save changes** (`s`) to review
-the path, audience and forecast. Scroll with ↑/↓ until the confirmation appears.
-If the full path and Git notice do not fit, enlarge the panel. Esc returns to
-editing; a separate Enter confirms the shared write.
+the path, audience and forecast. `→` marks a changed result (including a
+source change), `=` an unchanged result. The filter does not reduce the group.
+
+Confirmation needs at least **38 columns × 16 rows** and a complete visible
+summary. Enlarge the window if necessary. For long values or rosters read all
+required pages with PgUp/PgDn. Enter in details only restores the summary;
+press Enter again after it appears. Resize or a changed forecast can require
+another review. Esc with a draft asks whether to discard it; choose **Stay**
+to edit. On failure check the reason, then retry. Reopen to verify the result.
 
 Only `.pi/agent-models.json` in the verified **main worktree** changes, even
 from a linked checkout or subdirectory. Outside Git it belongs to the project

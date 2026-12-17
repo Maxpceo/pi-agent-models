@@ -670,7 +670,7 @@ test("missing or malformed main worktree information refuses both menu and launc
 	} as const;
 	for (const request of [list, { ...list, catalog: { architect: null } }]) {
 		const screen = await bindMenu(ops)(request, "ru");
-		expect(screen.component(vi.fn(), vi.fn()).render(38)).toContain(
+		expect(screen.component(vi.fn(), vi.fn()).render(38).join(" ")).toContain(
 			"Не подтверждена основная копия",
 		);
 		expect(
@@ -1130,10 +1130,15 @@ test("lost main checkout after review keeps the linked file and draft intact; va
 	};
 	const card = (await app.menu(request, "en")).component(vi.fn(), vi.fn());
 	const edit = async (...keys: string[]) => {
-		for (const key of keys) await card.handleInput(key);
+		for (const key of keys) {
+			await card.handleInput(key);
+			card.render(200);
+		}
 		return card.render(200).join("\n");
 	};
-	expect(await edit("\r", "p", "\x1b[B", "\r", "m", "\r", "s")).toContain(main);
+	expect(
+		await edit("\r", "p", "\x1b[B", "\r", "m", "beta", "\r", "s"),
+	).toContain(main);
 	expect(readFileSync(copy("profile"), "utf8")).toBe(original);
 	vi.stubEnv("PI_CODING_AGENT_DIR", join(home, "second"));
 	const next = original.replace("alpha", "extended");
@@ -1147,7 +1152,7 @@ test("lost main checkout after review keeps the linked file and draft intact; va
 	const refusal = await edit("\r");
 	expect(refusal).toMatch(/Git discovery failed|Main worktree not verified/);
 	expect(refusal).toContain("Project settings");
-	expect(refusal).toContain("After saving\nModel: demo/beta");
+	expect(refusal).toContain("demo/beta");
 	expect(readFileSync(shadow, "utf8")).toBe(foreign);
 	expect(readFileSync(join(moved, ".pi/agent-models.json"), "utf8")).toBe(next);
 });
@@ -1193,7 +1198,7 @@ function concurrentEditor(cwd: string) {
   hold=stop;
   if(role) panel=(await app.menu({...input,role},'en')).component(()=>{},()=>{});
   for(const key of keys){await panel.handleInput(key);panel.render(120)}
-  send(panel.render(120).join('\\n'));
+  send(panel.render(120).map(line=>line.slice(5,-5).trimEnd()).join('\\n'));
  });
  `,
 			cwd,
@@ -1259,7 +1264,7 @@ const concurrentCases = [
 	{
 		name: "roles",
 		role: "code-reviewer",
-		keys: ["m", "\r"],
+		keys: ["m", "alpha", "\r"],
 		expected: {
 			architect: { model: "demo/beta" },
 			"code-reviewer": { model: "demo/alpha" },
@@ -1268,13 +1273,13 @@ const concurrentCases = [
 	{
 		name: "fields",
 		role: "architect",
-		keys: ["t", "\r"],
+		keys: ["t", "\x1b[H", "\x1b[B", "\x1b[B", "\r"],
 		expected: { architect: { model: "demo/beta", thinking: "off" } },
 	},
 	{
 		name: "identical",
 		role: "architect",
-		keys: ["m", "\x1b[B", "\r", "t", "\r"],
+		keys: ["m", "beta", "\r", "t", "\x1b[H", "\x1b[B", "\x1b[B", "\r"],
 		expected: { architect: { model: "demo/beta", thinking: "off" } },
 	},
 ];
@@ -1297,27 +1302,30 @@ for (const scope of ["personal", "project"] as const) {
 					const first = agents[reverse ? 1 : 0],
 						second = agents[reverse ? 0 : 1];
 					const edit = shared ? ["\r", "p", "\x1b[B", "\r"] : ["\r"];
-					const save = shared ? ["s", "\r"] : ["s"];
+					const save = ["s", "\r"];
 					try {
 						const opened = await Promise.all([
-							agents[0].press([...edit, "m", "\x1b[B", "\r"], "architect"),
+							agents[0].press([...edit, "m", "beta", "\r"], "architect"),
 							agents[1].press([...edit, ...keys], role),
 						]);
-						for (const screen of opened) expect(screen).toContain("s Save");
+						for (const screen of opened)
+							expect(screen).toContain("Save changes");
 						expect(existsSync(path)).toBe(false);
-						if (race) {
-							for (const result of await overlap(
-								first,
-								second,
-								save,
-								save,
-								path,
-							))
-								expect(result).toContain("Saved ·");
-						} else {
-							expect(await first.press(save)).toContain("Saved ·");
-							expect(await second.press(save)).toContain("Saved ·");
-						}
+						const [saved, review] = race
+							? await overlap(first, second, save, save, path)
+							: [await first.press(save), await second.press(save)];
+						expect(saved).toContain("Saved ·");
+						if (
+							shared &&
+							role === "architect" &&
+							!(reverse && keys.includes("beta"))
+						) {
+							expect(review).toContain("Settings changed. Review");
+							expect(review).toContain("› Save changes");
+							expect(review).toContain("demo/beta · off");
+							expect(review).toContain("Project · Role");
+							expect(await second.press(["\r"])).toContain("Saved ·");
+						} else expect(review).toContain("Saved ·");
 						const bytes = readFileSync(path, "utf8");
 						expect(JSON.parse(bytes)).toEqual({
 							version: 1,
@@ -1329,7 +1337,7 @@ for (const scope of ["personal", "project"] as const) {
 							const source = shared ? "Project" : "Personal";
 							const origin = `${source} · Role`;
 							const field = (value: string) =>
-								`${value.padEnd(120 - origin.length)}${origin}`;
+								`${value.padEnd(110 - origin.length)}${origin}`;
 							expect(screen).toContain(field("Model: demo/beta"));
 							if (role === "architect")
 								expect(screen).toContain(field("Thinking: off"));
@@ -1358,11 +1366,11 @@ for (const scope of ["personal", "project"] as const) {
 		const shared = scope === "project";
 		const path = shared ? join(root, ".pi/agent-models.json") : personalPath();
 		const edit = shared ? ["\r", "p", "\x1b[B", "\r"] : ["\r"];
-		const save = shared ? ["s", "\r"] : ["s"];
+		const save = ["s", "\r"];
 		try {
-			await writer.press([...edit, "m", "\r"], "architect");
+			await writer.press([...edit, "m", "alpha", "\r"], "architect");
 			await reviewer.press(
-				[...edit, "m", "\x1b[B", "\r", "t", "\r"],
+				[...edit, "m", "beta", "\r", "t", "\x1b[H", "\x1b[B", "\x1b[B", "\r"],
 				"architect",
 			);
 			expect(await writer.press(save)).toContain("Saved ·");
@@ -1370,7 +1378,7 @@ for (const scope of ["personal", "project"] as const) {
 			expect(await reviewer.press(save)).toContain("Already saved: demo/alpha");
 			expect(readFileSync(path)).toEqual(bytes);
 			expect(
-				await writer.press(["m", "\x1b[B", "\x1b[B", "\r", ...save]),
+				await writer.press(["m", "\x1b[H", "\x1b[B", "\r", ...save]),
 			).toContain("Saved ·");
 			const latest = readFileSync(path);
 			expect(await reviewer.press(["\x1b[B", "\r"])).toContain(
@@ -1378,8 +1386,21 @@ for (const scope of ["personal", "project"] as const) {
 			);
 			expect(readFileSync(path)).toEqual(latest);
 			expect(
-				await writer.press([...edit, "m", "\r", ...save], "code-reviewer"),
+				await writer.press(
+					[...edit, "m", "alpha", "\r", ...save],
+					"code-reviewer",
+				),
 			).toContain("Saved ·");
+			if (shared) {
+				const merged = await reviewer.press(["\r"]);
+				expect(merged).toContain("› Save changes");
+				expect(merged).toContain("demo/extended · off");
+				expect(merged).toContain("Project · Role · Pi");
+				expect(merged).toContain("All project participants");
+				expect(JSON.parse(readFileSync(path, "utf8")).roles.architect).toEqual({
+					model: "pi",
+				});
+			}
 			expect(await reviewer.press(["\r"])).toContain("Saved ·");
 			expect(JSON.parse(readFileSync(path, "utf8")).roles).toEqual({
 				architect: { model: "pi", thinking: "off" },
@@ -1400,20 +1421,29 @@ test.each([true, false])(
 		const projectPath = join(root, ".pi/agent-models.json");
 		try {
 			expect(
-				await personal.press(
-					["\r", "t", "\x1b[B", "\x1b[B", "\r"],
-					"architect",
-				),
-			).toContain("Thinking: max");
+				await personal.press(["\r", "t", "\x1b[F", "\r"], "architect"),
+			).toContain("max");
 			expect(
 				await shared.press(
-					["\r", "p", "\x1b[B", "\r", "m", "\x1b[B", "\r"],
+					["\r", "p", "\x1b[B", "\r", "m", "beta", "\r"],
 					"architect",
 				),
-			).toContain("Model: demo/beta");
+			).toContain("demo/beta");
 			const [saved, refused] = personalFirst
-				? await overlap(personal, shared, ["s"], ["s", "\r"], personalPath())
-				: await overlap(shared, personal, ["s", "\r"], ["s"], projectPath);
+				? await overlap(
+						personal,
+						shared,
+						["s", "\r"],
+						["s", "\r"],
+						personalPath(),
+					)
+				: await overlap(
+						shared,
+						personal,
+						["s", "\r"],
+						["s", "\r"],
+						projectPath,
+					);
 			expect(saved).toContain("Saved ·");
 			expect(refused).toContain(
 				"Incompatible Thinking\nChoose a supported level: off, high",
@@ -1432,4 +1462,202 @@ test.each([true, false])(
 		}
 	},
 	15000,
+);
+
+test("shared assignment frames in a linked subdirectory bind the path, affected role and exception before commit", async () => {
+	const linked = repo();
+	const path = join(dir(join(root, ".pi")), "agent-models.json");
+	const old = JSON.stringify({
+		version: 1,
+		roles: {},
+		groups: { strong: { model: "demo/opus", thinking: "high" } },
+	});
+	writeFileSync(path, old);
+	const { wire } = await import("../src/startup/wire.js");
+	const app = wire(
+		async (actions, target) =>
+			mockFacts({
+				model:
+					actions.model.action === "send"
+						? actions.model.value
+						: "demo/default",
+				thinking: "high",
+			})(actions, target),
+		async () => ["demo/sonnet"],
+	);
+	const data = {
+		protocolVersion: 1 as const,
+		discovery: true as const,
+		user: "demo",
+		session: "sample",
+		cwd: dir(join(linked, "sub")),
+		catalog: { architect: "strong", "code-reviewer": "strong" },
+		assignments: {
+			personal: { roles: { "code-reviewer": { model: "demo/beta" } } },
+		},
+	};
+	const view = await app.menu(data, "en");
+	let height = 27;
+	const panel = view.component(vi.fn(), vi.fn(), () => height);
+	const press = async (...keys: string[]) => {
+		for (const key of keys) {
+			await panel.handleInput(key);
+			panel.render(83);
+		}
+		return panel.render(83).join("\n");
+	};
+	const up = "\x1b[A",
+		down = "\x1b[B",
+		enter = "\r";
+	const indexes = () =>
+		[root, linked].map((cwd) => git(cwd, "ls-files", "--stage"));
+	const before = indexes();
+	expect(await press(up, enter, "p", down, enter, "m")).toContain(
+		"› ✓ demo/opus",
+	);
+	const summary = await press(enter, "m", "sonnet", enter, "\x1b[F", up);
+	expect(summary).toContain("1/2");
+	expect(summary).toMatch(/→ architect/);
+	expect(summary).toMatch(/= code-reviewer .*Personal/);
+	expect(summary).toContain("Git");
+	expect(summary).toContain("publication");
+	expect(summary.replaceAll(/\s*│\s*\n\s*│\s*/g, "")).toContain(path);
+	await press("\x1b[6~");
+	await panel.handleInput(enter);
+	await panel.handleInput(enter);
+	expect(readFileSync(path, "utf8")).toBe(old);
+	height = 15;
+	await press(enter);
+	expect(readFileSync(path, "utf8")).toBe(old);
+	height = 27;
+	await press();
+	await press(enter);
+	expect(JSON.parse(readFileSync(path, "utf8")).groups.strong.model).toBe(
+		"demo/sonnet",
+	);
+	expect(indexes()).toEqual(before);
+	expect(existsSync(join(linked, ".pi/agent-models.json"))).toBe(false);
+});
+
+test.each([
+	["ru", false],
+	["en", false],
+	["ru", true],
+	["en", true],
+] as const)(
+	"compact %s project summary shows all four members, refusing an oversized or lossy path, both fields=%s",
+	async (lang, both) => {
+		const { storage } = await import("../src/infrastructure/index.js");
+		const { wire } = await import("../src/startup/wire.js");
+		const model = "anthropic/claude-sonnet-4-6";
+		const app = wire(
+			async (actions, target) =>
+				mockFacts({
+					model:
+						actions.model.action === "send"
+							? actions.model.value
+							: "demo/alpha",
+					thinking:
+						actions.thinking.action === "send" ? actions.thinking.value : "low",
+				})(actions, target),
+			async () => [model],
+		);
+		dir(join(root, ".pi/agents"));
+		const names = [
+			"test-supervisor",
+			"documentation-expert",
+			"plan-consistency-reviewer",
+			"plan-dead-zone-reviewer",
+		];
+		const data = {
+			protocolVersion: 1 as const,
+			discovery: true as const,
+			user: "demo",
+			session: "sample",
+			cwd: sub,
+			catalog: Object.fromEntries(names.map((role) => [role, "cheap"])),
+			assignments: {
+				personal: {
+					roles: {
+						"documentation-expert": {
+							model: "demo/beta",
+							...(both ? { thinking: "off" } : {}),
+						},
+					},
+				},
+			},
+		};
+		const short = "/example/project/.pi/agent-models.json";
+		const address = vi.spyOn(storage, "sharedFile");
+		const replace = vi.spyOn(storage, "replace").mockResolvedValue("saved");
+		const read = vi.spyOn(storage, "read").mockImplementation(async (path) =>
+			!path.endsWith("/.pi/agent-models.json")
+				? null
+				: {
+						document: {
+							version: 1,
+							roles: {},
+							groups: { cheap: { model: "demo/alpha", thinking: "low" } },
+						},
+						raw: "{}",
+					},
+		);
+		const copy = vi.spyOn(storage, "remember").mockResolvedValue(true);
+		try {
+			for (const path of [
+				`/${"x".repeat(800)}/.pi/agent-models.json`,
+				`/名${"\u0301".repeat(200)}/.pi/agent-models.json`,
+				short,
+			]) {
+				address.mockReturnValue(path);
+				const ui = (await app.menu(data, lang)).component(
+					vi.fn(),
+					vi.fn(),
+					() => 16,
+				);
+				for (const k of [
+					"\x1b[A",
+					"\r",
+					"p",
+					"\x1b[B",
+					"\r",
+					"m",
+					"sonnet",
+					"\r",
+					"s",
+				]) {
+					await ui.handleInput(k);
+					ui.render(38);
+				}
+				const frame = ui
+					.render(38)
+					.map((l) => l.slice(2, -2).trimEnd())
+					.join("");
+				if (path === short) {
+					expect(frame).toContain(short);
+					expect(frame).toContain("3/4");
+					if (both) {
+						expect(frame).toContain(lang === "ru" ? "Модель" : "Model");
+						expect(frame).toContain("Thinking");
+					}
+					for (const role of names)
+						expect(frame).toContain(
+							(role === "documentation-expert" ? "= " : "→ ") + role,
+						);
+					expect(frame).toContain(lang === "ru" ? "Мои настройки" : "Personal");
+					expect(frame).toContain("Git");
+					expect(frame).toContain(
+						lang === "ru" ? "после публикации" : "after publication",
+					);
+				} else expect(frame).toContain(lang === "ru" ? "Увеличьте" : "Enlarge");
+				await ui.handleInput("\r");
+				expect(replace).toHaveBeenCalledTimes(path === short ? 1 : 0);
+			}
+		} finally {
+			address.mockRestore();
+			replace.mockRestore();
+			read.mockRestore();
+			copy.mockRestore();
+		}
+	},
 );

@@ -116,8 +116,9 @@ export type List = Version & {
 };
 type OpenResult = Editor | (Denied & { affected?: string[] });
 type SaveOutcome = SaveStatus | Editor | Denied;
-type CommitResult = SaveOutcome | FieldConflict;
+type CommitResult = SaveOutcome | (FieldConflict & { refreshed?: Editor });
 export type Conflict = FieldConflict & {
+	refreshed?: Editor;
 	resolve: (keep: Resolution["keep"]) => Promise<SaveResult>;
 };
 type SaveResult = SaveOutcome | Conflict;
@@ -155,39 +156,65 @@ export type Storage = {
 };
 export type Models = () => Promise<string[]>;
 type Subject = { role: string } | { group: string };
-type Edit = { member?: string; field?: Field; value?: string };
+type Edit = { undo?: boolean; member?: string; field?: Field; value?: string };
 type SaveStatus =
 	| Awaited<ReturnType<Storage["replace"]>>
 	| "conflict"
 	| "writeFailed"
 	| "locked"
 	| PersonalError;
-export type Editor = {
+type Review = {
+	describeSharedChange: boolean;
+	reviewShared?: boolean;
+	previewOnly?: boolean;
+};
+type Assignment = Partial<Record<Field, string>>;
+type Projection = {
+	before: Assignment;
+	assignment: Assignment;
+	current: Description;
+	proposed: Description;
+};
+function impact(card: Editor) {
+	function row(p: Projection) {
+		return (["model", "thinking"] as const).map((field) => [
+			p.before[field],
+			p.assignment[field],
+			p.current[field],
+			p.proposed[field],
+			p.current.reason,
+			p.proposed.reason,
+		]);
+	}
+	return JSON.stringify([
+		card.importsProject,
+		card.destination,
+		row(card),
+		card.members.map((m) => [m.role, row(m)]),
+	]);
+}
+export type Editor = Projection & {
 	scope: EditScope;
 	destination: string;
 	changed: boolean;
-	assignment: Partial<Record<Field, string>>;
 	importsProject: boolean;
 	fileNotice?: FileNotice;
 	name: string;
 	group: string | null;
-	current: Description;
-	proposed: Description;
 	assignmentIssue?: Pick<Description, "reason" | "fix">;
-	members: {
+	members: (Projection & {
 		role: string;
 		differences: Field[];
-		proposed: Description;
 		projectOverride?: {
 			before: Partial<Record<Field, string>>;
 			after: Partial<Record<Field, string>>;
 		};
-	}[];
+	})[];
 	models: string[];
 	levels: string[];
 	canSave: boolean;
 	edit: (edit: Edit) => Promise<Editor>;
-	save: (options?: { describeSharedChange: boolean }) => Promise<SaveResult>;
+	save: (options?: Review) => Promise<SaveResult>;
 };
 type Selected = {
 	response: Preview | Denied;
@@ -236,6 +263,7 @@ export type Operations = {
 		input: ListInput,
 		subject: Subject,
 		scope?: EditScope,
+		menu?: boolean,
 	) => Promise<OpenResult>;
 	list: (input: unknown) => Promise<List | Denied>;
 	selected: (input: unknown) => Promise<Selected>;
@@ -814,6 +842,7 @@ export function createOperations(
 		store: Storage,
 		choices: Models,
 		scope: EditScope = "personal",
+		menu = false,
 	) {
 		const input = structuredClone(raw);
 		const role = "role" in subject ? subject.role : null;
@@ -857,6 +886,8 @@ export function createOperations(
 				return refuse("failed");
 			}
 			type PendingSave = {
+				impact: string;
+				filePresent: boolean;
 				base: Layer;
 				draft: Layer;
 				importsProject: boolean;
@@ -864,15 +895,18 @@ export function createOperations(
 			};
 			async function save(
 				pending: PendingSave,
-				describeSharedChange: boolean,
+				review: Review,
 				answers: Resolution[] = pending.retry,
+				answered = false,
 			): Promise<SaveResult> {
 				try {
 					const result = await store.lock(project, async () => {
 						for (let remaining = 3; remaining > 0; remaining--) {
 							const outcome = await commit(
 								pending,
-								remaining === 1 && describeSharedChange,
+								remaining === 1 && review.describeSharedChange,
+								review,
+								answered,
 								answers,
 							);
 							if (outcome !== "changed") return outcome;
@@ -888,10 +922,22 @@ export function createOperations(
 					return {
 						...result,
 						resolve: (keep) =>
-							save(pending, describeSharedChange, [
-								...answers,
-								{ ...result, keep },
-							]),
+							save(
+								pending,
+								review,
+								[
+									...answers,
+									{
+										kind: result.kind,
+										name: result.name,
+										field: result.field,
+										saved: result.saved,
+										draft: result.draft,
+										keep,
+									},
+								],
+								true,
+							),
 					};
 				} catch {
 					pending.retry = answers;
@@ -899,8 +945,16 @@ export function createOperations(
 				}
 			}
 			async function commit(
-				{ base, draft, importsProject }: PendingSave,
+				{
+					base,
+					draft,
+					importsProject,
+					impact: approved,
+					filePresent,
+				}: PendingSave,
 				describeSharedChange: boolean,
+				review: Review,
+				answered: boolean,
 				answers: Resolution[],
 			) {
 				return prepare(input, "list", async (fresh): Promise<CommitResult> => {
@@ -925,7 +979,31 @@ export function createOperations(
 						draft,
 						answers,
 					);
-					if ("field" in merged) return merged;
+					if ("field" in merged) {
+						if (!review.previewOnly) return merged;
+						// A nested write is already durable. Esc cancels the entire series of
+						// answers, not the write. Only disputed fields keep their old ancestor.
+						const saved = fresh.assignments[scope] ?? {};
+						const comparison = structuredClone(saved);
+						const unresolved: Resolution[] = [];
+						for (;;) {
+							const full = reconcile(base, saved, draft, unresolved);
+							if (!("field" in full))
+								return {
+									...merged,
+									refreshed: await forecast(fresh, full, comparison),
+								};
+							const { kind, name, field } = full;
+							setAncestor(
+								comparison,
+								kind,
+								name,
+								field,
+								base[kind]?.[name]?.[field],
+							);
+							unresolved.push({ ...full, keep: "draft" });
+						}
+					}
 					if (!validLayer(merged)) return refuse(invalid);
 					const checked = await forecast(fresh, merged);
 					const transient = [
@@ -952,7 +1030,16 @@ export function createOperations(
 						retry ??= { ...refuse(code), ...row.proposed, role: row.role };
 					}
 					if (retry) return retry;
-					if (checked.assignmentIssue) return checked;
+					if (checked.assignmentIssue || review.previewOnly) return checked;
+					if (
+						scope === "project" &&
+						review.reviewShared &&
+						(answered ||
+							(filePresent && fresh.previous[scope] === null) ||
+							(approved !== impact(checked) &&
+								(checked.changed || fresh.previous[scope] === null)))
+					)
+						return checked;
 					// Neither a lost acknowledgement nor keeping a removal needs a write.
 					if (
 						!checked.changed &&
@@ -963,9 +1050,23 @@ export function createOperations(
 					return store.replace(project, fresh.previous[scope], merged, scope);
 				});
 			}
+			function setAncestor(
+				layer: Layer,
+				kind: keyof Layer,
+				id: string,
+				field: Field,
+				value?: string,
+			) {
+				const pair = { ...layer[kind]?.[id] };
+				if (value === undefined) delete pair[field];
+				else pair[field] = value;
+				layer[kind] = { ...layer[kind], [id]: pair };
+			}
 			async function forecast(
 				snapshot: Snapshot,
 				draft: Layer,
+				comparison: Layer = snapshot.assignments[scope] ?? {},
+				selecting = false,
 			): Promise<Editor> {
 				const base = snapshot.assignments[scope] ?? {};
 				const options = { ...snapshot.assignments, [scope]: draft };
@@ -993,6 +1094,14 @@ export function createOperations(
 									const member = await describe(snapshot, id, options, group);
 									return {
 										role: id,
+										before: { ...base.roles?.[id] },
+										assignment: { ...draft.roles?.[id] },
+										current: await describe(
+											snapshot,
+											id,
+											snapshot.assignments,
+											group,
+										),
 										proposed: member,
 										differences: differences(member, proposed),
 										...(scope === "project" &&
@@ -1012,10 +1121,11 @@ export function createOperations(
 				const assignment = { ...draft[kind]?.[name] };
 				// Check newly assigned IDs even when the author's effective pair is personal.
 				const restriction =
-					scope === "project" &&
+					(scope === "project" || menu) &&
 					assignment.model &&
 					assignment.model !== "pi" &&
-					assignment.model !== base[kind]?.[name]?.model &&
+					(assignment.model !== base[kind]?.[name]?.model ||
+						(menu && selecting)) &&
 					!("error" in snapshot.verification)
 						? modelRestriction(assignment.model, snapshot.verification.rules)
 						: null;
@@ -1028,7 +1138,9 @@ export function createOperations(
 					JSON.stringify(reconcile(base, base, draft)) !==
 					JSON.stringify(reconcile(base, base, base));
 				const pending: PendingSave = {
-					base,
+					impact: "",
+					filePresent: snapshot.previous[scope] !== null,
+					base: comparison,
 					draft,
 					retry: [],
 					importsProject:
@@ -1036,9 +1148,10 @@ export function createOperations(
 						snapshot.previous.project === null &&
 						Object.values(base).some((map) => Object.keys(map).length > 0),
 				};
-				return {
+				const card: Editor = {
 					name,
 					scope,
+					before: { ...base[kind]?.[name] },
 					changed,
 					destination:
 						scope === "project"
@@ -1055,7 +1168,7 @@ export function createOperations(
 					levels,
 					models: ids,
 					canSave: valid && changed,
-					async edit({ member, field, value }) {
+					async edit({ member, field, value, undo }) {
 						if (
 							member !== undefined &&
 							!members.some((row) => row.role === member)
@@ -1070,13 +1183,27 @@ export function createOperations(
 						}
 						const map = { ...draft[kind], [id]: pair };
 						if (!field || !Object.keys(pair).length) delete map[id];
-						return forecast(snapshot, { ...draft, [kind]: map });
+						const ancestor = structuredClone(comparison);
+						for (const key of ["model", "thinking"] as const) {
+							if (!field || field === key)
+								setAncestor(ancestor, kind, id, key, base[kind]?.[id]?.[key]);
+						}
+						if (undo && Object.hasOwn(base[kind] ?? {}, id))
+							map[id] = { ...base[kind]?.[id] };
+						return forecast(
+							snapshot,
+							{ ...draft, [kind]: map },
+							ancestor,
+							field === "model",
+						);
 					},
 					async save(options) {
-						if (!valid || !changed) return "changed";
-						return save(pending, options?.describeSharedChange === true);
+						if (!options?.previewOnly && (!valid || !changed)) return "changed";
+						return save(pending, options ?? { describeSharedChange: false });
 					},
 				};
+				pending.impact = impact(card);
+				return card;
 			}
 			return forecast(initial, initial.assignments[scope] ?? {});
 		});
@@ -1086,8 +1213,12 @@ export function createOperations(
 		selected,
 		...(storage && models
 			? {
-					open: (raw: ListInput, subject: Subject, scope?: EditScope) =>
-						open(raw, subject, storage, models, scope),
+					open: (
+						raw: ListInput,
+						subject: Subject,
+						scope?: EditScope,
+						menu?: boolean,
+					) => open(raw, subject, storage, models, scope, menu),
 				}
 			: {}),
 		async preview(raw) {

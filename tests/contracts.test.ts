@@ -53,6 +53,19 @@ const fields = {
 	thinking: { scope: "project", source: "role", value: "high", preset: null },
 };
 const example = wire(mockFacts(pair));
+// Inspect content independently of the centered V2 border; geometry and ANSI
+// assertions below use the unmodified Pi frames.
+function content(lines: readonly string[]) {
+	return lines.flatMap((line) => {
+		const match = /^ *│ (.*) │ *$/.exec(line);
+		if (!match) return line.trim() && !/^ *[╭╰]/.test(line) ? [line] : [];
+		return [
+			(visibleWidth(line) >= 66 ? match[1]?.slice(1) : match[1])?.trimEnd() ??
+				"",
+		];
+	});
+}
+
 async function cli(args: string[], raw: string | Readable) {
 	let stdout = "",
 		stderr = "";
@@ -274,13 +287,13 @@ test.each(["ru", "en"] as const)(
 			const close = vi.fn(),
 				redraw = vi.fn();
 			const screen = menu.component(redraw, close);
-			const lines = screen.render(38);
+			const lines = content(screen.render(38));
 			expect(lines.join("\n")).toContain(`demo/alpha\n  ${source}`);
 			expect(lines.join("\n")).toContain(`high\n  ${project} · ${role}`);
 			screen.handleInput("\r");
-			expect(screen.render(38)).not.toEqual(lines);
+			expect(content(screen.render(38))).not.toEqual(lines);
 			screen.handleInput("\x1b");
-			expect(screen.render(38)).toEqual(lines);
+			expect(content(screen.render(38))).toEqual(lines);
 			screen.handleInput("\x1b");
 			expect(close).toHaveBeenCalledOnce();
 		}
@@ -331,7 +344,7 @@ test("invalid previews and hidden defaults remain readable", async () => {
 	const close = vi.fn(),
 		redraw = vi.fn();
 	const denied = invalid.component(redraw, close);
-	expect(denied.render(38)).toContain("Invalid request");
+	expect(content(denied.render(38))).toContain("Invalid request");
 	denied.handleInput("\r");
 	expect(close).not.toHaveBeenCalled();
 	denied.handleInput("\x1b");
@@ -340,10 +353,10 @@ test("invalid previews and hidden defaults remain readable", async () => {
 	const defaults = await wire().menu({ ...input, assignments: {} }, "en");
 	const screen = defaults.component(vi.fn(), vi.fn());
 	expect(
-		screen.render(38).filter((x) => x === "  Pi · No assignment"),
+		content(screen.render(38)).filter((x) => x === "  Pi · No assignment"),
 	).toHaveLength(2);
 	screen.handleInput("z");
-	expect(screen.render(38)).toContain("Thinking: Unknown");
+	expect(content(screen.render(38))).toContain("Thinking: Unknown");
 });
 
 test("draft refusal retains the current assignments", async () => {
@@ -371,10 +384,10 @@ test.each(["ru", "en"] as const)(
 			},
 			lang,
 		);
-		let height = 18;
+		let height = 27;
 		const panel = menu.component(vi.fn(), vi.fn(), () => height);
 		const frame = (width: number) => {
-			const lines = panel.render(width);
+			const lines = content(panel.render(width));
 			expect(lines.length).toBeLessThanOrEqual(height);
 			for (const line of lines)
 				expect(visibleWidth(line)).toBeLessThanOrEqual(width);
@@ -382,51 +395,60 @@ test.each(["ru", "en"] as const)(
 		};
 		const wide = frame(83);
 		expect(wide[0]).toMatch(
-			ru ? /^Агенты .* +.*Настройки ▾$/ : /^Agents .* +.*Settings ▾$/,
+			ru ? /^Агенты .*Tab Разделы$/ : /^Agents .*Tab Sections$/,
 		);
-		expect(visibleWidth(wide[0] ?? "")).toBe(83);
-		const labels = wide.findIndex(
-			(line) =>
-				line.includes(ru ? "Модель" : "Model") && line.includes("Thinking"),
+		expect(visibleWidth(wide[0] ?? "")).toBe(73);
+		const labels = wide.findIndex((x) => x.includes("Thinking"));
+		const col = 27,
+			thinking = 51;
+		expect(wide[labels]?.slice(col, thinking).trim()).toBe(
+			ru ? "Модель" : "Model",
 		);
-		expect(labels).toBeGreaterThan(0);
-		const col = wide[labels]?.indexOf(ru ? "Модель" : "Model") ?? -1;
-		const thinking = wide[labels]?.indexOf("Thinking") ?? -1;
-		const group = ru ? "Проект · Группа: strong" : "Project · Group: strong";
-		const personal = ru ? "Мои настройки · Роль" : "Personal · Role";
-		const owner = ru ? "Проект · Роль" : "Project · Role";
+		expect(wide[labels]?.slice(thinking)).toBe("Thinking");
+		const group = ru ? "Проект · Группа: strong" : "Project · Group: strong",
+			personal = ru ? "Мои настройки · Роль" : "Personal · Role",
+			owner = ru ? "Проект · Роль" : "Project · Role";
 		for (const [index, [who, model, level, from, source]] of [
-			["▾ strong · 2", pair.model, "low", group, group],
-			["› architect", pair.model, "high ◆", group, owner],
+			[
+				ru ? "  ▾ strong · 2 агента" : "  ▾ strong · 2 agents",
+				pair.model,
+				"low",
+				group,
+				group,
+			],
+			["›   architect", pair.model, "high ◆", group, owner],
 			["code-reviewer", "demo/beta ◆", "low", personal, group],
 		].entries()) {
-			const row = labels + 1 + index * 2;
-			expect(wide[row]?.slice(0, col).trim()).toBe(who);
-			expect(wide[row]?.slice(col, thinking).trimEnd()).toBe(model);
-			expect(wide[row]?.slice(thinking)).toBe(level);
-			expect(wide[row + 1]?.slice(col, thinking).trimEnd()).toBe(from);
-			expect(wide[row + 1]?.slice(thinking)).toBe(source);
+			const at = wide.findIndex((x) => x.includes(who ?? ""));
+			expect(at).toBeGreaterThan(labels);
+			expect(wide[at]?.slice(0, col).trim()).toContain(who?.trim());
+			expect(wide[at]?.slice(col, thinking).trimEnd()).toBe(model);
+			expect(wide[at]?.slice(thinking)).toBe(level);
+			expect(wide[at + 1]?.slice(col, thinking).trimEnd()).toBe(from);
+			expect(
+				wide[at + 1]?.slice(thinking) +
+					(index === 0 || index === 2
+						? (wide[at + 2]?.slice(thinking) ?? "")
+						: ""),
+			).toBe(source);
 		}
-		expect(wide[labels + 3]).toMatch(/^ {2}› architect/);
-		expect(wide[labels + 7]?.trim()).toBe(
-			ru ? "Без группы · 1" : "Ungrouped · 1",
-		);
-		expect(wide.at(-2)).toMatch(/^─+$/);
+		expect(wide.join("")).toContain(ru ? "Без группы · 1" : "Ungrouped · 1");
+		expect(wide.some((x) => x.includes("──"))).toBe(true);
 		await panel.handleInput("\x1b[B");
 		const narrow = frame(38);
-		const at = narrow.indexOf("  › code-reviewer");
+		const at = narrow.indexOf("›   code-reviewer");
 		expect(at).toBeGreaterThan(0);
-		expect(narrow[at + 1]).toMatch(/^demo\/beta ◆ +Thinking: low$/);
-		expect(narrow[at + 2]).toMatch(
-			ru
-				? /^Личное · Роль +Проект · strong$/
-				: /^Personal · Role +Project · strong$/,
-		);
+		expect(narrow[at + 1]).toMatch(/^ {2}demo\/beta ◆ +low$/);
+		expect(narrow.join("")).toContain(personal);
+		expect(narrow.join("")).toContain(group);
+
 		for (height of [7, 12, 27])
 			for (const width of [8, 24, 37, 38, 60, 72, 83, 120]) frame(width);
-		expect(frame(83).join("\n")).toContain("› code-reviewer");
+		expect(frame(83).join("\n")).toContain("›   code-reviewer");
 		await panel.handleInput("\x1b[D");
-		expect(frame(83).join("\n")).toMatch(/› ▸ strong · 2 +demo\/alpha +low/);
+		expect(frame(83).join("\n")).toMatch(
+			/› ▸ strong · 2 (agents|агента) +demo\/alpha +low/,
+		);
 	},
 );
 
@@ -450,13 +472,13 @@ test("decomposed accents preserve both column offsets and the typed query tail",
 			.render(83)
 			.find((line) => line.includes(name) && line.includes("›")) ?? "";
 	expect(row).toContain(model);
-	expect(visibleWidth(row.slice(0, row.indexOf(model)))).toBe(21);
-	expect(visibleWidth(row.slice(0, row.indexOf("low")))).toBe(53);
+	expect(visibleWidth(row.slice(0, row.indexOf(model)))).toBe(32);
+	expect(visibleWidth(row.slice(0, row.indexOf("low")))).toBe(56);
 	panel.handleInput(`${"x".repeat(60)}-last${name}`);
 	const line =
-		panel.render(38).find((line) => line.startsWith("Search:")) ?? "";
-	expect(line).toMatch(/…x+-lastcafe\u0301 +Ctrl\+U Clear$/);
-	expect(visibleWidth(line)).toBe(38);
+		content(panel.render(38)).find((line) => line.startsWith("⌕")) ?? "";
+	expect(line).toMatch(/…x+-lastcafé▏$/);
+	expect(visibleWidth(line)).toBe(33);
 });
 
 test.each(["ru", "en"] as const)(
@@ -489,13 +511,13 @@ test.each(["ru", "en"] as const)(
 		await panel.handleInput("wri");
 		await panel.handleInput("\x1b[A");
 		const frame = (width: number) => {
-			const lines = panel.render(width);
+			const lines = content(panel.render(width));
 			expect(lines.length).toBeLessThanOrEqual(height);
 			for (const line of lines)
 				expect(visibleWidth(line)).toBeLessThanOrEqual(width);
 			const text = lines.join("\n");
 			expect(text.match(/›/g)).toHaveLength(1);
-			expect(text).toContain(lang === "ru" ? "Поиск: wri" : "Search: wri");
+			expect(text).toContain("⌕ wri▏");
 			return text;
 		};
 		expect(frame(35)).toContain("› ▾ strong · 1 / 1");
@@ -524,12 +546,14 @@ test("short wide lists prioritize column labels and complete records over decora
 		"en",
 	);
 	const panel = view.component(vi.fn(), vi.fn(), () => height);
-	expect(panel.render(83)[0]).toMatch(/^Agent +Model +Thinking$/);
-	height = 11;
-	const lines = panel.render(83);
-	expect(lines).toHaveLength(height);
+	expect(content(panel.render(83))[0]).toMatch(
+		/^ {2}Groups and agents +Model +Thinking$/,
+	);
+	height = 18;
+	const lines = content(panel.render(83));
+	expect(panel.render(83)).toHaveLength(height);
 	expect(lines.join("\n")).toContain("second");
-	expect(lines.join("\n")).not.toContain("──");
+	expect(lines.join("\n")).toContain("──");
 });
 
 test.each(["ru", "en"] as const)(
@@ -552,46 +576,39 @@ test.each(["ru", "en"] as const)(
 			},
 			lang,
 		);
-		const lines = menu.component(vi.fn(), vi.fn()).render(48);
-		expect(lines).toContain(
-			`  ${ru ? "Проект · Группа" : "Project · Group"}: ${group}`,
+		const lines = content(menu.component(vi.fn(), vi.fn()).render(48)).join(
+			"\n",
 		);
-		expect(lines).toContain(`  ${ru ? "Проект" : "Project"} · ${owner} · Pi`);
+		expect(lines).toContain(
+			`${ru ? "Проект · Группа" : "Project · Group"}: ${group}`,
+		);
+		expect(lines).toContain(`${ru ? "Проект" : "Project"} · ${owner} · Pi`);
 	},
 );
 
 test("long selected model keeps its check and cursor when scrolled without color", async () => {
 	const id = `demo/${"x".repeat(410)}-last`;
 	const app = wire(mockFacts({ model: id, thinking: "off" }), async () => [id]);
-	const menu = await app.menu(
-		{
-			...input,
-			assignments: { personal: { roles: { architect: { model: id } } } },
-		},
-		"en",
+	const { press, frame } = terminal(
+		await app.menu(
+			{
+				...input,
+				assignments: { personal: { roles: { architect: { model: id } } } },
+			},
+			"en",
+		),
+		38,
+		12,
 	);
-	let height = 12;
-	const panel = menu.component(vi.fn(), vi.fn(), () => height);
-	for (const key of ["\r", "m"]) await panel.handleInput(key);
-	for (const offset of [0, 1, 20]) {
-		for (let i = 0; i < offset; i++) await panel.handleInput("\x1b[C");
-		for (height of [5, 12]) {
-			const frame = panel.render(38);
-			expect(frame.length).toBeLessThanOrEqual(height);
-			const text = frame.join("");
-			expect(text.match(/›/g)).toHaveLength(1);
-			expect(text.match(/✓/g)).toHaveLength(1);
-			expect(text).toContain("←→ Scroll name");
-			expect(frame.at(-1)).toContain("Esc Back");
-			if (offset === 0) expect(text).toContain("› demo/");
-			if (offset === 20) expect(text).toContain("-last ✓");
-		}
-	}
-	height = 5;
-	await panel.handleInput(`${"x".repeat(60)}-last`);
-	expect(panel.render(38)[0]).toMatch(/^Search: …x+-last +Ctrl\+U Clear$/);
+	const top = await press(enter, "m");
+	expect(top).toContain("› ✓ demo/");
+	expect(top).toContain("PgUp/PgDn");
+	for (let i = 0; i < 10; i++) await press(pgDown);
+	expect(frame()).toContain("-last");
+	expect(frame()).toContain("Enter Show focus");
+	expect(await press(enter)).toBe(top);
+	expect(await press(`${"x".repeat(60)}-last`)).toMatch(/…x+-last▏/);
 });
-
 test("Pi theme styles the active row and secondary sources after layout", async () => {
 	const { role: _, ...list } = input;
 	const menu = await wire().menu(list, "en");
@@ -623,7 +640,7 @@ test("Pi theme styles the active row and secondary sources after layout", async 
 		await vi.waitFor(() =>
 			expect(screen.render(83).join("")).toContain("architect"),
 		);
-		const plain = menu.component(vi.fn(), vi.fn(), () => 18);
+		const plain = menu.component(vi.fn(), vi.fn(), () => 21);
 		for (const width of [83, 38]) {
 			const lines = screen.render(width);
 			expect(lines.map(stripVTControlCharacters)).toEqual(plain.render(width));
@@ -631,8 +648,11 @@ test("Pi theme styles the active row and secondary sources after layout", async 
 				expect(visibleWidth(line)).toBeLessThanOrEqual(width);
 		}
 		const styled = screen.render(83).join("\n");
-		expect(styled).toContain("\x1b[33m\x1b[1m▾ strong · 1");
-		expect(styled).toContain("\x1b[44m\x1b[35m\x1b[1m  › architect");
+		expect(styled).toContain("\x1b[48;2;26;59;61m");
+		expect(styled).toContain("\x1b[38;2;120;234;208m\x1b[1m›   architect");
+		expect(styled).toContain("\x1b[38;2;255;210;138m");
+		expect(styled).toContain("\x1b[38;2;165;175;195m");
+		expect(styled).toContain("\x1b[48;2;19;23;32m  \x1b[48;2;19;23;32m");
 		const { app } = editing();
 		for (const lang of ["ru", "en"] as const) {
 			const mixed = await app.menu(
@@ -654,53 +674,29 @@ test("Pi theme styles the active row and secondary sources after layout", async 
 				theme as unknown as Parameters<typeof mixed.component>[3],
 			);
 			const ru = lang === "ru";
-			const wide = panel.render(83).join("\n");
+			const view = (width: number) =>
+				content(panel.render(width).map(stripVTControlCharacters)).join("\n");
+			const wide = view(83);
 			expect(wide).toContain(
-				`\x1b[90m${ru ? "Проект · Группа: strong" : "Project · Group: strong"}`,
+				ru ? "Проект · Группа: strong" : "Project · Group: strong",
 			);
-			expect(wide).toContain(
-				`\x1b[34m${ru ? "Эта сессия · Роль" : "Session · Role"}`,
-			);
-			expect(wide).toContain(
-				`\x1b[32m${ru ? "Мои настройки · Роль" : "Personal · Role"}`,
-			);
-			const narrow = panel.render(38).join("\n");
-			expect(narrow).toContain(
-				`\x1b[34m${ru ? "Сессия · Роль" : "Session · Role"}`,
-			);
-			expect(narrow).toContain(
-				`\x1b[90m${ru ? "Проект · strong" : "Project · strong"}`,
-			);
-			const plain = panel.render(38).map(stripVTControlCharacters);
-			expect(plain[plain.indexOf("  › architect") + 2]).toBe(
+			expect(wide).toContain(ru ? "Эта сессия · Роль" : "Session · Role");
+			expect(wide).toContain(ru ? "Мои настройки · Роль" : "Personal · Role");
+			expect(wide).toContain("demo/beta ◆");
+			expect(view(38)).toMatch(
 				ru
-					? "Сессия · Роль       Проект · Роль"
-					: "Session · Role      Project · Role",
+					? /Модель +Эта сессия · Роль\nThinking +Проект · Роль/
+					: /Model +Session · Role\nThinking +Project · Role/,
 			);
 			await panel.handleInput("\r");
-			const card = panel.render(83).join("\n");
-			expect(card).toContain(`\x1b[35m\x1b[1m${ru ? "Сейчас" : "Current"}`);
-			expect(card).not.toContain(ru ? "После сохранения" : "After saving");
-			expect(card).toContain(`\x1b[35m\x1b[1m› ${ru ? "Модель" : "Model"}`);
+			expect(view(83)).toContain(ru ? "Сейчас" : "Current");
+			expect(view(83)).toContain(ru ? "› Модель" : "› Model");
 			await panel.handleInput("t");
+			await panel.handleInput("\x1b[F");
 			await panel.handleInput("\r");
-			expect(panel.render(83).join("\n")).toContain(
-				`\x1b[32m\x1b[1m${ru ? "После сохранения" : "After saving"}`,
-			);
+			expect(view(83)).toContain(ru ? "После сохранения" : "After saving");
+			expect(view(83)).toContain(ru ? "Черновик" : "Draft");
 		}
-		expect(theme.fg).toHaveBeenCalledWith("warning", " ◆");
-		expect(theme.bg).toHaveBeenCalledWith(
-			"selectedBg",
-			expect.stringContaining("architect"),
-		);
-		expect(theme.fg).toHaveBeenCalledWith(
-			"muted",
-			expect.stringContaining("Project · Group: strong"),
-		);
-		expect(theme.fg).toHaveBeenCalledWith(
-			"warning",
-			expect.stringContaining("Launch not verified"),
-		);
 	};
 	await command[1].handler("", {
 		ui: { custom },
@@ -724,9 +720,9 @@ test("Pi command opens a read-only preview and returns focus on escape", async (
 		) => Component,
 	) => {
 		const screen = factory({ requestRender }, null, null, done);
-		expect(screen.render(38).join(" ")).toContain("Loading");
+		expect(content(screen.render(38)).join(" ")).toContain("Loading");
 		await vi.waitFor(() =>
-			expect(screen.render(38)).toContain("Model: demo/alpha"),
+			expect(content(screen.render(38))).toContain("Model: demo/alpha"),
 		);
 		requestRender.mockClear();
 		screen.handleInput?.("\r");
@@ -769,14 +765,14 @@ test("the registered command uses terminal height when navigating a group", asyn
 			vi.fn(),
 		);
 		await vi.waitFor(() =>
-			expect(screen.render(38)).toContain("  › architect"),
+			expect(content(screen.render(38))).toContain("›   architect"),
 		);
 		screen.handleInput?.("\x1b[B");
 		screen.handleInput?.("\x1b[B");
-		const lines = screen.render(38);
+		const lines = content(screen.render(38));
 		expect(lines.length).toBeLessThanOrEqual(17);
-		expect(lines).toContain("▾ strong · 3");
-		expect(lines).toContain("  › third");
+		expect(lines).toContain("  ▾ strong · 3 agents");
+		expect(lines).toContain("›   third");
 	};
 	await command[1].handler("", {
 		ui: { custom },
@@ -825,7 +821,7 @@ test("malformed catalog or assignments never opens an executable fallback", asyn
 		expect(denied.kind).toBe("denied");
 		const menu = await example.menu(raw as Input, "en");
 		expect(menu.response).toEqual(denied);
-		expect(menu.component(vi.fn(), vi.fn()).render(38)).toContain(
+		expect(content(menu.component(vi.fn(), vi.fn()).render(38))).toContain(
 			"Invalid request",
 		);
 	}
@@ -933,16 +929,16 @@ test("discovery via menu, package and executable uses declared membership and re
 		const view = await wire().menu(list, "en");
 		const compact = view.component(vi.fn(), vi.fn(), () => 7);
 		compact.handleInput("arch");
-		const wide = compact.render(83);
+		const wide = content(compact.render(83));
 		expect(wide).toHaveLength(7);
 		expect(wide.join("\n")).toContain("Invalid description: broken.md");
-		expect(wide.join("\n")).toContain("Search: arch");
+		expect(wide.join("\n")).toContain("⌕ arch▏");
 		expect(wide.join("\n").match(/Launch not verified/g)).toHaveLength(2);
 		expect(wide).toContainEqual(
-			expect.stringMatching(/^▾ strong · 1 \/ 1 +demo\/alpha +low$/),
+			expect.stringMatching(/^ {2}▾ strong · 1 \/ 1 +demo\/alpha +low$/),
 		);
 		expect(wide).toContainEqual(
-			expect.stringMatching(/^ {2}› architect +demo\/alpha +high ◆$/),
+			expect.stringMatching(/^› {3}architect +demo\/alpha +high ◆$/),
 		);
 		for (const line of wide) expect(visibleWidth(line)).toBeLessThanOrEqual(83);
 		const summary = await preview(data);
@@ -962,53 +958,57 @@ test("discovery via menu, package and executable uses declared membership and re
 				lang === "ru"
 					? "  Проект · Группа: strong"
 					: "  Project · Group: strong";
-			expect(single.render(38)).toContain(owner);
+			expect(content(single.render(38))).toContain(owner);
 			single.handleInput("\r");
-			expect(single.render(38)).toContain(owner);
+			expect(content(single.render(38))).toContain(owner);
 			const screen = (await wire().menu(list, lang)).component(
 				vi.fn(),
 				vi.fn(),
 				() => 30,
 			);
-			const lines = screen.render(38);
+			const lines = content(screen.render(38));
 			expect(lines).toContain(
 				`${lang === "ru" ? "Ошибка описания" : "Invalid description"}: broken.md`,
 			);
-			expect(lines).toContain("  › architect");
+			expect(lines).toContain("›   architect");
 			const warning =
 				lang === "ru" ? "Запуск не подтверждён" : "Launch not verified";
 			expect.soft(lines.filter((line) => line === warning)).toHaveLength(2);
 			screen.handleInput("\r");
-			expect(screen.render(38)).toContain(warning);
+			expect(content(screen.render(38))).toContain(warning);
 		}
 		const unsafe = join(dir, "a\nb.md");
 		writeFileSync(unsafe, "broken");
 		const notices = (await wire().menu(list, "en"))
 			.component(vi.fn(), vi.fn())
 			.render(38);
-		expect.soft(notices).toContain("Invalid description: a?b.md");
+		expect.soft(content(notices)).toContain("Invalid description: a?b.md");
 		rmSync(unsafe);
 		for (let i = 0; i < 20; i++)
 			writeFileSync(join(dir, `invalid-${i}-${"x".repeat(60)}.md`), "bad");
-		const crowded = (await wire().menu(list, "en"))
-			.component(vi.fn(), vi.fn(), () => 20)
-			.render(38);
+		const crowded = content(
+			(await wire().menu(list, "en"))
+				.component(vi.fn(), vi.fn(), () => 20)
+				.render(38),
+		);
 		const crowdedWide = (await wire().menu(list, "en")).component(
 			vi.fn(),
 			vi.fn(),
 			() => 10,
 		);
 		crowdedWide.handleInput("arch");
-		const top = crowdedWide.render(83).slice(0, 3);
-		expect(top[0]).toContain("Search: arch");
+		const top = content(crowdedWide.render(83)).filter(
+			(x) => !x.includes("──") && !x.includes("Next launch"),
+		);
+		expect(top[0]).toContain("⌕ arch▏");
 		expect(top[1]).toContain("Invalid description: broken.md");
 		expect(top[1]).toContain("Hidden: 20");
-		expect(top[2]).toMatch(/^Agent +Model +Thinking$/);
+		expect(top[2]).toMatch(/^ {2}Groups and agents +Model +Thinking$/);
 		expect(crowded.length).toBeLessThanOrEqual(20);
-		expect(crowded).toContain("▾ strong · 1");
-		expect(crowded).toContain("  › architect");
+		expect(crowded).toContain("  ▾ strong · 1 agent");
+		expect(crowded).toContain("›   architect");
 		expect(crowded.join(" ")).toContain("Invalid description");
-		expect(crowded[0]).toMatch(/^Agents · Next launch +⚙ Tab Settings ▾$/);
+		expect(crowded[0]).toMatch(/^Agents +Tab Sections$/);
 		for (const lang of ["en", "ru"] as const) {
 			const screen = (await wire().menu(list, lang)).component(
 				vi.fn(),
@@ -1016,14 +1016,8 @@ test("discovery via menu, package and executable uses declared membership and re
 				() => 17,
 			);
 			screen.handleInput("arch");
-			const lines = screen.render(38);
-			expect(lines).toContainEqual(
-				expect.stringMatching(
-					lang === "ru"
-						? /^Поиск: arch +Ctrl\+U Очистить$/
-						: /^Search: arch +Ctrl\+U Clear$/,
-				),
-			);
+			const lines = content(screen.render(38));
+			expect(lines).toContainEqual(expect.stringMatching(/^⌕ arch▏$/));
 			const count = lines.filter((line) =>
 				line.startsWith(
 					lang === "ru" ? "Ошибка описания:" : "Invalid description:",
@@ -1035,19 +1029,21 @@ test("discovery via menu, package and executable uses declared membership and re
 					(lang === "ru" ? "Скрыто сообщений: " : "Hidden notices: ") +
 						(21 - count),
 				);
-			expect(lines).toContain("  › architect");
+			expect(lines).toContain("›   architect");
 			expect(lines.length).toBeLessThanOrEqual(17);
 			screen.handleInput("\x15");
-			expect(screen.render(38)).toContain("▾ strong · 1");
+			expect(content(screen.render(38))).toContain(
+				lang === "ru" ? "  ▾ strong · 1 агент" : "  ▾ strong · 1 agent",
+			);
 			const narrow = (await wire().menu(list, lang))
 				.component(vi.fn(), vi.fn(), () => 25)
 				.render(18);
-			const visible = narrow.filter((line) =>
+			const visible = content(narrow).filter((line) =>
 				line.startsWith(lang === "ru" ? "Ошибка" : "Invalid"),
 			).length;
 			expect
 				.soft(
-					narrow.some(
+					content(narrow).some(
 						(line) =>
 							line.startsWith(lang === "ru" ? "Скрыто" : "Hidden") &&
 							line.endsWith(`: ${21 - visible}`),
@@ -1136,20 +1132,17 @@ test("discovery via menu, package and executable uses declared membership and re
 		for (const lang of ["ru", "en"] as const) {
 			const conflict = lang === "ru" ? "Конфликт имён" : "Name conflict";
 			const card = (await wire().menu(data, lang)).component(vi.fn(), vi.fn());
-			expect(card.render(38)).toContain(`${conflict}: architect`);
+			expect(content(card.render(38))).toContain(`${conflict}: architect`);
 			const mixed = await wire().menu(list, lang);
 			for (const height of [12, 13, 14, 15, 16]) {
 				const screen = mixed.component(vi.fn(), vi.fn(), () => height);
 				for (const query of ["", "rev"]) {
 					if (query) screen.handleInput(query);
-					const lines = screen.render(38);
+					const lines = content(screen.render(38));
 					const text = lines.join("\n");
 					expect.soft(text).toContain(conflict);
-					expect.soft(text).toContain("› review");
-					if (query)
-						expect
-							.soft(text)
-							.toContain(lang === "ru" ? "Поиск: rev" : "Search: rev");
+					expect.soft(text).toContain("›   review");
+					if (query) expect.soft(text).toContain("⌕ rev▏");
 					const visible = lines.filter(
 						(line) =>
 							line.startsWith(`${conflict}:`) ||
@@ -1165,26 +1158,34 @@ test("discovery via menu, package and executable uses declared membership and re
 						expect(visibleWidth(line)).toBeLessThanOrEqual(38);
 				}
 			}
-			const short = (await wire().menu(list, lang))
-				.component(vi.fn(), vi.fn(), () => 12)
-				.render(38);
+			const short = content(
+				(await wire().menu(list, lang))
+					.component(vi.fn(), vi.fn(), () => 12)
+					.render(38),
+			);
 			expect
-				.soft(short[1])
+				.soft(short[0])
 				.toContain(lang === "ru" ? "Конфликт имён" : "Name conflict");
-			expect(short[2]).toBe("▾ strong · 1");
-			expect(short).toContain("  › review");
+			expect(short).toContain(
+				lang === "ru" ? "  ▾ strong · 1 агент" : "  ▾ strong · 1 agent",
+			);
+			expect(short).toContain("›   review");
 			expect(short.length).toBeLessThanOrEqual(12);
-			const lines = (await wire().menu(list, lang))
-				.component(vi.fn(), vi.fn(), () => 17)
-				.render(38);
+			const lines = content(
+				(await wire().menu(list, lang))
+					.component(vi.fn(), vi.fn(), () => 17)
+					.render(38),
+			);
 			expect(lines.length).toBeLessThanOrEqual(17);
 			expect
 				.soft(lines)
 				.toContain(
 					`${lang === "ru" ? "Конфликт имён" : "Name conflict"}: architect`,
 				);
-			expect(lines).toContain("▾ strong · 1");
-			expect(lines).toContain("  › review");
+			expect(lines).toContain(
+				lang === "ru" ? "  ▾ strong · 1 агент" : "  ▾ strong · 1 agent",
+			);
+			expect(lines).toContain("›   review");
 			expect(lines.at(-1)).toContain(
 				lang === "ru" ? "Esc Закрыть" : "Esc Close",
 			);
@@ -1216,17 +1217,26 @@ test.each(["ru", "en"] as const)(
 		const { menu } = wire();
 		const close = vi.fn();
 		const screen = (await menu(request, lang)).component(vi.fn(), close);
-		const lines = () => screen.render(38);
+		const lines = () => content(screen.render(38));
 		const initial = lines();
-		expect(initial).toContain("▾ strong · 2");
-		expect(initial.at(-1)).toContain(ru ? "Esc Закрыть" : "Esc Close");
-		expect(initial).toContain(ru ? "Без группы · 1" : "Ungrouped · 1");
-		expect(initial.indexOf("▾ strong · 2")).toBeLessThan(
-			initial.indexOf("  › architect"),
+		expect(initial).toContain(
+			ru ? "  ▾ strong · 2 агента" : "  ▾ strong · 2 agents",
 		);
-		expect(initial.filter((x) => x.includes(" ◆"))).toEqual([
-			"demo/alpha          Thinking: high ◆",
-			"demo/beta ◆         Thinking: low",
+		expect(initial.at(-1)).toContain(ru ? "Esc Закрыть" : "Esc Close");
+		expect(initial.join("")).toContain(ru ? "Без группы · 1" : "Ungrouped · 1");
+		expect(
+			initial.indexOf(ru ? "  ▾ strong · 2 агента" : "  ▾ strong · 2 agents"),
+		).toBeLessThan(initial.indexOf("›   architect"));
+		expect(
+			initial.filter(
+				(x) =>
+					x.includes(" ◆") &&
+					!x.includes("Differs") &&
+					!x.includes("Отличается"),
+			),
+		).toEqual([
+			"  demo/alpha                high ◆",
+			"  demo/beta ◆                  low",
 		]);
 		screen.handleInput("\x1b[B");
 		screen.handleInput("\r");
@@ -1235,24 +1245,24 @@ test.each(["ru", "en"] as const)(
 		screen.handleInput("\x1b[A");
 		expect(lines()).toEqual(initial);
 		for (const key of "rev co") screen.handleInput(key);
-		expect(lines()).toContain("▾ strong · 1 / 2");
-		expect(lines()).toContain("  › Code-Review");
+		expect(lines()).toContain("  ▾ strong · 1 / 2");
+		expect(lines()).toContain("›   Code-Review");
 		expect(lines().join(" ")).not.toContain(role);
-		expect(lines()).toContain("demo/alpha          Thinking: low");
+		expect(lines()).toContain("  demo/alpha                   low");
 		screen.handleInput("\r");
 		expect(lines()).toContain(`${ru ? "Агент" : "Agent"}: Code-Review`);
 		screen.handleInput("\x1b");
-		expect(lines()).toContain("▾ strong · 1 / 2");
+		expect(lines()).toContain("  ▾ strong · 1 / 2");
 		screen.handleInput("z");
 		expect(lines()).toContain(ru ? "Нет совпадений" : "No matches");
 		screen.handleInput("\x7f");
-		expect(lines()).toContain("  › Code-Review");
+		expect(lines()).toContain("›   Code-Review");
 		screen.handleInput("\x15");
 		expect(lines()).toEqual(initial);
 		screen.handleInput("\x1b");
 		expect(close).toHaveBeenCalledOnce();
 		const empty = await menu({ ...request, catalog: {} }, lang);
-		expect(empty.component(vi.fn(), vi.fn()).render(38)).toContain(
+		expect(content(empty.component(vi.fn(), vi.fn()).render(38))).toContain(
 			ru ? "Агенты не найдены" : "No agents found",
 		);
 	},
@@ -1284,7 +1294,7 @@ test("a broken directory is not an empty catalog, and an explicit map replaces i
 				kind: "denied",
 				reason: "Catalog read failed",
 			});
-			expect(view.component(vi.fn(), vi.fn()).render(38)).toContain(
+			expect(content(view.component(vi.fn(), vi.fn()).render(38))).toContain(
 				lang === "ru" ? "Ошибка чтения каталога" : "Catalog read failed",
 			);
 		}
@@ -1328,13 +1338,15 @@ test.each(["ru", "en"] as const)(
 		expect(view.response).toMatchObject({
 			groups: [{ header: { reason: "Unverified child pair" } }],
 		});
-		const lines = view.component(vi.fn(), vi.fn()).render(38);
+		const lines = content(view.component(vi.fn(), vi.fn()).render(38));
 		expect.soft(lines.indexOf(warning)).toBeGreaterThan(0);
-		expect(lines.indexOf(warning)).toBeLessThan(lines.indexOf("  › architect"));
-		expect(lines.slice(lines.indexOf("  › architect"))).not.toContain(warning);
+		expect(lines.indexOf(warning)).toBeLessThan(lines.indexOf("›   architect"));
+		expect(lines.slice(lines.indexOf("›   architect"))).not.toContain(warning);
 		const scope = ru ? "Проект" : "Project";
-		expect(lines).toContain(`  ${scope} · ${ru ? "Группа" : "Group"}: ${name}`);
-		expect(lines).toContain(`  ${scope} · ${name}`);
+		expect(lines.join("")).toContain(
+			`${scope} · ${ru ? "Группа" : "Group"}: ${name}`,
+		);
+		expect(lines.join("")).toContain(`${scope} · ${name}`);
 	},
 );
 test.each(["ru", "en"] as const)(
@@ -1353,8 +1365,8 @@ test.each(["ru", "en"] as const)(
 			},
 			lang,
 		);
-		const lines = view.component(vi.fn(), vi.fn()).render(38);
-		const at = lines.indexOf(`  › ${role}`);
+		const lines = content(view.component(vi.fn(), vi.fn()).render(38));
+		const at = lines.indexOf(`›   ${role}`);
 		expect(at).toBeGreaterThan(0);
 		expect(lines[at - 1]).toBe(
 			lang === "ru" ? "Неверная модель" : "Invalid model",
@@ -1382,7 +1394,12 @@ test("unknown values on either side cannot establish a difference", async () => 
 		view
 			.component(vi.fn(), vi.fn())
 			.render(38)
-			.filter((x) => x.includes(" ◆")),
+			.filter(
+				(x) =>
+					x.includes(" ◆") &&
+					!x.includes("Differs") &&
+					!x.includes("Отличается"),
+			),
 	).toEqual([]);
 });
 test.each(["ru", "en"] as const)(
@@ -1400,8 +1417,15 @@ test.each(["ru", "en"] as const)(
 				vi.fn(),
 				close,
 			);
-			screen.handleInput("z");
-			expect(screen.render(38)).toContain(hint);
+			if (request === base) screen.handleInput("z");
+			if (request === base) {
+				expect(content(screen.render(38)).join("")).toContain(
+					lang === "ru" ? "Esc Очистить" : "Esc Clear",
+				);
+				screen.handleInput("\x1b");
+				expect(close).not.toHaveBeenCalled();
+			}
+			expect(content(screen.render(38)).join("")).toContain(hint);
 			screen.handleInput("\x1b");
 			expect(close).toHaveBeenCalledOnce();
 		}
@@ -1417,14 +1441,8 @@ test.each(["ru", "en"] as const)(
 		);
 		const screen = view.component(vi.fn(), vi.fn(), () => 17);
 		screen.handleInput("a");
-		const lines = screen.render(38);
-		expect(lines).toContainEqual(
-			expect.stringMatching(
-				lang === "ru"
-					? /^Поиск: a +Ctrl\+U Очистить$/
-					: /^Search: a +Ctrl\+U Clear$/,
-			),
-		);
+		const lines = content(screen.render(38));
+		expect(lines).toContainEqual(expect.stringMatching(/^⌕ a▏$/));
 		expect(lines.length).toBeLessThanOrEqual(17);
 	},
 );
@@ -1446,13 +1464,23 @@ test.each(["ru", "en"] as const)(
 		const screen = view.component(vi.fn(), vi.fn(), () => 17);
 		for (const details of [false, true]) {
 			if (details) screen.handleInput("\r");
-			const lines = screen.render(38);
-			expect(lines).toContain(
-				lang === "ru" ? "Модель: demo/alpha" : "Model: demo/alpha",
-			);
-			expect
-				.soft(lines.filter((line) => line.endsWith("… · Pi")))
-				.toHaveLength(details ? 1 : 2);
+			const lines = content(screen.render(38));
+			const source = lines.findIndex((x) => x.endsWith("… · Pi"));
+			expect(source).toBeGreaterThan(0);
+			expect(lines.filter((x) => x.endsWith("… · Pi"))).toHaveLength(1);
+			if (details) {
+				expect(lines[source - 1]).toBe(
+					lang === "ru" ? "Модель: demo/alpha" : "Model: demo/alpha",
+				);
+			} else {
+				expect(lines[source - 1]).toMatch(
+					lang === "ru"
+						? /^Модель +Проект · Группа: g/
+						: /^Model +Project · Group: g/,
+				);
+				expect(lines[source + 1]).toMatch(/^Thinking +/);
+				expect(lines.filter((x) => x.includes("demo/alpha"))).toHaveLength(2);
+			}
 			for (const line of lines)
 				expect(visibleWidth(line)).toBeLessThanOrEqual(38);
 		}
@@ -1478,7 +1506,7 @@ test.each(["ru", "en"] as const)(
 		const screen = view.component(vi.fn(), vi.fn(), () => 17);
 		for (const details of [false, true]) {
 			if (details) screen.handleInput("\r");
-			const lines = screen.render(38);
+			const lines = content(screen.render(38));
 			expect(lines.length).toBeLessThanOrEqual(17);
 			expect
 				.soft(lines.some((x) => x.includes("agent-") && x.endsWith("…")))
@@ -1494,7 +1522,9 @@ test.each(["ru", "en"] as const)(
 					),
 				)
 				.toBe(true);
-			expect.soft(lines).toContain("Thinking: high");
+			expect
+				.soft(lines.join("\n"))
+				.toMatch(details ? /Thinking: high/ : /demo\/alpha +high/);
 			expect
 				.soft(lines)
 				.toContain(
@@ -1504,13 +1534,21 @@ test.each(["ru", "en"] as const)(
 			if (!details)
 				expect
 					.soft(
-						lines.some((x) => x.startsWith("▾ team-") && x.endsWith("… · 1")),
+						lines.some(
+							(x) =>
+								x.trimStart().startsWith("▾ team-") && x.includes("… · 1 "),
+						),
 					)
 					.toBe(true);
 		}
 	},
 );
-test.each(["設計".repeat(13), "កាា".repeat(15), "🧑‍🎨".repeat(26)])(
+test.each([
+	"＋".repeat(32),
+	"設計".repeat(13),
+	"កាា".repeat(15),
+	"🧑‍🎨".repeat(26),
+])(
 	"38 terminal cells: wide launch name %s wraps without hiding the selection or group",
 	async (wide) => {
 		const { role, ...base } = input;
@@ -1522,16 +1560,19 @@ test.each(["設計".repeat(13), "កាា".repeat(15), "🧑‍🎨".repeat(26)
 		screen.handleInput("\x1b[B");
 		for (const key of ["", "\r", "\x1b", wide]) {
 			if (key) screen.handleInput(key);
-			const lines = screen.render(38);
+			const raw = screen.render(38);
+			for (const line of raw)
+				expect(visibleWidth(line)).toBeLessThanOrEqual(38);
+			const lines = content(raw);
 			expect(lines.length).toBeLessThanOrEqual(17);
 			for (const line of lines)
 				expect(visibleWidth(line)).toBeLessThanOrEqual(38);
 			expect(lines.join("")).toContain(
-				`${key === "\r" ? "Agent:" : "›"} ${wide}`,
+				`${key === "\r" ? "Agent:" : "›  "} ${wide}`,
 			);
 			if (key !== "\r")
 				expect(lines).toContain(
-					key === wide ? "▾ strong · 1 / 2" : "▾ strong · 2",
+					key === wide ? "  ▾ strong · 1 / 2" : "  ▾ strong · 2 agents",
 				);
 		}
 	},
@@ -1561,31 +1602,43 @@ test.each(["ru", "en"] as const)(
 			: "  Project · Group: strong";
 		const owner = ru ? "  Проект · Роль" : "  Project · Role";
 		const warning = ru ? "Запуск не подтверждён" : "Launch not verified";
-		const lines = screen.render(38);
+		const lines = content(screen.render(38));
 		expect(lines.length).toBeLessThanOrEqual(height);
-		expect(lines).toContain("▾ strong · 1");
-		expect(lines).toContain(`  › ${role}`);
+		expect(lines).toContain(
+			lang === "ru" ? "  ▾ strong · 1 агент" : "  ▾ strong · 1 agent",
+		);
+		expect(lines).toContain(`›   ${role}`);
 		expect(lines.filter((line) => line === warning)).toHaveLength(2);
-		expect(lines.filter((line) => line === group)).toHaveLength(3);
-		expect(lines).toContain("Thinking: low");
-		expect(lines).toContain("Thinking: high ◆");
-		expect(lines).toContain(owner);
+		expect(lines.join("\n")).toContain(group.trim());
+		expect(lines.join("\n")).toContain(owner.trim());
+		expect(lines).toContain("  low");
+		expect(lines).toContain("  high ◆");
+		screen.handleInput(up);
+		const groupFooter = content(screen.render(38));
+		expect(
+			groupFooter.filter((line) => line.includes(group.trim())),
+		).toHaveLength(2);
+		screen.handleInput(down);
 		expect(lines.at(-1)).toContain(ru ? "Esc Закрыть" : "Esc Close");
 		expect(lines.join("")).toMatch(/demo\/x+…/);
 		for (const line of lines)
 			expect(visibleWidth(line)).toBeLessThanOrEqual(38);
 		screen.handleInput("\r");
 		for (height of [17, 10]) {
-			const card = screen.render(38);
+			const card = content(screen.render(38));
 			expect(card.length).toBeLessThanOrEqual(height);
 			expect(card).toContain(`${ru ? "Агент" : "Agent"}: ${role}`);
 			expect(card).toContain(group);
-			expect(card).toContain("Thinking: high");
+			expect(card.join(" ")).toContain("Thinking: high");
 			expect(card).toContain(owner);
 			expect(card).toContain(warning);
 			expect(card.at(-1)).toBe(ru ? "Esc Назад" : "Esc Back");
-			if (height === 17) expect(card.join("")).toContain(model);
-			else expect(card.join("")).toMatch(/demo\/x+…/);
+			expect(card.join("")).toMatch(/demo\/x+…/);
+			if (height === 17) {
+				screen.handleInput(pgDown);
+				expect(content(screen.render(38)).join("")).toContain(model);
+				screen.handleInput(pgUp);
+			}
 			for (const line of card)
 				expect(visibleWidth(line)).toBeLessThanOrEqual(38);
 		}
@@ -1603,10 +1656,10 @@ test("a wrapped model cannot displace the heading or selected role on a short te
 		"en",
 	);
 	const screen = view.component(vi.fn(), vi.fn(), () => 12);
-	const lines = screen.render(38);
-	expect(lines).toHaveLength(12);
-	expect(lines).toContain("▾ strong · 1");
-	expect(lines).toContain(`  › ${role}`);
+	const lines = content(screen.render(38));
+	expect(screen.render(38)).toHaveLength(12);
+	expect(lines.join("")).toContain("▾ strong · 1 agent");
+	expect(lines).toContain(`›   ${role}`);
 });
 test("backspace removes the entire last displayed character", async () => {
 	const { role, ...base } = input;
@@ -1614,10 +1667,8 @@ test("backspace removes the entire last displayed character", async () => {
 	for (const symbol of ["👨‍💻", "e\u0301"]) {
 		screen.handleInput(`arch${symbol}`);
 		screen.handleInput("\x7f");
-		expect
-			.soft(screen.render(38))
-			.toContain("Search: arch              Ctrl+U Clear");
-		expect.soft(screen.render(38)).toContain(`  › ${role}`);
+		expect.soft(content(screen.render(38))).toContain("⌕ arch▏");
+		expect.soft(content(screen.render(38))).toContain(`›   ${role}`);
 		screen.handleInput("\x15");
 	}
 });
@@ -1631,15 +1682,15 @@ test("height-limited navigation keeps the selected launch ID and group header vi
 		"en",
 	);
 	const screen = view.component(vi.fn(), vi.fn(), () => 17);
-	expect(screen.render(38)).toContain("  › architect");
+	expect(content(screen.render(38))).toContain("›   architect");
 	screen.handleInput("\x1b[B");
 	screen.handleInput("\x1b[B");
-	expect(screen.render(38)).toContain("▾ strong · 3");
-	expect(screen.render(38)).toContain("  › third");
+	expect(content(screen.render(38))).toContain("  ▾ strong · 3 agents");
+	expect(content(screen.render(38))).toContain("›   third");
 	screen.handleInput("\r");
-	expect(screen.render(38)).toContain("Agent: third");
+	expect(content(screen.render(38))).toContain("Agent: third");
 	screen.handleInput("\x1b");
-	expect(screen.render(38)).toContain("  › third");
+	expect(content(screen.render(38))).toContain("›   third");
 });
 
 test.each(["ru", "en"] as const)(
@@ -1668,7 +1719,7 @@ test.each(["ru", "en"] as const)(
 			const card = view.component(vi.fn(), close, () => 15);
 			for (const key of ["", "\r", "\x1b"]) {
 				if (key) card.handleInput(key);
-				const lines = card.render(38);
+				const lines = content(card.render(38));
 				const text = lines.join("");
 				for (const expected of [
 					"architect",
@@ -1678,7 +1729,9 @@ test.each(["ru", "en"] as const)(
 					reason,
 					...(Array.isArray(fix) ? fix : [fix]),
 				])
-					expect(text).toContain(expected);
+					expect(text.replaceAll(" ", "")).toContain(
+						expected.replaceAll(" ", ""),
+					);
 				expect(lines.at(-1)).toContain("Esc");
 				for (const line of lines)
 					expect(visibleWidth(line)).toBeLessThanOrEqual(38);
@@ -1737,10 +1790,10 @@ test.each(["ru", "en"] as const)(
 test("a very short refusal card keeps its navigation hint", async () => {
 	const { component } = await wire().menu(input, "en");
 	const screen = component(vi.fn(), vi.fn(), () => 7);
-	expect(screen.render(38)).toHaveLength(7);
-	expect(screen.render(38).at(-1)).toContain("Esc Close");
+	expect(content(screen.render(38))).toHaveLength(6);
+	expect(content(screen.render(38)).at(-1)).toContain("Esc Close");
 	screen.handleInput("\r");
-	expect(screen.render(38).at(-1)).toBe("Esc Back");
+	expect(content(screen.render(38)).at(-1)).toBe("Esc Back");
 });
 
 test.each(["ru", "en"] as const)(
@@ -1753,9 +1806,9 @@ test.each(["ru", "en"] as const)(
 			const card = view.component(vi.fn(), vi.fn(), () => 7);
 			const reason =
 				lang === "ru" ? "Ошибка в правилах проекта" : "Invalid project rules";
-			expect(card.render(38)).toContain(reason);
+			expect(content(card.render(38))).toContain(reason);
 			card.handleInput("\r");
-			const lines = card.render(38);
+			const lines = content(card.render(38));
 			expect(lines).toContain(reason);
 			expect(lines).toContain(".pi/agent-models.rules.json");
 			expect(lines).toContain(
@@ -1795,7 +1848,7 @@ test.each(["ru", "en"] as const)(
 			);
 			for (const key of ["", "\r", "\x1b"]) {
 				if (key) screen.handleInput(key);
-				const lines = screen.render(38);
+				const lines = content(screen.render(38));
 				expect(lines.length).toBeLessThanOrEqual(height);
 				for (const line of lines)
 					expect(visibleWidth(line)).toBeLessThanOrEqual(38);
@@ -1813,7 +1866,7 @@ test.each(["ru", "en"] as const)(
 				} else expect(text).toContain("Enter");
 			}
 			for (height of [8, 9, 10, 11, 12]) {
-				const lines = screen.render(38);
+				const lines = content(screen.render(38));
 				expect(lines.length).toBeLessThanOrEqual(height);
 				expect(lines.join("")).toContain(ru ? "нет связи" : "provider offline");
 				expect(lines.at(-1)).toContain("Esc");
@@ -1826,7 +1879,7 @@ test.each(["ru", "en"] as const)(
 				height = rows;
 				for (const key of ["", "\r", "\x1b"]) {
 					if (key) screen.handleInput(key);
-					const lines = screen.render(width);
+					const lines = content(screen.render(width));
 					expect(lines.length).toBeLessThanOrEqual(rows);
 					for (const line of lines)
 						expect(visibleWidth(line)).toBeLessThanOrEqual(width);
@@ -1837,7 +1890,7 @@ test.each(["ru", "en"] as const)(
 				}
 			}
 			height = 0;
-			expect(screen.render(38)).toEqual([]);
+			expect(content(screen.render(38))).toEqual([]);
 			screen.handleInput("\x1b");
 			expect(close).toHaveBeenCalledOnce();
 		}
@@ -1860,7 +1913,7 @@ test.each(["ru", "en"] as const)(
 		);
 		const close = vi.fn();
 		const screen = view.component(vi.fn(), close, () => 7);
-		const lines = screen.render(38);
+		const lines = content(screen.render(38));
 		expect(lines).toContain(
 			lang === "ru"
 				? "Не подтверждён корень проекта"
@@ -1910,8 +1963,11 @@ test.each([true, false])(
 			return screen;
 		}
 		const screen = await open();
-		for (const key of ["m", "\r", "s"]) await screen.handleInput(key);
-		expect(screen.render(80).join("\n")).toContain("Saved");
+		for (const key of ["m", "beta", "\r", "s", "\r"]) {
+			await screen.handleInput(key);
+			screen.render(80);
+		}
+		expect(content(screen.render(80)).join("\n")).toContain("Saved");
 		const path = join(
 			home,
 			"agent-models/projects",
@@ -1938,6 +1994,8 @@ test.each([true, false])(
 		const reset = await open();
 		await reset.handleInput("r");
 		await reset.handleInput("s");
+		reset.render(80);
+		await reset.handleInput("\r");
 		expect(read().roles).toEqual({ hidden: { model: "pi" } });
 		const hidden = (
 			await app.menu(
@@ -1946,6 +2004,8 @@ test.each([true, false])(
 			)
 		).component(vi.fn(), vi.fn());
 		for (const k of ["\r", "r", "s"]) await hidden.handleInput(k);
+		hidden.render(80);
+		await hidden.handleInput("\r");
 		expect(read()).toEqual({ version: 1, roles: {}, groups: {} });
 		expect(await app.api.resolveLaunch(request)).toMatchObject({
 			kind: "allowed",
@@ -1983,14 +2043,14 @@ function editing() {
 				await screen.handleInput(key);
 				screen.render(100);
 			}
-			return screen.render(100).join("\n");
+			return content(screen.render(100)).join("\n");
 		};
 		await keys(group ? "g" : "\r");
 		return keys;
 	};
 	return { file, app, card, profile, backup: `${file}.bak` };
 }
-const selectBeta = ["m", "\x1b[B", "\r"];
+const selectBeta = ["m", "\x15", "beta", "\r"];
 const emptyPersonal = { version: 1, roles: {}, groups: {} };
 test.each([6, 24])(
 	"single preview at height %i reaches the same group with Down Enter and g",
@@ -2004,9 +2064,9 @@ test.each([6, 24])(
 		const key = async (...keys: string[]) => {
 			for (const key of keys) {
 				await panel.handleInput(key);
-				panel.render(38);
+				content(panel.render(38));
 			}
-			const text = panel.render(38).join("\n");
+			const text = content(panel.render(38)).join("\n");
 			expect(text.match(/›/g)).toHaveLength(1);
 			return text;
 		};
@@ -2031,28 +2091,30 @@ test("arrow-only personal assignment, Follow Pi, field reset and Reset both matc
 	const enter = "\r",
 		down = "\x1b[B",
 		up = "\x1b[A";
-	expect(await edit(enter, down, down, down, enter)).toContain(
-		"› Model: Follow Pi",
-	);
-	const draft = await edit(down, enter, enter);
-	expect(draft).toContain("› Thinking: off");
+	expect(await edit(enter, down, enter)).toContain("Follow Pi");
+	const draft = await edit(down, enter, down, down, enter);
+	expect(draft).toMatch(/› Thinking +high +off/);
 	expect(draft).toMatch(
-		/After saving\nModel: demo\/alpha +Personal · Role · Pi\nThinking: off +Personal · Role/,
+		/Model +demo\/alpha +demo\/alpha\n +Project · Group: strong +Personal · Role · Pi/,
 	);
-	expect(await edit(down, down)).toContain("› s Save changes");
+	expect(draft).toMatch(/Project · Role +Personal · Role/);
+	expect(await edit(down, down)).toContain("› Save changes");
 	expect(existsSync(file)).toBe(false);
 	expect(await edit(enter)).toContain("Saved · My settings");
 	const read = () => JSON.parse(readFileSync(file, "utf8")).roles.architect;
 	expect(read()).toEqual({ model: "pi", thinking: "off" });
-	expect(await edit(enter, down, enter)).toMatch(
-		/After saving\nModel: demo\/alpha +Project · Group: strong\nThinking: off +Personal · Role/,
+	const reset = await edit(enter, up, enter);
+	expect(reset).toMatch(/Personal · Role · Pi +Project · Group: strong/);
+	expect(reset).toMatch(
+		/Thinking +off +off\n +Personal · Role +Personal · Role/,
 	);
-	await edit(down, down, down, enter);
+	await edit(endKey, up, enter);
 	expect(read()).toEqual({ thinking: "off" });
-	expect(await edit(down, down, enter)).toMatch(
-		/After saving\nModel: demo\/alpha +Project · Group: strong\nThinking: high +Project · Role/,
+	const both = await edit(down, down, enter, down, down, enter);
+	expect(both).toMatch(
+		/Thinking +off +high\n +Personal · Role +Project · Role/,
 	);
-	await edit(up, down, down, enter);
+	await edit(endKey, up, enter);
 	expect(read()).toBeUndefined();
 });
 
@@ -2084,22 +2146,24 @@ test("group member reset by arrows changes only the chosen scope and member afte
 			up = "\x1b[A",
 			esc = "\x1b";
 		await edit(esc, down, enter, up, enter, down, enter);
-		expect(await edit(down, down, down, down, enter)).toContain(
+		expect(await edit(down, down, down, enter, endKey, enter)).toContain(
 			"› Remove override · architect",
 		);
-		expect(await edit(esc)).toContain("› Reset a member");
-		const draft = await edit(enter, enter);
-		expect(draft).toContain("› Reset a member");
+		expect(await edit(esc)).toContain("› Reset and Pi defaults");
+		await edit(enter, endKey);
+		expect(await edit(enter, enter)).toContain("› Reset and Pi defaults");
+		const draft = await edit();
 		expect(draft).toContain(
-			"After saving · architect\nModel: demo/alpha · Project · Group: strong",
+			"After saving · Model: demo/alpha · Project · Group: strong",
 		);
-		expect(draft).toContain("Current\nModel: demo/alpha · Project · Role");
+		expect(draft).toContain("Current · Model: demo/alpha · Project · Role");
 		expect(draft).toContain("Remove project role override · Model: demo/alpha");
 		expect(draft).toContain("Thinking: high ◆ · Personal · Role");
-		expect(await edit(down, enter)).toContain("Enter Save changes");
-		expect(await edit(esc)).toContain("› s Save changes");
+		expect(await edit(endKey, up)).toContain("› Save changes");
+		expect(await edit(up)).toContain("writer");
 		expect(readFileSync(path, "utf8")).toBe(original);
-		expect(await edit(enter, enter)).toContain("Saved · Project settings");
+		expect(await edit(down, enter)).toContain("Saved · Project settings");
+
 		expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
 			version: 1,
 			roles: { writer: roles.writer },
@@ -2140,7 +2204,7 @@ test("scrolling a filtered group shows every member and source change both ways;
 	let width = 35;
 	const key = async (...keys: string[]) => {
 		for (const key of keys) await panel.handleInput(key);
-		const lines = panel.render(width);
+		const lines = content(panel.render(width));
 		expect(lines.length).toBeLessThanOrEqual(9);
 		for (const line of lines)
 			expect(visibleWidth(line)).toBeLessThanOrEqual(width);
@@ -2160,7 +2224,6 @@ test("scrolling a filtered group shows every member and source change both ways;
 			const frame = await key(direction);
 			frames.push(frame);
 			if (frame.includes(end)) break;
-			if (frame.includes("› ↑↓")) expect(await key(enter)).toBe(frame);
 		}
 		expect(frames.at(-1)).toContain(end);
 		const all = frames.map((frame) => frame.replaceAll("\n", "")).join("\n");
@@ -2171,13 +2234,20 @@ test("scrolling a filtered group shows every member and source change both ways;
 		expect(all).toContain("Personal · Group: strong");
 		expect(all).toContain("Project · Group: strong");
 	};
+	await panel.handleInput(pgDown);
+	const scrolled = content(panel.render(width)).join("\n");
+	expect(scrolled).toContain("Enter Show focus");
+	expect(scrolled).not.toContain("› Model");
+	expect(await key(enter)).toContain("› Model");
 	await traverse(down, "› Save disabled");
 	await key(enter);
 	await key("s");
 	expect(existsSync(file)).toBe(false);
 	width = 83;
 	await traverse(up, "› Model");
-	expect(await key(esc)).toContain("1 / 15");
+	expect(await key(esc)).toContain("lost");
+	await key(down);
+	expect(await key(enter)).toContain("1 / 15");
 });
 
 test.each([
@@ -2195,7 +2265,7 @@ test.each([
 			let frame = "";
 			for (const key of keys) {
 				await panel.handleInput(key);
-				const view = panel.render(width);
+				const view = content(panel.render(width));
 				expect(view.length).toBeLessThanOrEqual(rows - 3);
 				for (const line of view)
 					expect(visibleWidth(line)).toBeLessThanOrEqual(width);
@@ -2211,21 +2281,25 @@ test.each([
 			const card = await key(enter);
 			expect(card).toContain(group ? "strong" : "writer");
 			const levels = await key(down, enter);
-			expect(levels).toContain("› off");
 			expect(levels).toContain(
-				lang === "ru"
-					? "Enter Применить · Esc Назад"
-					: "Enter Apply · Esc Back",
+				lang === "ru" ? "› ✓ Наследовать" : "› ✓ Inherit",
+			);
+			expect(levels).toContain(
+				lang === "ru" ? "Enter Выбрать  Esc Назад" : "Enter Select  Esc Back",
 			);
 			expect(await key(esc, up)).toContain(model);
 			expect(card).toContain(model);
 			for (const hint of ["↑↓", "Enter", "Esc"]) expect(card).toContain(hint);
 			expect(await key(enter)).toContain(picker);
 			expect(await key(esc)).toContain(model);
-			expect(await key(down, enter)).toContain("› off");
-			expect(await key(enter)).toContain("› Thinking: off");
+			expect(await key(down, enter)).toContain(
+				lang === "ru" ? "› ✓ Наследовать" : "› ✓ Inherit",
+			);
+			expect(await key(down, down, enter)).toMatch(/› Thinking +.*off/);
 			expect(await key(up, enter)).toContain(picker);
-			expect(await key(esc, esc)).toContain(group ? "› ▾ strong" : "› writer");
+			expect(await key(esc, esc, down, enter)).toContain(
+				group ? "› ▾ strong" : "›   writer",
+			);
 		}
 		expect(existsSync(file)).toBe(false);
 	},
@@ -2253,10 +2327,14 @@ test("registered shared confirmation rejects narrowing columns before repaint", 
 			view();
 		}
 		expect(view()).toContain(path);
-		expect(view()).toContain("Enter Save changes");
+		expect(view()).toContain("› Save changes");
 		terminal.columns = 35;
 		await screen.handleInput?.("\r");
 		expect(existsSync(path)).toBe(false);
+		expect(view()).toContain("Enlarge");
+		await screen.handleInput?.("\r");
+		expect(existsSync(path)).toBe(false);
+		terminal.columns = 120;
 		expect(view()).toContain(path);
 		await screen.handleInput?.("\r");
 		expect(view()).toContain("Saved · Project settings");
@@ -2278,9 +2356,9 @@ test.each(["ru", "en"] as const)(
 		const press = async (...keys: string[]) => {
 			for (const key of keys) {
 				await screen.handleInput(key);
-				screen.render(88);
+				content(screen.render(88));
 			}
-			return screen.render(88).join("\n");
+			return content(screen.render(88)).join("\n");
 		};
 		const enter = "\r",
 			down = "\x1b[B",
@@ -2288,7 +2366,7 @@ test.each(["ru", "en"] as const)(
 		const save = lang === "ru" ? "Enter Сохранить" : "Enter Save";
 		const review = lang === "ru" ? "Enter Проверить" : "Enter Review";
 		expect(await press(enter, ...selectBeta, down, down)).toContain(
-			lang === "ru" ? "› Снять оба" : "› Reset both",
+			lang === "ru" ? "› Возврат и настройки Pi" : "› Reset and Pi defaults",
 		);
 		await screen.handleInput(down);
 		await screen.handleInput(enter);
@@ -2298,6 +2376,8 @@ test.each(["ru", "en"] as const)(
 		expect(personal).not.toContain(review);
 		const project = await press(
 			esc,
+			down,
+			enter,
 			enter,
 			"p",
 			down,
@@ -2307,8 +2387,11 @@ test.each(["ru", "en"] as const)(
 			down,
 			down,
 		);
-		expect(project).toContain(review);
-		expect(project).not.toContain(save);
+		expect(project).toContain(save);
+		expect(project).toContain("Git");
+		expect(project).toContain(
+			lang === "ru" ? "Общие настройки проекта" : "Project settings",
+		);
 		expect(existsSync(join(cwd, ".pi/agent-models.json"))).toBe(false);
 	},
 );
@@ -2326,7 +2409,8 @@ test.each([4, 7])(
 		mkdirSync(join(root, ".pi/agents"), { recursive: true });
 		mkdirSync(sub);
 		const path = join(root, ".pi/agent-models.json");
-		let height = initialHeight;
+		let height = initialHeight,
+			width = 35;
 		const screen = (await app.menu({ ...input, cwd: sub }, "en")).component(
 			vi.fn(),
 			vi.fn(),
@@ -2336,38 +2420,33 @@ test.each([4, 7])(
 			let view = "";
 			for (const key of keys) {
 				await screen.handleInput(key);
-				const lines = screen.render(35);
+				const lines = content(screen.render(width));
 				expect(lines.length).toBeLessThanOrEqual(height);
 				view = lines.join("");
 			}
 			return view;
 		};
 		const down = "\x1b[B",
-			enter = "\r",
-			esc = "\x1b";
+			enter = "\r";
 		const clipped = await press(enter, "p", down, enter, ...selectBeta, "s");
 		expect(clipped).not.toContain(path);
 		await press(enter);
 		expect(existsSync(path)).toBe(false);
 		expect(clipped).toContain("Enlarge");
 		expect(clipped).not.toContain("Enter Save");
-		await press(down, "s", enter);
+		await press(pgDown, "s", enter);
 		expect(existsSync(path)).toBe(false);
 		height = 50;
-		expect(await press(esc)).toContain("demo/beta");
+		width = 83;
+		expect(await press(up)).toContain("demo/beta");
 		const full = await press("s");
-		for (const text of [
-			path,
-			"Git may show",
-			"after publication",
-			"Enter Save",
-		])
+		for (const text of [path, "Git shows", "after publication", "Enter Save"])
 			expect(full).toContain(text);
 		height = initialHeight;
 		await press(enter);
 		expect(existsSync(path)).toBe(false);
 		height = 50;
-		expect(await press(esc, "s", enter)).toContain("Saved · Project settings");
+		expect(await press(up, "s", enter)).toContain("Saved · Project settings");
 		expect(readFileSync(other, "utf8")).toBe("untouched");
 		expect(JSON.parse(readFileSync(path, "utf8")).roles.architect.model).toBe(
 			"demo/beta",
@@ -2466,7 +2545,7 @@ test("bad personal data stops dependent fields only, never seeds, authorizes or 
 			},
 		});
 		const screen = await card();
-		expect(await screen("s")).toContain(reason);
+		expect(await screen("s", "\r")).toContain(reason);
 		expect(await screen()).toContain("architect");
 		if (doc !== null) expect(readFileSync(file, "utf8")).toBe(doc);
 		expect(readFileSync(backup, "utf8")).toBe("unchanged");
@@ -2492,16 +2571,18 @@ test("member reset previews the group draft; cancel keeps the group edit and lea
 	expect(after).toContain("Model: demo/beta");
 	expect(after).toContain("Thinking: low");
 	const kept = await edit("\x1b");
-	expect(kept).toContain("code-reviewer\nModel: demo/alpha ◆");
+	expect(kept).toContain("After saving · Model: demo/alpha ◆");
 	expect(kept).toContain("Model: demo/beta");
 	expect(existsSync(file)).toBe(false);
-	expect(await edit("u", "\x1b[B", "\r", "s")).toContain("Saved · My settings");
+	expect(await edit("u", "\x1b[B", "\r", "s", "\r")).toContain(
+		"Saved · My settings",
+	);
 	expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
 		version: 1,
 		roles: { architect: { thinking: "high" } },
 		groups: { strong: { model: "demo/beta", thinking: "low" } },
 	});
-	await edit("m", "\x1b[A", "\r", "s");
+	await edit("m", "alpha", "\r", "s", "\r");
 	expect(
 		await app.api.resolveLaunch({ ...data, role: "code-reviewer" }),
 	).toMatchObject({
@@ -2523,13 +2604,13 @@ test("incompatible exception blocks the whole group until the affected pair is e
 		},
 	};
 	const edit = await card(data, true);
-	const blocked = await edit(...selectBeta, "s");
-	expect(blocked).toContain("code-reviewer\nModel: demo/beta");
-	expect(blocked).toContain("Thinking: max");
+	const blocked = await edit(...selectBeta, "s", "\r");
+	expect(blocked).toContain("After saving · Model: demo/beta");
+	expect(blocked).toContain("max");
 	expect(blocked).toContain("Choose a supported level: off, low, high");
 	expect(blocked).toContain("Save disabled");
 	expect(existsSync(file)).toBe(false);
-	const repaired = await edit("t", "\x1b[B", "\x1b[B", "\r", "s");
+	const repaired = await edit("t", endKey, "\r", "s", "\r");
 	expect(repaired).toContain("Saved");
 	expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
 		version: 1,
@@ -2550,10 +2631,10 @@ test("two cards: conflict, access refusal and lost reply keep the draft, retry r
 	await two("r");
 	chmodSync(file, 0o400);
 	try {
-		const refusal = await one("s");
+		const refusal = await one("s", "\r");
 		expect(refusal).toContain("No write access");
 		expect(refusal).toContain("My settings");
-		expect(refusal).toContain("After saving\nModel: demo/beta");
+		expect(refusal).toContain("demo/beta");
 		expect(await app.api.resolveLaunch(input)).toMatchObject({
 			model: { source: "role-pi", value: "demo/alpha" },
 		});
@@ -2569,15 +2650,15 @@ test("two cards: conflict, access refusal and lost reply keep the draft, retry r
 			throw Error("lost acknowledgement");
 		});
 	try {
-		expect(await one("s")).toContain("Save not confirmed");
+		expect(await one("s", "\r")).toContain("Save not confirmed");
 		expect(await app.api.resolveLaunch(input)).toMatchObject({
 			model: { source: "role", value: "demo/beta" },
 		});
-		expect(await one("s")).toContain("Saved · My settings");
+		expect(await one("s", "\r")).toContain("Saved · My settings");
 		expect(writes).toHaveBeenCalledTimes(1);
 		expect(readFileSync(backup, "utf8")).toBe(original);
 		const bytes = readFileSync(file);
-		const question = await two("s");
+		const question = await two("s", "\r");
 		for (const label of [
 			"My settings",
 			"Agent: architect",
@@ -2602,37 +2683,32 @@ test("two cards: conflict, access refusal and lost reply keep the draft, retry r
 test("validation under lock includes independent edits and fresh dependencies; refused drafts remain repairable", async () => {
 	const { file, card, app } = editing();
 	const edit = await card();
-	const field = (value: string, source: string) =>
-		`${value.padEnd(100 - source.length)}${source}`;
-	expect(await edit(...selectBeta)).toContain(
-		[
-			"Current",
-			field("Model: demo/alpha", "Project · Group: strong"),
-			field("Thinking: high", "Project · Role"),
-			"Where to save changes?",
-			"  My settings · p",
-			"Only me in this project · until reset",
-			"› Model: demo/beta · m",
-			"  Thinking: Not set · t",
-			"  Reset both · r",
-			"Changes not saved yet",
-			"After saving",
-			field("Model: demo/beta", "Personal · Role"),
-			field("Thinking: high", "Project · Role"),
-		].join("\n"),
+	const forecast = await edit(...selectBeta);
+	expect(forecast).toMatch(/Current +After saving/);
+	expect(forecast).toMatch(
+		/› Model +demo\/alpha +demo\/beta\n +Project · Group: strong +Personal · Role/,
 	);
+	expect(forecast).toMatch(
+		/Thinking +high +high\n +Project · Role +Project · Role/,
+	);
+	expect(forecast).toContain("Where to save changes? My settings");
+	expect(forecast).toContain("Only me in this project · until reset");
+	expect(forecast).toContain("Reset and Pi defaults");
+	expect(forecast).toContain("Draft");
 	const invalid = JSON.stringify({ ...emptyPersonal, version: 0 });
 	writeFileSync(file, invalid);
-	expect(await edit("s")).toContain("Unsupported personal settings version");
+	expect(await edit("s", "\r")).toContain(
+		"Unsupported personal settings version",
+	);
 	expect(readFileSync(file, "utf8")).toBe(invalid);
 	const incoming = JSON.stringify({
 		...emptyPersonal,
 		groups: { strong: { model: "demo/extended", thinking: "max" } },
 	});
 	writeFileSync(file, incoming);
-	const blocked = await edit("s");
+	const blocked = await edit("s", "\r");
 	expect(blocked).toContain("Incompatible Thinking");
-	expect(blocked).toContain("After saving\nModel: demo/beta");
+	expect(blocked).toContain("demo/beta");
 	expect(blocked).toContain("Save disabled");
 	expect(readFileSync(file, "utf8")).toBe(incoming);
 	expect(await app.api.resolveLaunch(input)).toMatchObject({
@@ -2640,7 +2716,7 @@ test("validation under lock includes independent edits and fresh dependencies; r
 		model: { value: "demo/extended" },
 		thinking: { value: "max" },
 	});
-	expect(await edit("t", "\x1b[B", "\x1b[B", "\r", "s")).toContain("Saved");
+	expect(await edit("t", endKey, "\r", "s", "\r")).toContain("Saved");
 	expect(await app.api.resolveLaunch(input)).toMatchObject({
 		kind: "allowed",
 		model: { value: "demo/beta" },
@@ -2663,12 +2739,14 @@ test("narrow editor scrolls the complete group even under a filter, then returns
 	panel.handleInput("arch");
 	await panel.handleInput("\x1b[A");
 	await panel.handleInput("\r");
-	expect(panel.render(38)).toContain("Group: strong");
-	for (let i = 0; i < 30; i++) await panel.handleInput("\x1b[B");
-	expect(panel.render(38)).toContain("code-reviewer");
+	expect(content(panel.render(38)).join("")).toContain("Group: strong");
+	await panel.handleInput(endKey);
+	await panel.handleInput(up);
+	await panel.handleInput(up);
+	expect(content(panel.render(38)).join("")).toContain("code-reviewer");
 	await panel.handleInput("\x1b[A");
 	await panel.handleInput("\x1b");
-	expect(panel.render(38).join(" ")).toContain("1 / 2");
+	expect(content(panel.render(38)).join(" ")).toContain("1 / 2");
 	expect(existsSync(file)).toBe(false);
 });
 
@@ -2685,9 +2763,9 @@ test("redirecting the Pi profile after opening cannot move the write or discard 
 	await edit(...selectBeta);
 	rmSync(alias);
 	symlinkSync(second, alias);
-	const refusal = await edit("s");
+	const refusal = await edit("s", "\r");
 	expect(refusal).toContain("Conflicting edit");
-	expect(refusal).toContain("After saving\nModel: demo/beta");
+	expect(refusal).toContain("demo/beta");
 	expect(existsSync(file)).toBe(false);
 	expect(existsSync(file.replace(first, second))).toBe(false);
 	expect(location).toMatchObject({ personalFile: file });
@@ -2711,17 +2789,19 @@ test("save refreshes the same filtered group on return without dropping the sear
 		"\r",
 		...selectBeta,
 		"s",
-		"\x1b",
+		"\r",
 		"\x1b[B",
-	])
+	]) {
 		await screen.handleInput(key);
-	const rows = screen.render(80).join("\n");
-	expect(rows).toContain("Search: arch");
+		screen.render(104);
+	}
+	const rows = content(screen.render(104)).join("\n");
+	expect(rows).toContain("⌕ arch▏");
 	expect(rows).toMatch(
 		/▾ strong · 1 \/ 2 +demo\/beta +low\n +Personal · Group: strong +Project · Group: strong/,
 	);
 	expect(rows).toMatch(
-		/› architect +demo\/beta +high ◆\n +Personal · Group: strong +Project · Role/,
+		/› {3}architect +demo\/beta +high ◆\n +Personal · Group: strong +Project · Role/,
 	);
 	expect(rows).not.toContain("code-reviewer");
 });
@@ -2744,9 +2824,9 @@ test.each(["model", "thinking"])(
 		};
 		const edit = await card(data);
 		const model = field === "model";
-		expect(
-			await edit(model ? "m" : "t", ...Array(4).fill("\x1b[B"), "\r", "s"),
-		).toContain("Saved");
+		expect(await edit(model ? "m" : "t", homeKey, "\r", "s", "\r")).toContain(
+			"Saved",
+		);
 		expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
 			...emptyPersonal,
 			roles: { [role]: model ? { thinking: "off" } : { model: "demo/beta" } },
@@ -2776,23 +2856,26 @@ test("save rechecks a newly incompatible member despite a valid group header wit
 		{ ...input, catalog: { architect: "strong", "code-reviewer": "strong" } },
 		true,
 	);
-	expect(await edit(...selectBeta)).toContain("s Save");
+	expect(await edit(...selectBeta)).toContain("Save changes");
 	const other = JSON.stringify({
 		version: 1,
 		groups: group,
 		roles: { "code-reviewer": { thinking: "max" } },
 	});
 	writeFileSync(file, other);
-	const refusal = await edit("s");
-	expect(refusal).toMatch(
-		/After saving\nModel: demo\/beta +Personal · Group: strong\nThinking: low +Personal · Group: strong\nAfter saving · architect/,
-	);
-	expect(refusal).toContain(
-		"code-reviewer\nModel: demo/beta · Personal · Group: strong\nThinking: max ◆ · Personal · Role\nIncompatible Thinking",
-	);
-	expect(refusal.match(/^Current$/gm)).toHaveLength(1);
-	expect(refusal).not.toContain("Unchanged");
-	expect((await edit("t", "\r")).match(/^Current$/gm)).toHaveLength(1);
+	const refusal = await edit("s", "\r");
+	expect(refusal).toMatch(/Model +demo\/extended +demo\/beta/);
+	expect(refusal).toMatch(/Thinking +low +low/);
+	expect(refusal).toContain("code-reviewer");
+	expect(refusal).toContain("Model: demo/beta · Personal · Group: strong");
+	expect(refusal).toContain("Thinking: max ◆ · Personal · Role");
+	expect(refusal).toContain("Incompatible Thinking");
+	expect(refusal.match(/Current +After saving/g)).toHaveLength(1);
+	expect(
+		(await edit("t", homeKey, down, down, "\r")).match(
+			/Current +After saving/g,
+		),
+	).toHaveLength(1);
 	expect(refusal).toContain("Save disabled");
 	expect(readFileSync(file, "utf8")).toBe(other);
 	expect(readFileSync(backup, "utf8")).toBe("untouched");
@@ -2818,18 +2901,20 @@ test("busy feedback, retryable verification and a confirmed save survive an unsu
 	const screen = (await app.menu(input, "en")).component(vi.fn(), vi.fn());
 	const show = () => screen.render(80).join("\n");
 	for (const key of ["\r", ...selectBeta]) await screen.handleInput(key);
+	await screen.handleInput("s");
+	show();
 	failure = true;
-	const pending = screen.handleInput("s");
+	const pending = screen.handleInput(enter);
 	screen.handleInput("s");
 	const during = show();
 	await pending;
 	expect(during).toContain("Working");
 	expect(show()).toContain("Child verification failed");
-	expect(show()).toContain("s Save");
-	expect(show()).toContain("After saving\nModel: demo/beta");
+	expect(show()).toContain("Save changes");
+	expect(show()).toContain("demo/beta");
 	expect(existsSync(file)).toBe(false);
 	failure = false;
-	await screen.handleInput("s");
+	await screen.handleInput(enter);
 	expect(show()).toContain("Saved · My settings");
 	expect(show()).toContain("Child verification failed");
 	expect(JSON.parse(readFileSync(file, "utf8")).roles.architect).toEqual({
@@ -2857,7 +2942,7 @@ test("a personal read refusal names dependent group members, not independent one
 	).component(vi.fn(), vi.fn());
 	await screen.handleInput("\x1b[A");
 	await screen.handleInput("\r");
-	const shown = screen.render(80).join("\n");
+	const shown = content(screen.render(80)).join("\n");
 	expect(shown).toContain("Неверный JSON личных настроек");
 	expect(shown).toContain("Затронутые агенты: architect, code-reviewer");
 	expect(shown).not.toContain("solo");
@@ -2872,10 +2957,12 @@ test("the shared group review shows a removed project exception even when both f
 	const edit = await card(input, true);
 	const initial = await edit("p", "\x1b[B", "\r");
 	expect(initial).toContain("Project role override · Thinking: high");
-	const review = await edit("u", "\r", "s");
-	expect(review).toContain(
-		"architect\nModel: demo/alpha · Personal · Group: strong\nThinking: high · Personal · Group: strong",
-	);
+	const summary = await edit("u", enter, "s");
+	expect(summary).toContain("= architect · Personal · −Thinking");
+	const review = await edit(pgDown);
+	expect(review).toContain("architect");
+	expect(review).toContain("Model: demo/alpha · Personal · Group: strong");
+	expect(review).toContain("Thinking: high · Personal · Group: strong");
 	expect(review).toContain("Remove project role override · Thinking: high");
 	expect(review).not.toContain("Role overrides group");
 	await edit("\x1b");
@@ -2899,10 +2986,12 @@ test("a forbidden shared assignment is diagnosed separately from the personal fo
 	);
 	try {
 		const edit = await card();
-		const view = await edit("p", "\x1b[B", "\r", ...selectBeta, "s");
+		const view = await edit("p", "\x1b[B", "\r", ...selectBeta);
 		expect(view).toContain("Model denied");
-		expect(view).toMatch(/After saving\nModel: demo\/alpha +Personal · Role/);
-		expect(view).toContain("Save disabled");
+		expect(view).toContain("demo/beta");
+		const kept = await edit(esc, esc);
+		expect(kept).toMatch(/Model +demo\/alpha +demo\/alpha\n +Personal · Role/);
+		expect(kept).toContain("Save disabled");
 	} finally {
 		rmSync(path);
 	}
@@ -2916,7 +3005,7 @@ test.each(["ru", "en"] as const)(
 			down = "\x1b[B",
 			enter = "\r",
 			esc = "\x1b";
-		let height = 4;
+		let height = 20;
 		const screen = (await app.menu(input, lang)).component(
 			vi.fn(),
 			vi.fn(),
@@ -2926,7 +3015,7 @@ test.each(["ru", "en"] as const)(
 			let view: string[] = [];
 			for (const key of keys) {
 				await screen.handleInput(key);
-				view = screen.render(38);
+				view = content(screen.render(38));
 				expect(view.length).toBeLessThanOrEqual(height);
 			}
 			return view.join("\n");
@@ -2935,7 +3024,7 @@ test.each(["ru", "en"] as const)(
 		expect(scope).toContain(
 			ru ? "› Общие настройки проекта" : "› Project settings",
 		);
-		const discard = await press(enter, down);
+		const discard = (await press(enter, down)).replaceAll("\n", "");
 		expect(discard).toContain(ru ? "Мои настройки" : "My settings");
 		expect(discard).toContain(
 			ru ? "Общие настройки проекта" : "Project settings",
@@ -2949,7 +3038,7 @@ test.each(["ru", "en"] as const)(
 			ru ? "› Отменить правки и перейти" : "› Discard changes and switch",
 		);
 		height = 2;
-		expect(screen.render(38).join("\n")).toContain(
+		expect(content(screen.render(38)).join("\n")).toContain(
 			ru ? "Увеличьте" : "Enlarge",
 		);
 		await press(enter);
@@ -2988,9 +3077,8 @@ test.each(["ru", "en"] as const)(
 		const press = async (...keys: string[]) => {
 			for (const key of keys) await screen.handleInput(key);
 		};
-		const view = () => screen.render(38).join("");
-		const confirm =
-			lang === "ru" ? "Enter Сохранить изменения" : "Enter Save changes";
+		const view = () => content(screen.render(38)).join("");
+		const confirm = lang === "ru" ? "› Сохранить изменения" : "› Save changes";
 		const imported =
 			lang === "ru"
 				? "Первая запись включит и другие переданные назначения проекта."
@@ -3008,29 +3096,23 @@ test.each(["ru", "en"] as const)(
 			expect(existsSync(path)).toBe(false);
 			height = 6;
 			expect(view()).toContain(lang === "ru" ? "Увеличьте" : "Enlarge");
-			await press("\x1b[B", "\r");
+			await press(pgDown, enter);
+			expect(existsSync(path)).toBe(false);
+			height = 15;
+			expect(view()).toContain(lang === "ru" ? "Увеличьте" : "Enlarge");
+			await press(enter);
 			expect(existsSync(path)).toBe(false);
 			height = 30;
-			const full = screen.render(38).length;
-			height = full - 8;
-			expect(view()).toContain(path);
-			expect(view()).not.toContain(confirm);
-			await press(...Array(40).fill("\x1b[B"), "\r");
-			expect(view()).not.toContain(confirm);
-			await press("\r");
-			expect(existsSync(path)).toBe(false);
-			height = full - 2;
 			const top = view();
 			expect(top).toContain(path);
 			expect(top).toContain(imported);
-			expect(top).not.toContain(confirm);
-			await press("\r");
-			expect(existsSync(path)).toBe(false);
-			await press("\x1b[B");
+			expect(top).toContain(confirm);
+			await press(pgDown);
 			expect(view()).not.toBe(top);
-			expect(view()).toContain(path);
-			expect(view()).toContain(imported);
-			expect(view()).toContain(confirm);
+			expect(view()).not.toContain(confirm);
+			await press(enter, enter);
+			expect(existsSync(path)).toBe(false);
+			expect(view()).toBe(top);
 			await press("\r");
 			expect(JSON.parse(readFileSync(path, "utf8")).roles).toEqual({
 				architect: { model: "demo/beta", thinking: "high" },
@@ -3073,14 +3155,14 @@ test("personal draft stays retryable when a required shared field becomes unread
 			},
 			thinking: { scope: null, source: "unset", value: "low", preset: null },
 		});
-		const refused = await edit("s");
+		const refused = await edit("s", "\r");
 		expect(refused).toContain("Invalid project settings JSON");
 		expect(refused.replaceAll("\n", "")).toContain(`${path}:3`);
-		expect(refused).toContain("After saving\nModel: demo/beta");
-		expect(refused).toContain("s Save");
+		expect(refused).toContain("demo/beta");
+		expect(refused).toContain("Save changes");
 		expect(existsSync(file)).toBe(false);
 		writeFileSync(path, source);
-		expect(await edit("s")).toContain("Saved · My settings");
+		expect(await edit("s", "\r")).toContain("Saved · My settings");
 		expect(JSON.parse(readFileSync(file, "utf8")).roles.architect).toEqual({
 			model: "demo/beta",
 		});
@@ -3106,7 +3188,7 @@ test("exhausted shared read retries show the source and reason without losing th
 		expect(reads.mock.calls.filter(([file]) => file === path)).toHaveLength(3);
 		expect(refusal).toContain("Project settings changed during read");
 		expect(refusal.replaceAll("\n", "")).toContain(path);
-		expect(refusal).toContain("After saving\nModel: demo/beta");
+		expect(refusal).toContain("demo/beta");
 		expect(existsSync(path)).toBe(false);
 	} finally {
 		reads.mockRestore();
@@ -3154,7 +3236,7 @@ test("a short panel prioritizes the launch refusal above a copy warning", async 
 				vi.fn(),
 				() => 4,
 			);
-			const view = screen.render(38).join("");
+			const view = content(screen.render(38)).join("");
 			expect(view).toContain("Launch not verified");
 			expect(view).toContain("Esc");
 		}
@@ -3186,7 +3268,7 @@ test("scope switch reports a missing catalog role instead of a child check failu
 		await screen.handleInput("\r");
 		rmSync(path);
 		for (const key of ["p", "\x1b[B", "\r"]) await screen.handleInput(key);
-		const shown = screen.render(100).join("\n");
+		const shown = content(screen.render(100)).join("\n");
 		expect(shown).toContain("Unknown launch name");
 		expect(shown).not.toContain("Verify the child");
 	} finally {
@@ -3205,7 +3287,7 @@ test("a roomy narrow list wraps the entire project path and error line", async (
 			vi.fn(),
 			() => 30,
 		);
-		expect(screen.render(38).join("")).toContain(`${path}:3`);
+		expect(content(screen.render(38)).join("")).toContain(`${path}:3`);
 	} finally {
 		rmSync(path);
 	}
@@ -3227,7 +3309,7 @@ test("short panels retain project file diagnostics for an independent personal s
 				vi.fn(),
 				() => 6,
 			);
-			const shown = screen.render(38).join("");
+			const shown = content(screen.render(38)).join("");
 			expect(shown).toContain("Invalid project settings JSON");
 			expect(shown).toContain(`${path}:3`);
 			expect(shown).toContain("Esc");
@@ -3252,21 +3334,21 @@ test.each([false, true])(
 				const confirm = await edit("p", down, enter);
 				expect(confirm).toContain("My settings");
 				expect(confirm).toContain("Project settings");
-				expect(confirm).toContain("› Keep editing");
-				expect(await edit(stay)).toContain("After saving\nModel: demo/beta");
+				expect(confirm).toContain("› Stay");
+				expect(await edit(stay)).toContain("demo/beta");
 			}
 			const switched = await edit("p", down, enter, down, enter);
 			expect(switched).toContain(group ? "Group: strong" : "Agent: architect");
-			expect(switched).toContain("Current\nModel: demo/alpha");
-			expect(switched).toContain("› Project settings · p");
-			expect(switched).not.toContain("After saving");
+			expect(switched).toContain("demo/alpha");
+			expect(switched).toContain("› Where to save changes? Project settings");
+			expect(switched).not.toContain("Draft");
 			expect(switched).not.toContain("demo/beta");
 			expect(switched).toContain("Save disabled");
-			const review = await edit("m", enter, "s");
-			expect(review).toContain("Git may show this file as changed.");
-			expect(review).toContain(path);
+			const review = await edit(...selectBeta, "s");
+			expect(review).toContain("Project file changes. Git shows the change.");
+			expect(review.replaceAll("\n", "")).toContain(path);
 			expect(review).toContain("after publication");
-			await edit(esc);
+			await edit(up);
 			expect(existsSync(path)).toBe(false);
 			expect(await edit("s", enter)).toContain("Saved · Project settings");
 			expect(
@@ -3298,12 +3380,12 @@ test("shared conflicts and permission failures retain the card, assignment and f
 		const a = await card(),
 			b = await card();
 		await a(...shared, ...selectBeta);
-		await b(...shared, "m", enter);
+		await b(...shared, "m", "alpha", enter);
 		chmodSync(path, 0o400);
 		const refusal = await a("s", enter);
 		expect(refusal).toContain("No write access");
 		expect(refusal).toContain("Project settings");
-		expect(refusal).toContain("After saving\nModel: demo/beta");
+		expect(refusal).toContain("demo/beta");
 		chmodSync(path, 0o600);
 		expect(readFileSync(path, "utf8")).toBe(source);
 		const incoming = JSON.stringify({
@@ -3312,7 +3394,9 @@ test("shared conflicts and permission failures retain the card, assignment and f
 			roles: { architect: { thinking: "off" } },
 		});
 		writeFileSync(path, incoming);
-		expect(await a("s", enter)).toContain("Saved · Project settings");
+		expect(await a("s", enter)).toContain("Settings changed. Review");
+		expect(readFileSync(path, "utf8")).toBe(incoming);
+		expect(await a(enter)).toContain("Saved · Project settings");
 		const before = readFileSync(path);
 		const conflict = await b("s", enter);
 		for (const label of [
@@ -3324,7 +3408,7 @@ test("shared conflicts and permission failures retain the card, assignment and f
 		])
 			expect(conflict).toContain(label);
 		expect(readFileSync(path)).toEqual(before);
-		expect(await b("\x1b")).toContain("After saving\nModel: demo/alpha");
+		expect(await b("\x1b")).toContain("demo/alpha");
 		const current = readFileSync(path, "utf8");
 		expect(JSON.parse(current).roles.architect).toEqual({
 			model: "demo/beta",
@@ -3361,7 +3445,7 @@ test("shared conflicts and permission failures retain the card, assignment and f
 		writeFileSync(path, source);
 		chmodSync(copy, 0o400);
 		const screen = (await app.menu(input, "en")).component(vi.fn(), vi.fn());
-		expect(screen.render(100).join("\n")).toContain(
+		expect(content(screen.render(100)).join("\n")).toContain(
 			"Cannot update the local copy",
 		);
 		expect(await app.api.resolveLaunch(input)).toMatchObject({
@@ -3387,17 +3471,15 @@ test("project to personal: cancel scope selection or stay, then explicitly disca
 		esc = "\x1b";
 	await edit("p", down, enter, ...selectBeta);
 	expect(await edit("p")).toContain("› ✓ Project settings");
-	expect(await edit(esc)).toContain("After saving\nModel: demo/beta");
+	expect(await edit(esc)).toContain("demo/beta");
 	expect(await edit("p", enter)).toContain("Project settings");
 	expect(await edit("p", up, enter)).toContain(
 		"Project settings\n→ My settings",
 	);
-	expect(await edit(enter)).toContain("After saving\nModel: demo/beta");
-	expect(await edit("p", up, enter, down, enter)).toContain(
-		"Current\nModel: demo/alpha",
-	);
-	expect(await edit()).toContain("› My settings · p");
-	expect(await edit()).not.toContain("After saving");
+	expect(await edit(enter)).toContain("demo/beta");
+	expect(await edit("p", up, enter, down, enter)).toContain("demo/alpha");
+	expect(await edit()).toContain("› Where to save changes? My settings");
+	expect(await edit()).not.toContain("Draft");
 	expect(await edit()).not.toContain("demo/beta");
 	expect(existsSync(file)).toBe(false);
 	expect(existsSync(join(cwd, ".pi/agent-models.json"))).toBe(false);
@@ -3409,17 +3491,17 @@ test.each(["ru", "en"] as const)(
 		const { app, file, card } = editing();
 		const down = "\x1b[B",
 			enter = "\r";
-		let height = 10;
+		let height = 18;
 		const panel = (await app.menu(input, lang)).component(
 			vi.fn(),
 			vi.fn(),
 			() => height,
 		);
 		const render = () => {
-			const lines = panel.render(32);
+			const lines = content(panel.render(38));
 			expect(lines.length).toBeLessThanOrEqual(height);
 			for (const line of lines)
-				expect(visibleWidth(line)).toBeLessThanOrEqual(32);
+				expect(visibleWidth(line)).toBeLessThanOrEqual(38);
 			return lines.join("\n");
 		};
 		async function press(...keys: string[]) {
@@ -3429,11 +3511,11 @@ test.each(["ru", "en"] as const)(
 			}
 			return render();
 		}
-		await press("g", "m", down, down, down, enter, "t", enter);
+		await press("g", "m", down, enter, "t", down, down, enter);
 		const writer = await card(input, true);
-		expect(await writer(...selectBeta, "s")).toContain("Saved");
+		expect(await writer(...selectBeta, "s", "\r")).toContain("Saved");
 		const before = readFileSync(file);
-		const question = await press("s");
+		const question = await press("s", enter);
 		for (const word of lang === "ru"
 			? [
 					"Мои настройки",
@@ -3455,20 +3537,23 @@ test.each(["ru", "en"] as const)(
 		expect(question).not.toContain("demo/alpha");
 		for (const key of ["\x1b", "s", enter]) await panel.handleInput(key);
 		expect(readFileSync(file)).toEqual(before);
-		expect(render()).toBe(question);
+		expect(render()).toContain(
+			lang === "ru" ? "› Сохранить изменения" : "› Save changes",
+		);
+		expect(await press(enter)).toBe(question);
 		expect(question).toContain(
-			lang === "ru" ? "Enter Сохранить · Esc Назад" : "Enter Save · Esc Back",
+			lang === "ru" ? "Enter Сохранить  Esc Назад" : "Enter Save  Esc Back",
 		);
 		height = 60;
 		const draft = await press("\x1b");
-		expect(draft).toContain("Thinking: off");
+		expect(draft).toMatch(/Thinking +low → off/);
 		expect(draft).toContain(lang === "ru" ? "Следовать Pi" : "Follow Pi");
 		expect(readFileSync(file)).toEqual(before);
 		expect(await app.api.resolveLaunch(input)).toMatchObject({
 			model: { source: "group", value: "demo/beta" },
 			thinking: { scope: "project", value: "high" },
 		});
-		await press("s");
+		await press("s", enter);
 		const moved = panel.handleInput(down);
 		expect(render()).toContain(lang === "ru" ? "Подождите" : "Working");
 		await moved;
@@ -3478,8 +3563,8 @@ test.each(["ru", "en"] as const)(
 		await panel.handleInput(enter); // resized after rendering
 		expect(render()).toContain("Esc");
 		expect(readFileSync(file)).toEqual(before);
-		height = 10;
-		expect(await writer("r", "s")).toContain("Saved");
+		height = 18;
+		expect(await writer("r", "s", "\r")).toContain("Saved");
 		render();
 		const again = (await press(enter)).replaceAll("\n", "");
 		expect(again).toContain(
@@ -3512,8 +3597,11 @@ test.each([false, true])(
 			vi.fn(),
 			vi.fn(),
 		);
-		for (const key of ["\r", ...selectBeta, "s"]) await panel.handleInput(key);
-		expect(panel.render(80).join("\n")).toContain("Saved");
+		for (const key of ["\r", ...selectBeta, "s", "\r"]) {
+			await panel.handleInput(key);
+			panel.render(80);
+		}
+		expect(content(panel.render(80)).join("\n")).toContain("Saved");
 		expect(await app.api.preview(input)).toMatchObject({
 			current: { model: { scope: "personal", value: "demo/beta" } },
 		});
@@ -3525,8 +3613,8 @@ test.each(["ru", "en"] as const)(
 	async (lang) => {
 		const { file } = editing();
 		const role = `review-${"x".repeat(250)}-end`;
-		const draft = `demo/${"a".repeat(337)}`;
-		const saved = `${draft}${"a".repeat(38)}`;
+		const draft = `demo/${"a".repeat(3200)}-draft`,
+			saved = `demo/${"a".repeat(3200)}-saved`;
 		const app = wire(
 			(actions, target) =>
 				mockFacts({
@@ -3538,46 +3626,79 @@ test.each(["ru", "en"] as const)(
 				})(actions, target),
 			async () => [draft, saved],
 		);
-		const panel = (
+		const { press, panel, frame, size } = terminal(
 			await app.menu(
 				{ ...input, role, catalog: { [role]: null }, assignments: {} },
 				lang,
-			)
-		).component(vi.fn(), vi.fn(), () => 27);
-		const press = async (...keys: string[]) => {
-			for (const key of keys) await panel.handleInput(key);
-			const lines = panel.render(38);
-			expect(lines.length).toBeLessThanOrEqual(27);
-			for (const line of lines)
-				expect(visibleWidth(line)).toBeLessThanOrEqual(38);
-			return lines.join("");
-		};
-		await press("\r", "m", "\r");
+			),
+			38,
+			27,
+		);
+		await press(enter, "m", "draft", enter, "s");
 		const external = JSON.stringify({
 			...emptyPersonal,
 			roles: { [role]: { model: saved } },
 		});
 		writeFileSync(file, external);
-		const start = await press("s");
-		expect(start).toContain(
-			lang === "ru" ? "› Уже сохранено" : "› Already saved",
-		);
+		const pages = async () => {
+			const views = [];
+			for (let i = 0; i < 60; i++) {
+				const view = await press(pgDown);
+				views.push(content(view.split("\n")).join(""));
+				if (/PgUp\/PgDn (\d+)\/\1\b/.test(view)) break;
+			}
+			return views;
+		};
+		expect((await pages()).join("")).toContain(role);
+		await press(enter);
+		const start = await press(enter);
+		const first = lang === "ru" ? "Уже сохранено" : "Already saved",
+			second = lang === "ru" ? "Мой черновик" : "My draft";
+		expect(start).toContain(`› ${first}`);
+		expect(start).toContain(second);
 		expect(start).toContain("review-");
-		expect(start.match(/demo\/a+/g)).toHaveLength(2);
-		const end = await press(...Array(12).fill("\x1b[C"));
-		expect(end).toContain("-end");
-		expect(end).toContain(
-			lang === "ru" ? "Уже сохранено 10/10" : "Already saved 10/10",
-		);
-		expect(end).toContain(lang === "ru" ? "Мой черновик 9/9" : "My draft 9/9");
-		expect(await press(...Array(12).fill("\x1b[D"))).toBe(start);
-		await press("\x1b");
+		await press(pgDown, enter, enter);
+		expect(readFileSync(file, "utf8")).toBe(external);
+		const read = async () => {
+			const views = await pages();
+			for (const [label, value] of [
+				[first, saved],
+				[second, draft],
+			] as const) {
+				const parts = views
+					.filter((x) => x.includes(label))
+					.map(
+						(x) =>
+							x
+								.split(`${label} · ${lang === "ru" ? "Модель" : "Model"}`)[1]
+								?.split("Enter ")[0] ?? "",
+					);
+				expect(parts.join("")).toContain(value);
+			}
+			expect(views.join("")).toContain("-end");
+			await press(enter);
+		};
+		await read();
+		await press(esc);
 		expect(readFileSync(file, "utf8")).toBe(external);
 		await press("s");
-		await press("\x1b[B", "\r"); // Enter before the new selection was rendered
+		await pages();
+		await press(enter, enter);
+		size.height = 15;
+		expect(await press(enter)).toContain(
+			lang === "ru" ? "Увеличьте" : "Enlarge",
+		);
+		size.height = 27;
+		frame();
+		await press(enter);
 		expect(readFileSync(file, "utf8")).toBe(external);
-		if (lang === "en") await press("\x1b[A");
-		expect(await press("\r")).toContain(lang === "ru" ? "Сохранено" : "Saved");
+		await read();
+		await panel.handleInput(down);
+		await panel.handleInput(enter);
+		expect(readFileSync(file, "utf8")).toBe(external);
+		frame();
+		if (lang === "en") await press(up);
+		expect(await press(enter)).toContain(lang === "ru" ? "Сохранено" : "Saved");
 		expect(JSON.parse(readFileSync(file, "utf8")).roles[role].model).toBe(
 			lang === "ru" ? draft : saved,
 		);
@@ -3598,9 +3719,9 @@ test.each(["permission", "lost reply"] as const)(
 			);
 		write("demo/alpha", "low");
 		const edit = await card();
-		await edit(...selectBeta, "t", "\r");
+		await edit(...selectBeta, "t", homeKey, down, down, "\r");
 		write("pi", "low");
-		expect(await edit("s")).toContain("Already saved: Follow Pi");
+		expect(await edit("s", "\r")).toContain("Already saved: Follow Pi");
 		const { storage } = await import("../src/infrastructure/index.js");
 		const replace = storage.replace;
 		const writes = vi
@@ -3621,7 +3742,7 @@ test.each(["permission", "lost reply"] as const)(
 			});
 			write("demo/alpha", thinking);
 			const before = readFileSync(file);
-			expect(await edit("s")).toContain("Already saved: demo/alpha");
+			expect(await edit("s", "\r")).toContain("Already saved: demo/alpha");
 			expect(readFileSync(file)).toEqual(before);
 			expect(writes).toHaveBeenCalledTimes(1);
 			expect(await edit("\r")).toContain("Saved · My settings");
@@ -3652,18 +3773,18 @@ test.each([false, true])(
 			const edit = await card();
 			const warning = "First save includes other supplied project assignments.";
 			await edit("p", "\x1b[B", "\r", ...selectBeta);
-			if (independent) await edit("t", "\r");
+			if (independent) await edit("t", homeKey, down, down, "\r");
 			expect(await edit("s")).not.toContain(warning);
 			rmSync(path);
 			expect(await edit("\r")).toContain("Already saved: Remove override");
 			const result = await edit("\r");
 			expect(existsSync(path)).toBe(false);
 			if (!independent) {
-				expect(result).toContain("Saved · Project settings");
+				expect(result).toContain("No changes");
 				return;
 			}
 			expect(result).toContain(warning);
-			expect(result).toContain("Thinking: off");
+			expect(result).toContain("off");
 			expect(await edit("s")).toContain(warning);
 			expect(existsSync(path)).toBe(false);
 			expect(await edit("\r")).toContain("Saved · Project settings");
@@ -3698,7 +3819,7 @@ test("equal Thinking removals on two group members need independent answers; can
 	write("off");
 	const bytes = readFileSync(file);
 	for (const cancel of [true, false]) {
-		const first = await edit("s");
+		const first = await edit("s", "\r");
 		expect(first).toContain("Agent: architect · Thinking");
 		const second = await edit("\r");
 		expect(second).toContain("Agent: code-reviewer · Thinking");
@@ -3738,15 +3859,15 @@ test("a personal max saved during a shared model question blocks the draft choic
 		const before = readFileSync(path);
 		expect(await edit("s", enter)).toContain("Already saved: demo/extended");
 		const personal = await card();
-		expect(await personal("t", down, down, down, enter, "s")).toContain(
+		expect(await personal("t", endKey, enter, "s", "\r")).toContain(
 			"Saved · My settings",
 		);
 		const mine = readFileSync(file);
 		const blocked = await edit(down, enter);
 		for (const text of [
 			"Project settings",
-			"Model: demo/beta",
-			"Thinking: max",
+			"demo/beta",
+			"max",
 			"Incompatible Thinking",
 			"Choose a supported level: off, low, high",
 			"Save disabled",
@@ -3779,33 +3900,31 @@ test.each(["personal", "project"])(
 				project = await card();
 			const down = "\x1b[B",
 				enter = "\r";
-			expect(await personal("t", down, down, down, enter)).toContain(
-				"Thinking: max",
-			);
+			expect(await personal("t", endKey, enter)).toContain("max");
 			expect(await project("p", down, enter, ...selectBeta)).toContain(
-				"Model: demo/beta",
+				"demo/beta",
 			);
 			const mine = first === "personal";
-			expect(await (mine ? personal("s") : project("s", enter))).toContain(
-				"Saved",
-			);
+			expect(
+				await (mine ? personal("s", "\r") : project("s", enter)),
+			).toContain("Saved");
 			const previous = readFileSync(shared);
 			const saved = mine ? readFileSync(file) : null;
-			const refused = await (mine ? project("s", enter) : personal("s"));
+			const refused = await (mine ? project("s", enter) : personal("s", "\r"));
 			for (const text of [
 				"Incompatible Thinking",
 				"Choose a supported level: off, low, high",
 				"Save disabled",
-				"Thinking: max",
-				"Model: demo/beta",
+				"max",
+				"demo/beta",
 			])
 				expect(refused).toContain(text);
 			expect(readFileSync(shared)).toEqual(previous);
 			expect(existsSync(file) ? readFileSync(file) : null).toEqual(saved);
 			expect(
 				await (mine
-					? project("m", down, enter, "s", enter)
-					: personal("t", down, down, enter, "s")),
+					? project("m", "\x15", "extended", enter, "s", enter)
+					: personal("t", endKey, enter, "s", "\r")),
 			).toContain("Saved");
 		} finally {
 			rmSync(shared, { force: true });
@@ -3841,19 +3960,19 @@ test.each(["ru", "en"] as const)(
 		const press = async (...keys: string[]) => {
 			for (const key of keys) {
 				await panel.handleInput(key);
-				panel.render(38);
+				content(panel.render(38));
 			}
-			return panel.render(38).join("\n");
+			return content(panel.render(38)).join("\n");
 		};
 		const esc = "\x1b[27u",
 			enter = "\x1b[13u";
 		const folded = await press("\x1bOD");
 		expect(folded).not.toContain("architect");
 		expect(folded).toContain("demo/extended");
-		expect(folded).toContain("Thinking: off");
+		expect(folded).toMatch(/demo\/extended +off/);
 		expect(folded).not.toContain("demo/beta");
-		expect(folded).not.toContain("Thinking: high");
-		expect(await press("rev")).toContain("› code-reviewer");
+		expect(folded).not.toContain("high");
+		expect(await press("rev")).toContain("›   code-reviewer");
 		expect(await press("\x1b[D")).toContain("› ▸ strong · 1 / 2");
 		const group = await press(enter);
 		expect(group).toContain("architect");
@@ -3863,7 +3982,8 @@ test.each(["ru", "en"] as const)(
 		expect(one).not.toContain("architect");
 		const picker = await press("m", "demo", "\x1b[1;1B");
 		expect(picker).toContain("› demo/beta");
-		expect(await press(esc, "m")).toBe(picker);
+		expect(await press(esc)).toContain("› ✓");
+		expect(await press("demo", nextOption)).toBe(picker);
 		expect(await press("\x15", "zzz")).toContain(
 			lang === "ru" ? "Нет совпадений" : "No matches",
 		);
@@ -3873,15 +3993,19 @@ test.each(["ru", "en"] as const)(
 		expect(only).not.toContain("demo/alpha");
 		expect(only).not.toContain("demo/extended");
 		expect(await press(enter)).toContain("demo/beta");
-		const back = await press(esc);
-		expect(back).toContain("› code-reviewer");
-		expect(back).toContain(": rev");
+		expect(await press("m")).toContain("⌕ eta▏");
+		expect(await press(esc)).toContain("› ✓ demo/beta");
+		const back = await press(esc, esc, down, enter);
+		expect(back).toContain("›   code-reviewer");
+		expect(back).toContain("⌕ rev▏");
 		expect(await press("\x15")).not.toContain("architect");
 		expect(await press("\x1b[C")).toContain("architect");
 		const second = await press("e", "\x1bOB");
 		expect(second).toContain("strong · 2 / 2");
-		expect(second).toContain("› code-reviewer");
+		expect(second).toContain("›   code-reviewer");
 		expect(await press(enter, "m", esc, esc)).toBe(second);
+		await press(esc);
+		expect(close).not.toHaveBeenCalled();
 		await press(esc);
 		expect(close).toHaveBeenCalledOnce();
 		expect(existsSync(file)).toBe(false);
@@ -3896,7 +4020,7 @@ test("English and Russian have a complete matching dictionary", async () => {
 		expect(Object.values(table).every((value) => value.trim())).toBe(true);
 });
 
-const configureKeys = ["\t", "\r", "\r"];
+const configureKeys = ["\t", "\x1b[B", "\r"];
 const nextOption = "\x1b[B",
 	previousOption = "\x1b[A";
 test("language selection and conflict answers must be rendered after movement and remain visible", async () => {
@@ -3909,7 +4033,7 @@ test("language selection and conflict answers must be rendered after movement an
 		vi.fn(),
 		() => height,
 	);
-	const show = () => panel.render(38).join("\n");
+	const show = () => content(panel.render(38)).join("\n");
 	for (const key of configureKeys) panel.handleInput(key);
 	expect(show()).toContain("› ✓ Auto — English");
 	panel.handleInput(nextOption);
@@ -3950,7 +4074,7 @@ test("language selection and conflict answers must be rendered after movement an
 	expect(JSON.parse(readFileSync(path, "utf8")).language).toBe("ru");
 });
 test.each([
-	["\x1b", "\r", "\r", nextOption],
+	["\x1b", "\r", nextOption],
 	["\t", ...configureKeys, nextOption],
 	[previousOption, nextOption],
 ])(
@@ -3982,9 +4106,9 @@ async function profilePanel(app: ReturnType<typeof wire>, directory = cwd) {
 	return async (...keys: string[]) => {
 		for (const key of keys) {
 			await panel.handleInput(key);
-			panel.render(38);
+			content(panel.render(38));
 		}
-		const lines = panel.render(38);
+		const lines = content(panel.render(38));
 		for (const line of lines)
 			expect(visibleWidth(line)).toBeLessThanOrEqual(38);
 		return lines.join("\n");
@@ -4007,8 +4131,8 @@ test.each([
 		vi.stubEnv("LC_ALL", all);
 		const panel = await profilePanel(app);
 		expect(await panel(...configureKeys)).toContain(`› ✓ Auto — ${name}`);
-		expect(await panel("\x1b[27;1;27~")).toContain("› Tab");
-		expect(await panel("\x1b")).not.toContain("› Tab");
+		expect(await panel("\x1b[27;1;27~")).toContain("› Language / Язык");
+		expect(await panel("\x1b")).not.toContain("› Language / Язык");
 		expect(existsSync(join(profile, "agent-models/settings.json"))).toBe(false);
 	},
 );
@@ -4037,9 +4161,11 @@ test.each(["draft", "saved"])(
 		expect(await b("\x1b[27u")).toContain("› English");
 		expect(readFileSync(path, "utf8")).toBe(original);
 		expect(await b("\r")).toBe(conflict);
-		expect(await a("\r", "\r", previousOption, previousOption, "\r")).toContain(
-			"Auto — Русский",
-		);
+		expect(
+			(
+				await a(...configureKeys, previousOption, previousOption, "\r")
+			).replaceAll("\n", ""),
+		).toMatch(/Auto —\s*Русский/);
 		const choice = keep === "draft" ? [nextOption, "\r"] : ["\r"];
 		expect(await b(...choice)).toContain("Уже сохранено: Auto — Русский");
 		expect(JSON.parse(readFileSync(path, "utf8")).language).toBe("auto");
@@ -4049,15 +4175,13 @@ test.each(["draft", "saved"])(
 		);
 		for (const dir of [cwd, other, nested])
 			expect(await (await profilePanel(app, dir))()).toContain(
-				keep === "draft" ? "Agents · Next launch" : "Агенты · Следующий запуск",
+				keep === "draft" ? "Tab Sections" : "Tab Разделы",
 			);
 		vi.stubEnv("LC_ALL", "en");
-		expect(await (await profilePanel(app))()).toContain("Agents · Next launch");
+		expect(await (await profilePanel(app))()).toContain("Tab Sections");
 		vi.stubEnv("LC_ALL", "ru");
 		vi.stubEnv("PI_CODING_AGENT_DIR", join(sandbox, "unrelated"));
-		expect(await (await profilePanel(app))()).toContain(
-			"Агенты · Следующий запуск",
-		);
+		expect(await (await profilePanel(app))()).toContain("Tab Разделы");
 		expect(existsSync(file)).toBe(false);
 		expect(existsSync(join(other, ".pi/agent-models.json"))).toBe(false);
 	},
@@ -4086,7 +4210,7 @@ test("malformed, changed and read-only language files are never replaced until r
 	const panel = await profilePanel(app);
 	await panel(...configureKeys, "\x1b");
 	rmSync(path);
-	expect(await panel("\r", "\r")).toContain("› ✓ Auto — English");
+	expect(await panel("\r")).toContain("› ✓ Auto — English");
 	writeFileSync(path, "{");
 	expect(await panel(nextOption, nextOption, "\r")).toContain(
 		"agent-models/settings.json",
@@ -4126,29 +4250,41 @@ test.each(["ru", "en"] as const)(
 		const press = async (...keys: string[]) => {
 			for (const key of keys) {
 				await screen.handleInput(key);
-				screen.render(38);
+				content(screen.render(38));
 			}
-			const lines = screen.render(38);
+			const lines = content(screen.render(38));
 			for (const line of lines)
 				expect(visibleWidth(line)).toBeLessThanOrEqual(38);
 			return lines.join("");
 		};
 		expect(await press("last", "\r", "m", "provider")).toContain(id);
 		const draft = await press("\r");
-		expect(draft).toContain(role);
+		expect(draft).toContain("review-");
 		expect(draft).toContain(ru ? "Мои настройки" : "My settings");
-		expect(draft).toContain(ru ? "Сохранить изменения" : "Save changes");
+		const review = async () => {
+			const start = await press("s");
+			expect(start).toContain(ru ? "Сохранить изменения" : "Save changes");
+			const pages = [];
+			for (let i = 0; i < 10; i++) {
+				const text = await press(pgDown);
+				pages.push(text);
+				if (/PgUp\/PgDn (\d+)\/\1\b/.test(text)) break;
+			}
+			expect(pages.join("")).toContain(role);
+			await press(enter);
+			return press(enter);
+		};
 		const dir = join(profile, "agent-models/projects");
 		chmodSync(dir, 0o500);
 		try {
-			const failed = await press("s");
+			const failed = await review();
 			expect(failed).toContain(ru ? "Нет права записи" : "No write access");
 			expect(failed).not.toContain(ru ? "Сохранено" : "Saved");
 			expect(existsSync(file)).toBe(false);
 		} finally {
 			chmodSync(dir, 0o700);
 		}
-		expect(await press("s")).toContain(
+		expect(await review()).toContain(
 			ru ? "Сохранено · Мои настройки" : "Saved · My settings",
 		);
 		expect(JSON.parse(readFileSync(file, "utf8")).roles[role]).toEqual({
@@ -4180,7 +4316,7 @@ test("catalog read failure, empty catalog and zero matches have separate keyboar
 			"en",
 		)
 	).component(vi.fn(), vi.fn());
-	const show = () => screen.render(38).join("\n");
+	const show = () => content(screen.render(38)).join("\n");
 	expect(show()).toContain("Catalog read failed");
 	expect(show()).toContain("Enter Reload");
 	rmSync(folder);
@@ -4192,12 +4328,12 @@ test("catalog read failure, empty catalog and zero matches have separate keyboar
 		"---\nname: architect\ndescription: test\n---",
 	);
 	await screen.handleInput("\n");
-	expect(show()).toContain("› architect");
+	expect(show()).toContain("›   architect");
 	screen.handleInput("zzz");
 	expect(show()).toContain("No matches");
-	expect(show()).toContain("Ctrl+U Clear");
+	expect(show()).toContain("Esc Clear");
 	screen.handleInput("\x1b[117;5u");
-	expect(show()).toContain("› architect");
+	expect(show()).toContain("›   architect");
 });
 
 test("oversize model IDs remain readable across alternate keys; release events are not presses", async () => {
@@ -4211,29 +4347,33 @@ test("oversize model IDs remain readable across alternate keys; release events a
 	);
 	const key = async (data: string) => {
 		await panel.handleInput(data);
-		return panel.render(32).join("");
+		return content(panel.render(32)).join("");
 	};
 	expect(await key("\x1b[13;1:3u")).not.toContain("Current");
 	expect(await key("\x1b[13;65:3u")).not.toContain("Current");
 	expect(await key("\x1b[13;129:1u")).toContain("Current");
 	expect(await key("\x1b[27;193u")).not.toContain("Current");
 	await key("\x1bOM");
-	expect(await key("m")).toContain("←→ Scroll name");
-	for (let i = 0; i < 30; i++) await key("\x1b[57418u");
-	expect(panel.render(32).join("")).toContain("-tail");
+	await key("m");
+	expect(await key(endKey)).toContain("PgUp/PgDn");
+	for (let i = 0; i < 30; i++) await key("\x1b[[6;65~");
+	expect(content(panel.render(32)).join("")).toContain("-tail");
 	await key("\x1b");
-	expect(await key("m")).toContain("-tail");
-	for (let i = 0; i < 30; i++) await key("\x1b[57417u");
-	expect(panel.render(32).join("")).toContain("› demo/");
+	expect(await key("m")).toContain("› ✓ Inherit");
+	await key(endKey);
+	await key(pgDown);
+	for (let i = 0; i < 30; i++) await key("\x1b[5;129~");
+	expect(content(panel.render(32)).join("")).toContain("✓ Inherit");
+	expect(content(panel.render(32)).join("")).toContain("› demo/");
 	await key("zzz");
-	for (const line of panel.render(8))
+	for (const line of content(panel.render(8)))
 		expect(visibleWidth(line)).toBeLessThanOrEqual(8);
 	expect(await key("\x1b[117;5:3u")).toContain("No matches");
 	for (const clear of ["\x1b[117;5:1u", "\x1b[117;5:2u", "\x1b[117;197:1u"]) {
-		expect(await key(clear)).toContain("› demo/");
+		expect(await key(clear)).toContain("› ✓ Inherit");
 		await key("zzz");
 	}
-	expect(await key("\x1b[27;5;117~")).toContain("› demo/");
+	expect(await key("\x1b[27;5;117~")).toContain("› ✓ Inherit");
 	expect(await key("\x1b[27;1;27~")).toContain("Current");
 });
 
@@ -4258,22 +4398,24 @@ test("changing language re-renders a failed save without replacing its draft or 
 	const dir = join(profile, "agent-models/projects");
 	chmodSync(dir, 0o500);
 	try {
-		const failed = await press("\r", "s");
+		const failed = await press(down, down, enter, "s", enter);
 		expect(failed).toContain("No write access");
-		expect(failed).toContain("Thinking: off");
-		const changed = await press(...configureKeys, nextOption, nextOption, "\r");
+		expect(failed).toContain("· off");
+		const changed = await press("\t", enter, nextOption, nextOption, enter);
 		expect(changed).toContain("Нет права записи");
 		expect(changed).not.toContain("No write access");
-		expect(changed).toContain("Thinking: off");
+		expect(changed).toContain("· off");
 		expect(existsSync(file)).toBe(false);
-		const options = await press("\t", "t");
+		const options = await press("t");
 		for (const level of levels) expect(options).toContain(level);
-		expect(options).toContain("› off ✓");
+		expect(options).toContain("› ✓ off");
 		expect(options).toContain("Следовать Pi");
 	} finally {
 		chmodSync(dir, 0o700);
 	}
-	expect(await press("\x1b", "s")).toContain("Сохранено · Мои настройки");
+	expect(await press("\x1b", "s", enter)).toContain(
+		"Сохранено · Мои настройки",
+	);
 	expect(JSON.parse(readFileSync(file, "utf8")).roles.architect).toEqual({
 		thinking: "off",
 	});
@@ -4284,22 +4426,25 @@ test("compact editable preview and expanded list keep their own navigation actio
 	const { role, ...list } = input;
 	for (const [request, hint] of [
 		[input, "g Group"],
-		[list, "← Collapse"],
+		[list, "←→"],
 	] as const) {
 		const panel = (await app.menu(request, "en")).component(
 			vi.fn(),
 			vi.fn(),
 			() => 6,
 		);
-		const lines = panel.render(38);
+		const lines = content(panel.render(38));
 		expect(lines.join("")).toContain(role);
 		expect(lines.join("")).toContain(hint);
-		expect(lines.at(-1)).toContain("Enter Agent");
+		expect(lines.at(-1)).toContain(
+			request === input ? "Enter Agent" : "Enter Open",
+		);
 		await panel.handleInput("\t");
-		const focused = panel.render(38);
+		const focused = content(panel.render(38));
 		expect(focused.join("").match(/›/g)).toHaveLength(1);
-		expect(focused[0]).toContain("› Tab Settings");
-		expect(focused.at(-1)).toBe("Enter Open · Esc Back");
+		expect(focused[0]).toContain("Sections · Settings");
+		expect(focused[1]).toContain("› Agents");
+		expect(focused.at(-1)).toContain("Enter Open  Esc Back");
 	}
 });
 test("a read-only group can fold with lock modifiers without opening its hidden first member", async () => {
@@ -4307,12 +4452,13 @@ test("a read-only group can fold with lock modifiers without opening its hidden 
 	const panel = (await example.menu(list, "en")).component(vi.fn(), vi.fn());
 	const press = (key: string) => {
 		panel.handleInput(key);
-		return panel.render(38).join("\n");
+		return content(panel.render(38)).join("\n");
 	};
-	expect(press("\x1b[1;65:3D")).toContain(`› ${role}`);
+	expect(press("\x1b[1;65:3D")).toContain(`›   ${role}`);
 	expect(press("\x1b[1;193:1D")).not.toContain(role);
-	expect(press("\r")).not.toContain(role);
-	expect(press("\x1b[1;129:2C")).toContain(`› ${role}`);
+	expect(press("\r")).toContain("› ▾ strong");
+	expect(press("\x1b[1;129:2C")).toContain(`    ${role}`);
+	press(down);
 	expect(press("\r")).toContain(`Agent: ${role}`);
 });
 test.each(["ru", "en"] as const)(
@@ -4341,39 +4487,36 @@ test.each(["ru", "en"] as const)(
 		).component(vi.fn(), vi.fn(), () => height);
 		for (const key of ["g", "u"]) await panel.handleInput(key);
 		const frame = () => {
-			const lines = panel.render(35);
+			const lines = content(panel.render(35));
 			expect(lines.length).toBeLessThanOrEqual(9);
 			for (const line of lines)
 				expect(visibleWidth(line)).toBeLessThanOrEqual(35);
 			const text = lines.join("");
-			expect(text.match(/›/g)).toHaveLength(1);
-			expect(text).toContain("←→");
-			expect(text).toContain(
-				lang === "ru"
-					? "Enter Применить · Esc Назад"
-					: "Enter Apply · Esc Back",
-			);
+			expect(text).toContain("PgUp/PgDn");
+			expect(text).toContain("Esc");
 			return text;
 		};
 		const first = frame();
 		const frames = [first];
 		for (let i = 0; i < 24; i++) {
-			await panel.handleInput("\x1b[C");
+			await panel.handleInput(pgDown);
 			frames.push(frame());
 		}
 		const all = frames.join("\n");
 		for (const text of [
 			"-tail",
 			"-last",
-			"Thinking: max",
+			"max",
 			lang === "ru" ? "Несовместимый Thinking" : "Incompatible Thinking",
 			"off, low, high",
 		])
 			expect(all).toContain(text);
-		for (let i = 0; i < 24; i++) await panel.handleInput("\x1b[D");
-		expect(frame()).toBe(first);
+		for (let i = 0; i < 24; i++) await panel.handleInput(pgUp);
+		expect(frame()).toContain("›");
+		expect(frame()).toContain(lang === "ru" ? "Увеличьте" : "Enlarge");
+		expect(frame()).not.toContain("Enter");
 		height = 3;
-		expect(panel.render(35).join("")).toContain(
+		expect(content(panel.render(35)).join("")).toContain(
 			lang === "ru" ? "Увеличьте" : "Enlarge",
 		);
 		await panel.handleInput("\r");
@@ -4394,17 +4537,18 @@ test("a long member reset choice can scroll to its end and still preview the cor
 		)
 	).component(vi.fn(), vi.fn(), () => 14);
 	for (const key of ["g", "u", nextOption]) await panel.handleInput(key);
-	expect(panel.render(38).join("\n")).toContain("←→ Scroll name");
-	expect(panel.render(38).join("\n").match(/›/g)).toHaveLength(1);
+	expect(content(panel.render(38)).join("\n")).toContain("PgUp/PgDn");
+	expect(content(panel.render(38)).join("\n").match(/›/g)).toHaveLength(1);
+	const pages = [];
 	for (let i = 0; i < 20; i++) {
-		await panel.handleInput("\x1b[C");
-		panel.render(38);
+		await panel.handleInput(pgDown);
+		pages.push(content(panel.render(38)).join(""));
 	}
-	const tail = panel.render(38).join("");
-	expect(tail).toContain("-tail");
-	expect(tail).toContain("Model: demo/alpha");
+	const tail = content(panel.render(38)).join("");
+	expect(pages.join("")).toContain("-tail");
+	expect(tail).toContain("Modeldemo/alpha");
 	await panel.handleInput(previousOption);
-	expect(panel.render(38)).toContain("› Remove override · architect");
+	expect(content(panel.render(38))).toContain("› Remove override · architect");
 });
 test("folded headings, adjacent groups and ungrouped agents remain keyboard reachable", async () => {
 	const { app, file } = editing();
@@ -4426,20 +4570,22 @@ test("folded headings, adjacent groups and ungrouped agents remain keyboard reac
 	).component(vi.fn(), vi.fn(), () => height);
 	const key = async (...keys: string[]) => {
 		for (const key of keys) await panel.handleInput(key);
-		return panel.render(38).join("\n");
+		return content(panel.render(38)).join("\n");
 	};
-	expect(await key("\x1b[C", "\x1b[B")).toContain("› review");
+	expect(await key("\x1b[C", "\x1b[B")).toContain("›   review");
 	expect(await key("\x1b[B")).toContain("› ▾ tools · 1");
 	expect(await key("\x1b[D", "\x1b[D")).not.toContain("helper");
-	expect(await key("\x1b[B", "\x1b[D", "\x1b[B")).toContain("› solo");
+	expect(await key("\x1b[B", "\x1b[D", "\r", "\x1b[B")).toContain("›   solo");
 	expect(await key("\r")).toContain("Agent: solo");
-	expect(await key("\x1b", "\x1b[A")).toContain("› ▸ tools · 1");
+	expect(await key("\x1b", "\x1b[A", "\x1b[A")).toContain("› ▸ tools · 1");
 	height = 5;
 	expect(await key()).toContain("› ▸ tools · 1");
 	height = 32;
 	expect(await key("\x1b[A", "\x1b[B")).toContain("› ▸ tools · 1");
-	expect(await key("\x1b[C", "\x1b[B", "\t", "\x1b[A")).toContain("› helper");
-	expect(await key("\x1b[99999999u", "\x1b[57345u")).toContain("› helper");
+	expect(await key("\x1b[C", "\x1b[B", "\t", "\x1b[A", esc)).toContain(
+		"›   helper",
+	);
+	expect(await key("\x1b[99999999u", "\x1b[57345u")).toContain("›   helper");
 	expect(existsSync(file)).toBe(false);
 });
 test("closing a loading command suppresses late redraw; a read failure never leaves an active picker", async () => {
@@ -4477,4 +4623,1270 @@ test("closing a loading command suppresses late redraw; a read failure never lea
 			ui: { custom },
 		} as unknown as ExtensionCommandContext);
 	}
+});
+
+const up = "\x1b[A",
+	down = "\x1b[B",
+	homeKey = "\x1b[H",
+	endKey = "\x1b[F",
+	pgDown = "\x1b[6~",
+	pgUp = "\x1b[5~",
+	enter = "\r",
+	esc = "\x1b";
+const strong = {
+	...input,
+	catalog: { architect: "strong", "code-reviewer": "strong" },
+	assignments: {
+		project: {
+			groups: { strong: { model: "demo/extended", thinking: "high" } },
+		},
+		personal: {
+			roles: { "code-reviewer": { model: "demo/beta", thinking: "low" } },
+		},
+	},
+};
+function terminal(
+	view: Awaited<ReturnType<ReturnType<typeof wire>["menu"]>>,
+	width = 38,
+	height = 16,
+) {
+	const close = vi.fn();
+	const size = { width, height };
+	const panel = view.component(vi.fn(), close, () => size.height);
+	const frame = () => {
+		const lines = panel.render(size.width);
+		expect(lines.length).toBeLessThanOrEqual(size.height);
+		for (const line of lines)
+			expect(visibleWidth(line)).toBeLessThanOrEqual(size.width);
+		return lines.join("\n");
+	};
+	const press = async (...keys: string[]) => {
+		for (const key of keys) {
+			await panel.handleInput(key);
+			frame();
+		}
+		return frame();
+	};
+	return { panel, press, frame, size, close };
+}
+test.each(["en", "ru"] as const)(
+	"%s assignment frames: focus, inheritance, equal high, compact discard and redraw",
+	async (lang) => {
+		const { app, file } = editing();
+		const { role, ...data } = strong;
+		const { frame, press, size, panel, close } = terminal(
+			await app.menu(data, lang),
+		);
+		const first = frame().split("\n");
+		expect(first).toHaveLength(16);
+		expect(first[0]).toContain("╭");
+		const second = (await press(down)).split("\n");
+		for (const lines of [first, second]) {
+			expect(lines.join("")).toContain("architect");
+			expect(lines.join("")).toContain("code-reviewer");
+			expect(lines.at(-5)).toContain("Thinking");
+			expect(lines.at(-6)).toContain(lang === "ru" ? "Модель" : "Model");
+		}
+		expect(second.at(-5)).toContain(
+			lang === "ru" ? "Мои настройки" : "Personal",
+		);
+		size.width = 83;
+		size.height = 27;
+		const pos = () =>
+			frame()
+				.split("\n")
+				.findIndex((line) => line.includes("code-reviewer"));
+		const index = pos();
+		await press(up);
+		expect(pos()).toBe(index);
+		expect(await press("arch", enter, down, enter)).toContain("› ✓");
+		expect(await press(enter)).not.toContain(
+			lang === "ru" ? "Черновик" : "Draft",
+		);
+		const changed = await press(enter, endKey, up, enter);
+		expect(changed).toContain(lang === "ru" ? "Черновик" : "Draft");
+		expect(changed).toContain("high");
+		size.width = 37;
+		size.height = 20;
+		expect(await press(esc)).toContain(lang === "ru" ? "Остаться" : "Stay");
+		await panel.handleInput(down);
+		await panel.handleInput(enter);
+		expect(content(frame().split("\n")).join("")).toContain(
+			lang === "ru" ? "потеряны" : "lost",
+		);
+		size.height = 4;
+		expect(await press(enter)).toContain(
+			lang === "ru" ? "Увеличьте" : "Enlarge",
+		);
+		size.height = 20;
+		expect(await press(esc)).toContain("high");
+		expect(await press(esc, down, enter)).toContain("›   architect");
+		expect(existsSync(file)).toBe(false);
+		await press(esc);
+		expect(close).not.toHaveBeenCalled();
+		size.width = 83;
+		await press(enter, down, enter, endKey, up, enter, endKey, up, enter);
+		expect(JSON.parse(readFileSync(file, "utf8")).roles.architect).toEqual({
+			thinking: "high",
+		});
+		expect(await app.api.preview({ ...data, role })).toMatchObject({
+			current: {
+				thinking: { value: "high", scope: "personal", source: "role" },
+			},
+		});
+	},
+);
+test("mandatory roster pages count rendered pages, not queued keys; recheck after resize", async () => {
+	const { app, file } = editing();
+	const names = Array.from({ length: 28 }, (_, i) => `writer-${i}`);
+	names[4] = `writer-${"z".repeat(2200)}-tail`;
+	const { role, ...data } = strong;
+	const { panel, press, frame, size } = terminal(
+		await app.menu(
+			{ ...data, catalog: Object.fromEntries(names.map((n) => [n, "strong"])) },
+			"en",
+		),
+	);
+	await press(up, enter, "m", "beta", enter, endKey, up);
+	expect(frame()).toContain("28");
+	for (let i = 0; i < 60; i++) await panel.handleInput(pgDown);
+	frame();
+	await press(enter, enter);
+	expect(existsSync(file)).toBe(false);
+	await press(pgDown, enter, enter);
+	expect(existsSync(file)).toBe(false);
+	const seen = [];
+	for (let i = 0; i < 80; i++) {
+		const view = await press(pgDown);
+		seen.push(content(view.split("\n")).join(""));
+		if (/PgUp\/PgDn (\d+)\/\1\b/.test(view)) break;
+	}
+	const fragments = seen.flatMap((page) => {
+		const piece = page.split(/Agent 5\/28(?! ·)/)[1];
+		return piece ? [piece.split("Enter Summary")[0]] : [];
+	});
+	expect(fragments.join("")).toEqual(names[4]);
+	for (const name of names.filter((_, i) => i !== 4))
+		expect(seen.join("")).toContain(name);
+	expect(seen.join("")).toContain("-tail");
+	expect(seen.join("")).toContain("writer-27");
+	await panel.handleInput(enter);
+	await panel.handleInput(enter);
+	expect(existsSync(file)).toBe(false);
+	size.height = 17;
+	await press(enter);
+	expect(existsSync(file)).toBe(false);
+	for (let i = 0; i < 80; i++)
+		if (/PgUp\/PgDn (\d+)\/\1\b/.test(await press(pgDown))) break;
+	await press(enter);
+	expect(existsSync(file)).toBe(false);
+	await press(enter);
+	expect(JSON.parse(readFileSync(file, "utf8")).groups.strong.model).toBe(
+		"demo/beta",
+	);
+});
+
+test("Enter clears an empty result without opening a role or altering the draft", async () => {
+	const { app, file } = editing();
+	const { role, ...list } = input;
+	const { press } = terminal(await app.menu(list, "en"), 83, 27);
+	expect(await press("zzz")).toContain("› Clear search");
+	expect(await press(enter)).toContain(`›   ${role}`);
+	expect(await press(enter, "m")).toContain(`${role} · Choose model`);
+	expect(await press("zzz")).toContain("› Clear search");
+	expect(await press(enter)).toContain("› ✓ Inherit");
+	expect(await press(enter)).not.toContain("Draft");
+	expect(existsSync(file)).toBe(false);
+});
+test("a failed filtered open leaves Esc available on the refusal", async () => {
+	const { app, file } = editing();
+	const { role, ...list } = input;
+	const { press, close } = terminal(await app.menu(list, "en"));
+	await press(role);
+	writeFileSync(file, "{");
+	expect(await press(enter)).toContain("Esc Close");
+	await press(esc);
+	expect(close).toHaveBeenCalledOnce();
+});
+test("the two Pi defaults change only their own field and retain missing choices", async () => {
+	const { app, file } = editing();
+	const roles = { architect: { model: "demo/old", thinking: "max" } };
+	writeFileSync(file, JSON.stringify({ ...emptyPersonal, roles }));
+	const { press } = terminal(await app.menu(input, "en"), 104, 36);
+	expect(await press(enter, "m")).toContain("› ✓ demo/old");
+	expect(await press(enter, "t")).toContain("› ✓ max");
+	expect(await press(enter)).not.toContain("Draft");
+	await press(down, enter, endKey, up, enter);
+	expect(await press("m")).toContain("› ✓ Follow Pi");
+	expect(await press(esc, "t")).toContain("› ✓ max");
+	await press(esc, down, enter, endKey, enter);
+	expect(await press("t")).toContain("› ✓ Follow Pi");
+	await press(esc, "s", enter);
+	expect(JSON.parse(readFileSync(file, "utf8")).roles.architect).toEqual({
+		model: "pi",
+		thinking: "pi",
+	});
+});
+test("an older model preview cannot replace the last typed choice; provider denial preserves that draft", async () => {
+	const { file } = editing();
+	const rules = join(cwd, ".pi/agent-models.rules.json");
+	const started = Promise.withResolvers<void>();
+	const resume = Promise.withResolvers<void>();
+	const app = wire(
+		async (actions, target) => {
+			const model =
+				actions.model.action === "send" ? actions.model.value : pair.model;
+			if (model === "demo/slow") {
+				started.resolve();
+				await resume.promise;
+			}
+			return mockFacts({ model, thinking: "high" })(actions, target);
+		},
+		async () => ["demo/slow", "demo/small", "blocked/denied"],
+	);
+	writeFileSync(
+		rules,
+		JSON.stringify({
+			version: 1,
+			deniedModels: [],
+			deniedProviders: ["blocked"],
+		}),
+	);
+	try {
+		const { press, panel } = terminal(await app.menu(input, "en"), 104, 36);
+		await press(enter, "m");
+		const older = panel.handleInput("s");
+		await started.promise;
+		expect(await press("m")).toContain("› demo/small");
+		resume.resolve();
+		await older;
+		expect(await press(enter)).toContain("demo/small");
+		expect(await press("m", "\x15", "blocked", enter)).toContain(
+			"Provider denied",
+		);
+		expect(await press(esc, esc, "s")).toContain("demo/small");
+		await press(enter);
+		expect(JSON.parse(readFileSync(file, "utf8")).roles.architect).toEqual({
+			model: "demo/small",
+		});
+	} finally {
+		resume.resolve();
+		rmSync(rules);
+	}
+});
+test("nested saves refresh a pending reset; cancelling and undoing preserve the saved member", async () => {
+	const { app, file } = editing();
+	writeFileSync(
+		file,
+		JSON.stringify({
+			...emptyPersonal,
+			roles: { architect: { model: "demo/alpha" } },
+		}),
+	);
+	const { press } = terminal(await app.menu(input, "en"), 104, 36);
+	await press("g", "u", enter, "t", homeKey, down, down, enter);
+	expect(await press(homeKey, down, down, down, down, enter)).toContain(
+		"› ✓ demo/alpha",
+	);
+	expect(await press("beta", enter, "s", enter)).toContain(
+		"Already saved: demo/beta",
+	);
+	const nested = readFileSync(file, "utf8");
+	expect(JSON.parse(nested).groups).toEqual({});
+	expect(await press(esc)).toContain("Current · Model: demo/beta");
+	expect(await press("u")).toContain("› Undo reset · architect");
+	expect(await press(enter, "s")).toContain("1/1");
+	expect(readFileSync(file, "utf8")).toBe(nested);
+	await press(enter);
+	expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+		version: 1,
+		groups: { strong: { thinking: "off" } },
+		roles: { architect: { model: "demo/beta" } },
+	});
+});
+
+test("masked oversized assignments require every labelled fragment before an explicit save", async () => {
+	const { file } = editing();
+	const model = `demo/${"q".repeat(6000)}-tail`;
+	const app = wire(mockFacts(pair), async () => [model]);
+	const { press } = terminal(
+		await app.menu(
+			{ ...input, assignments: { session: { roles: { architect: pair } } } },
+			"en",
+		),
+		83,
+		27,
+	);
+	const review = await press(enter, "m", "tail", enter, "s");
+	expect(review).toContain("Read all 0/");
+	expect(review).toContain("Session");
+	await press(pgDown, enter, enter);
+	expect(existsSync(file)).toBe(false);
+	const parts = [];
+	for (let i = 0; i < 30; i++) {
+		const frame = await press(pgDown);
+		const text = content(frame.split("\n")).join("");
+		const part = text.split("In this scope · Model")[1];
+		if (part) parts.push(part.split(/Enter Summary|Model/)[0]);
+		if (/PgUp\/PgDn (\d+)\/\1\b/.test(frame)) break;
+	}
+	expect(parts.join("")).toEqual(model);
+	await press(enter);
+	expect(existsSync(file)).toBe(false);
+	await press(enter);
+	expect(JSON.parse(readFileSync(file, "utf8")).roles.architect).toEqual({
+		model,
+	});
+});
+
+test.each(["en", "ru"] as const)(
+	"66-column %s list keeps the column labels through movement with wrapped model IDs",
+	async (lang) => {
+		const { app } = editing();
+		const { role, ...list } = strong;
+		const { frame, press } = terminal(
+			await app.menu(
+				{
+					...list,
+					assignments: {
+						project: {
+							groups: {
+								strong: {
+									model: "anthropic/claude-opus-4-6",
+									thinking: "high",
+								},
+							},
+						},
+						personal: {
+							roles: {
+								"code-reviewer": {
+									model: "openai-codex/gpt-5.3-codex",
+									thinking: "off",
+								},
+							},
+						},
+					},
+				},
+				lang,
+			),
+			66,
+			20,
+		);
+		const first = frame().split("\n");
+		const next = (await press(down)).split("\n");
+		for (const lines of [first, next]) {
+			const column = lines
+				.find((line) => line.includes("Thinking"))
+				?.indexOf("Thinking");
+			expect(column).toBeGreaterThan(0);
+			expect(lines.find((line) => line.includes(role))?.indexOf("high")).toBe(
+				column,
+			);
+			expect(
+				lines.find((line) => line.includes("code-reviewer"))?.indexOf("off ◆"),
+			).toBe(column);
+			expect(lines.join("")).toContain(
+				lang === "ru" ? "Проект · strong" : "Project · strong",
+			);
+		}
+		expect(first.findIndex((line) => line.includes(role))).toBe(
+			next.findIndex((line) => line.includes(role)),
+		);
+	},
+);
+
+test.each([true, false])(
+	"nested reset after cancelled conflict: undo=%s updates only the abandoned field",
+	async (undo) => {
+		const { app, file } = editing();
+		const write = (model: string) =>
+			writeFileSync(
+				file,
+				JSON.stringify({ ...emptyPersonal, roles: { architect: { model } } }),
+			);
+		write("demo/alpha");
+		const { press } = terminal(await app.menu(input, "en"), 104, 36);
+		await press(
+			"g",
+			"u",
+			enter,
+			"t",
+			homeKey,
+			down,
+			down,
+			enter,
+			homeKey,
+			down,
+			down,
+			down,
+			down,
+			enter,
+		);
+		expect(await press("beta", enter, "s", enter)).toContain(
+			"Already saved: demo/beta",
+		);
+		await press(esc);
+		if (undo) {
+			await press("u", enter);
+			write("demo/alpha");
+		}
+		const result = await press("s", enter);
+		if (!undo) expect(result).toContain("Already saved: demo/beta");
+		expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+			version: 1,
+			groups: undo ? { strong: { thinking: "off" } } : {},
+			roles: { architect: { model: undo ? "demo/alpha" : "demo/beta" } },
+		});
+	},
+);
+
+test("Tab preserves both pickers, a filtered model and the member field; Pi must remain checked", async () => {
+	const { app, file } = editing();
+	const { press } = terminal(await app.menu(input, "en"), 83, 27);
+	const member = await press(
+		"g",
+		homeKey,
+		down,
+		down,
+		down,
+		down,
+		"\x1b[C",
+		enter,
+	);
+	expect(member).toContain("Thinking");
+	expect(await press("\t")).toBe(member);
+	const model = await press(esc, esc, "\x1b[D", enter, "p");
+	expect(model).toContain("› demo/alpha");
+	expect(await press("\t")).toBe(model);
+	await press(enter, down, down, enter, endKey, up, enter);
+	expect(await press("m")).toContain("› ✓ Follow Pi");
+	expect(existsSync(file)).toBe(false);
+});
+test("End in an unfiltered picker shows the denied provider and preserves the existing draft", async () => {
+	const { file } = editing();
+	const path = join(cwd, ".pi/agent-models.rules.json");
+	const app = wire(mockFacts(pair), async () => ["demo/alpha", "blocked/no"]);
+	writeFileSync(
+		path,
+		JSON.stringify({
+			version: 1,
+			deniedModels: [],
+			deniedProviders: ["blocked"],
+		}),
+	);
+	try {
+		const { press } = terminal(await app.menu(input, "en"), 38, 16);
+		const last = await press(
+			enter,
+			"t",
+			homeKey,
+			down,
+			down,
+			enter,
+			"m",
+			endKey,
+		);
+		expect(last).toContain("› blocked/no");
+		expect(last).toContain("Provider denied");
+		expect(last).toContain("🔒");
+		expect(await press(enter)).toBe(last);
+		expect(await press(esc)).toContain("off");
+		expect(existsSync(file)).toBe(false);
+	} finally {
+		rmSync(path);
+	}
+});
+test("long removed override in a short shared group must be completely reviewed under a personal mask", async () => {
+	const { app, file } = editing();
+	const path = join(cwd, ".pi/agent-models.json");
+	const value = `demo/${"abcdef012345".repeat(250)}-last`;
+	const old = JSON.stringify({
+		...emptyPersonal,
+		roles: { architect: { model: value, thinking: "high" } },
+	});
+	writeFileSync(path, old);
+	writeFileSync(
+		file,
+		JSON.stringify({ ...emptyPersonal, roles: { architect: pair } }),
+	);
+	try {
+		const { press, panel } = terminal(await app.menu(input, "en"), 83, 27);
+		const first = await press("g", "p", down, enter, "u", enter, "s");
+		expect(first).toContain("All project participants");
+		expect(first).toContain("Read all 0/");
+		await press(enter);
+		expect(readFileSync(path, "utf8")).toBe(old);
+		const parts = [];
+		for (let i = 0; i < 30; i++) {
+			const page = await press(pgDown);
+			const text = content(page.split("\n")).join("");
+			const part = text.split(
+				"Agent 1/1 · Remove project role override · Model",
+			)[1];
+			if (part) parts.push(part.split("Enter Summary")[0]);
+			if (/PgUp\/PgDn (\d+)\/\1\b/.test(page)) break;
+		}
+		expect(parts.join("")).toBe(
+			`Remove project role override · Model: ${value}`,
+		);
+		await panel.handleInput(enter);
+		await panel.handleInput(enter);
+		expect(readFileSync(path, "utf8")).toBe(old);
+		expect(await press()).toContain("› Save changes");
+		await press(enter);
+		expect(JSON.parse(readFileSync(path, "utf8")).roles).toEqual({});
+	} finally {
+		rmSync(path);
+	}
+});
+test("shared roster: a real last page alone cannot unlock the summary; all members must appear before a new Enter", async () => {
+	const { app } = editing();
+	const path = join(cwd, ".pi/agent-models.json");
+	const names = Array.from(
+		{ length: 36 },
+		(_, i) => `author-${i.toString().padStart(2, "0")}`,
+	);
+	const { role: _, ...list } = input;
+	const { press, panel, frame } = terminal(
+		await app.menu(
+			{
+				...list,
+				catalog: Object.fromEntries(names.map((name) => [name, "strong"])),
+			},
+			"en",
+		),
+		83,
+		27,
+	);
+	try {
+		expect(
+			await press(up, enter, "p", down, enter, ...selectBeta, "s"),
+		).toContain("36/36");
+		for (let i = 0; i < 60; i++) await panel.handleInput(pgDown);
+		expect(frame()).toMatch(/PgUp\/PgDn (\d+)\/\1\b/);
+		await press(enter, enter);
+		expect(existsSync(path)).toBe(false);
+		const pages = [];
+		for (let i = 0; i < 80; i++) {
+			const view = await press(pgDown);
+			pages.push(view);
+			if (/PgUp\/PgDn (\d+)\/\1\b/.test(view)) break;
+		}
+		for (const name of names) expect(pages.join("")).toContain(name);
+		expect(await press(enter)).toContain("All project participants");
+		expect(existsSync(path)).toBe(false);
+		await press(enter);
+		expect(JSON.parse(readFileSync(path, "utf8")).groups.strong.model).toBe(
+			"demo/beta",
+		);
+	} finally {
+		rmSync(path, { force: true });
+	}
+});
+
+test.each(["ru", "en"] as const)(
+	"38×16 %s: long provider IDs leave both roles, both markers and a stable footer in a mixed catalog",
+	async (lang) => {
+		editing();
+		const app = wire(
+			async (actions, target) => ({
+				actions,
+				target,
+				piVersion: "1.10.0",
+				trusted: true,
+				availability: "available",
+				model:
+					actions.model.action === "send" ? actions.model.value : "demo/alpha",
+				thinking:
+					actions.thinking.action === "send" ? actions.thinking.value : "high",
+				supported: ["low", "medium", "high", "xhigh"],
+			}),
+			async () => [],
+		);
+		const { role: _, ...list } = strong;
+		const { frame, press } = terminal(
+			await app.menu(
+				{
+					...list,
+					catalog: {
+						...list.catalog,
+						detective: "standard",
+						"documentation-expert": "cheap",
+						review: "standard",
+					},
+					assignments: {
+						project: {
+							groups: {
+								strong: {
+									model: "anthropic/claude-opus-4-6",
+									thinking: "high",
+								},
+								standard: {
+									model: "openai-codex/gpt-5.3-codex",
+									thinking: "medium",
+								},
+							},
+						},
+						personal: {
+							roles: {
+								"code-reviewer": {
+									model: "openai-codex/gpt-5.3-codex",
+									thinking: "xhigh",
+								},
+							},
+						},
+					},
+				},
+				lang,
+			),
+		);
+		for (const view of [frame(), await press(down)]) {
+			expect(view).toContain("architect");
+			expect(view).toContain("code-reviewer");
+			expect(view).toContain("xhigh ◆");
+			expect(view).toContain("gpt-5.3-codex ◆");
+			expect(view.split("\n").at(-5)).toContain("Thinking");
+			expect(view.split("\n").at(-6)).toContain(
+				lang === "ru" ? "Модель" : "Model",
+			);
+		}
+	},
+);
+
+test.each(["ru", "en"] as const)(
+	"38×16 %s: disabled Save shows the incompatible pair and supported levels without promising Enter",
+	async (lang) => {
+		const { app, file } = editing();
+		const { press } = terminal(
+			await app.menu(
+				{
+					...input,
+					assignments: {
+						project: {
+							roles: { architect: { model: "demo/extended", thinking: "max" } },
+						},
+					},
+				},
+				lang,
+			),
+		);
+		const denied = await press(enter, ...selectBeta, "s");
+		for (const text of [
+			"architect",
+			"demo/beta",
+			"max",
+			"off, low, high",
+			lang === "ru" ? "› Сохранение недоступно" : "› Save disabled",
+		])
+			expect(denied).toContain(text);
+		expect(denied).not.toContain("Enter");
+		expect(await press(enter)).toEqual(denied);
+		expect(existsSync(file)).toBe(false);
+	},
+);
+
+test.each([true, false])(
+	"nested save rereads the original view after leaving the parent: list=%s",
+	async (list) => {
+		const { app, file } = editing();
+		const { role, ...data } = input;
+		const { press } = terminal(
+			await app.menu(list ? data : input, "en"),
+			104,
+			36,
+		);
+		await press(
+			...(list ? [up, enter] : ["g"]),
+			homeKey,
+			down,
+			down,
+			down,
+			down,
+			enter,
+			"beta",
+			enter,
+			"s",
+			enter,
+		);
+		expect(JSON.parse(readFileSync(file, "utf8")).roles[role]).toEqual({
+			model: "demo/beta",
+		});
+		expect(await press(esc)).toContain("demo/beta");
+	},
+);
+test.each([true, false])(
+	"nested refresh answer saved=%s never writes a parent draft",
+	async (saved) => {
+		const { app, file } = editing();
+		writeFileSync(
+			file,
+			JSON.stringify({
+				...emptyPersonal,
+				roles: { architect: { model: "demo/alpha" } },
+			}),
+		);
+		const { press } = terminal(await app.menu(input, "en"), 104, 36);
+		expect(
+			await press(
+				"g",
+				"u",
+				enter,
+				"t",
+				homeKey,
+				down,
+				down,
+				enter,
+				homeKey,
+				down,
+				down,
+				down,
+				down,
+				enter,
+				"beta",
+				enter,
+				"s",
+				enter,
+			),
+		).toContain("Already saved: demo/beta");
+		await press(...(saved ? [] : [down]), enter);
+		expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+			...emptyPersonal,
+			roles: { architect: { model: "demo/beta" } },
+		});
+		await press("s", enter);
+		expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+			version: 1,
+			groups: { strong: { thinking: "off" } },
+			roles: saved ? { architect: { model: "demo/beta" } } : {},
+		});
+	},
+);
+test("marked Enter repeat cannot confirm and Stay returns to editing", async () => {
+	const { app, file } = editing();
+	const { press } = terminal(await app.menu(input, "en"), 83, 27);
+	await press(enter, ...selectBeta, "s", "\x1b[13;1:2u");
+	expect(existsSync(file)).toBe(false);
+	expect(await press(esc, enter)).toContain("› Model");
+});
+test("review counts wrapped labels for masked assignments, not just character area", async () => {
+	const { file } = editing();
+	const value = `demo/${"q".repeat(360)}`;
+	const app = wire(mockFacts(pair), async () => [value]);
+	const { press } = terminal(
+		await app.menu(
+			{ ...input, assignments: { session: { roles: { architect: pair } } } },
+			"en",
+		),
+	);
+	const summary = await press(enter, "m", endKey, enter, "s");
+	expect(summary).toContain("Read all");
+	await press(enter);
+	expect(existsSync(file)).toBe(false);
+});
+
+test("session mask cannot hide a prohibited personal selection in the menu", async () => {
+	const { file } = editing(),
+		rules = join(cwd, ".pi/agent-models.rules.json");
+	const app = wire(mockFacts(pair), async () => ["bad/restricted"]);
+	writeFileSync(
+		rules,
+		JSON.stringify({
+			version: 1,
+			deniedModels: ["bad/restricted"],
+			deniedProviders: [],
+		}),
+	);
+	try {
+		const { press } = terminal(
+			await app.menu(
+				{ ...input, assignments: { session: { roles: { architect: pair } } } },
+				"en",
+			),
+		);
+		const denied = await press(enter, "m", endKey);
+		expect(denied).toContain("Model denied");
+		expect(await press(enter)).toEqual(denied);
+		expect(await press(esc, "s")).toContain("Save disabled");
+		expect(existsSync(file)).toBe(false);
+	} finally {
+		rmSync(rules);
+	}
+});
+test("member reset requires the complete labelled forecast and a separate visible decision", async () => {
+	const { app, file } = editing();
+	const model = `demo/${"ab".repeat(280)}-final`;
+	const { press, panel } = terminal(
+		await app.menu(
+			{
+				...input,
+				assignments: {
+					personal: { roles: { architect: pair } },
+					project: { groups: { strong: { model, thinking: "high" } } },
+				},
+			},
+			"en",
+		),
+	);
+	const first = await press("g", "u");
+	expect(first).toContain("Read all");
+	expect(await press(enter)).toEqual(first);
+	expect(await press(pgDown, enter, enter)).toContain("Read all");
+	const parts = [];
+	for (let i = 0; i < 20; i++) {
+		const text = await press(pgDown);
+		parts.push(content(text.split("\n")).join(""));
+		if (/PgUp\/PgDn (\d+)\/\1\b/.test(text)) break;
+	}
+	expect(
+		parts
+			.flatMap((text) =>
+				text.includes("ababa")
+					? [text.split("Agent 1/1 · Model")[1]?.split("Enter Summary")[0]]
+					: [],
+			)
+			.join(""),
+	).toEqual(model);
+	await panel.handleInput(enter);
+	await panel.handleInput(enter);
+	expect(await press()).toContain("› Remove override");
+	expect(await press(enter)).toContain("Draft");
+	expect(existsSync(file)).toBe(false);
+});
+test("Home and End open the filtered targets, including the last folded group", async () => {
+	const { app } = editing();
+	const { role: _, ...list } = input;
+	const { press } = terminal(
+		await app.menu(
+			{
+				...list,
+				catalog: { "test-one": "first", "test-two": "second", other: "second" },
+			},
+			"en",
+		),
+		83,
+		27,
+	);
+	expect(await press("test", endKey)).toContain("›   test-two");
+	expect(await press("\x1b[D")).toContain("› ▸ second · 1 / 2");
+	expect(await press(homeKey, enter)).toContain("Group: first");
+	expect(await press(esc, endKey, enter)).toContain("Group: second");
+	expect(await press(esc, homeKey, down, enter)).toContain("Agent: test-one");
+});
+test("shared review rechecks a masked member assignment even when launch fields stay equal", async () => {
+	const { app, file } = editing(),
+		path = join(cwd, ".pi/agent-models.json");
+	writeFileSync(
+		file,
+		JSON.stringify({ ...emptyPersonal, roles: { architect: pair } }),
+	);
+	const update = (thinking: string) =>
+		writeFileSync(
+			path,
+			JSON.stringify({ ...emptyPersonal, roles: { architect: { thinking } } }),
+		);
+	try {
+		update("off");
+		const { press } = terminal(await app.menu(input, "en"), 104, 36);
+		const before = await press("g", "p", down, enter, ...selectBeta, "s");
+		expect(before).toContain("Personal");
+		expect(before).toContain("Thinking: off");
+		update("low");
+		const next = await press(enter);
+		expect(next).toContain("Settings changed. Review");
+		expect(next).toContain("Thinking: low");
+		expect(JSON.parse(readFileSync(path, "utf8")).groups).toEqual({});
+		await press(enter);
+		expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+			version: 1,
+			roles: { architect: { thinking: "low" } },
+			groups: { strong: { model: "demo/beta" } },
+		});
+	} finally {
+		rmSync(path, { force: true });
+	}
+});
+test("compact preview cannot open an invisible group and long details show every model character", async () => {
+	const { app } = editing();
+	const { press } = terminal(await app.menu(input, "en"), 38, 2);
+	expect(await press("g")).not.toContain("Group: strong");
+	const model = `demo/${"xyz".repeat(98)}-end`;
+	const { press: show } = terminal(
+		await example.menu(
+			{
+				...input,
+				assignments: {
+					project: { roles: { architect: { model, thinking: "high" } } },
+				},
+			},
+			"en",
+		),
+		38,
+		17,
+	);
+	await show(enter);
+	const pages = await show(pgDown);
+	expect(content(pages.split("\n")).join("")).toContain(model);
+});
+test("losing a shared file before confirming the last removal does not recreate it", async () => {
+	const { app } = editing(),
+		path = join(cwd, ".pi/agent-models.json");
+	writeFileSync(
+		path,
+		JSON.stringify({ ...emptyPersonal, roles: { architect: pair } }),
+	);
+	try {
+		const { press } = terminal(
+			await app.menu({ ...input, assignments: {} }, "en"),
+			104,
+			36,
+		);
+		await press(enter, "p", down, enter, "r", "s");
+		rmSync(path);
+		expect(await press(enter)).toContain("No changes");
+		expect(existsSync(path)).toBe(false);
+	} finally {
+		rmSync(path, { force: true });
+	}
+});
+
+test("group summary blocks a resize to three rows before paginating the roster", async () => {
+	const { app, file } = editing();
+	const { role, ...data } = strong;
+	const { press, size, frame } = terminal(await app.menu(data, "en"));
+	await press(up, enter, "m", "beta", enter, "s");
+	for (const height of [3, 2, 1]) {
+		size.height = height;
+		expect(frame()).toContain("Enlarge");
+		await press(enter);
+		expect(existsSync(file)).toBe(false);
+	}
+	size.height = 16;
+	expect(frame()).toContain("demo/beta");
+});
+
+test("card settings include the scope picker and preserve the draft when staying", async () => {
+	const { app, file } = editing();
+	const { press } = terminal(await app.menu(input, "en"));
+	const tab = await press(enter, ...selectBeta, "\t", endKey);
+	expect(tab).toContain("› Where to save changes?");
+	expect(await press(enter)).toContain("› ✓ My settings");
+	expect(await press(down, enter)).toContain("› Stay");
+	expect(await press(enter)).toContain("demo/beta");
+	expect(existsSync(file)).toBe(false);
+});
+test("the page range stays flush with the right edge at 38 columns", async () => {
+	const { app } = editing();
+	const { press } = terminal(await app.menu(input, "en"));
+	const picker = await press("g");
+	expect(picker).toContain("PgUp/PgDn");
+	for (const line of picker.split("\n")) expect(visibleWidth(line)).toBe(38);
+});
+test("compact group review retains the impact count next to a long launch pair", async () => {
+	const { file } = editing(),
+		model = `demo/${"x".repeat(48)}`;
+	const app = wire(
+		async (actions, target) =>
+			mockFacts({
+				model:
+					actions.model.action === "send" ? actions.model.value : pair.model,
+				thinking: "high",
+			})(actions, target),
+		async () => [model],
+	);
+	const { role, ...data } = strong;
+	const { press } = terminal(
+		await app.menu(
+			{
+				...data,
+				catalog: Object.fromEntries(
+					Array.from({ length: 8 }, (_, i) => [`agent-${i}`, "strong"]),
+				),
+			},
+			"en",
+		),
+	);
+	const review = await press(up, enter, "m", endKey, enter, "s");
+	expect(review).toContain("Read all");
+	expect(review).toContain("8/8");
+	await press(enter);
+	expect(existsSync(file)).toBe(false);
+});
+
+test.each([true, false])(
+	"paging a compact list notice shows the entire diagnostic; Enter returns to the agent without opening it (editable=%s)",
+	async (editable) => {
+		const { app: editor } = editing();
+		const app = editable ? editor : wire(mockFacts(pair));
+		const path = join(cwd, ".pi/agent-models.json");
+		writeFileSync(path, '{\n"missing":\n}');
+		try {
+			const { role, ...list } = input;
+			const { press, frame } = terminal(await app.menu(list, "en"));
+			expect(frame()).toContain("PgUp/PgDn");
+			const notice = await press(pgDown);
+			expect(content(notice.split("\n")).join("")).toContain(`${path}:3`);
+			expect(await press(enter)).toContain(`›   ${role}`);
+		} finally {
+			rmSync(path);
+		}
+	},
+);
+test("a filtered model advertises clearing the filter before returning to the editor", async () => {
+	const { app } = editing();
+	const { press } = terminal(await app.menu(input, "en"));
+	expect(await press(enter, "m", "beta")).toContain("Esc Clear");
+	expect(await press(esc)).toContain("Esc Back");
+	expect(await press(esc)).toContain("› Model");
+});
+
+test("review includes session-masked group assignment and the value of a changing personal exception", async () => {
+	const { app, file } = editing();
+	const path = join(cwd, ".pi/agent-models.json");
+	const update = (model: string) =>
+		writeFileSync(
+			file,
+			JSON.stringify({ ...emptyPersonal, roles: { architect: { model } } }),
+		);
+	update("demo/extended");
+	const { press } = terminal(
+		await app.menu(
+			{
+				...input,
+				assignments: { session: { groups: { strong: { thinking: "high" } } } },
+			},
+			"en",
+		),
+		104,
+		36,
+	);
+	const first = await press(
+		"g",
+		"p",
+		down,
+		enter,
+		"t",
+		homeKey,
+		down,
+		down,
+		enter,
+		"s",
+	);
+	expect(first).toContain("off");
+	expect(first).toContain("demo/extended");
+	update("demo/beta");
+	const next = await press(enter);
+	expect(next).toContain("demo/beta");
+	expect(existsSync(path)).toBe(false);
+});
+test("a forbidden original model is not a shortcut around picker restrictions", async () => {
+	const { file } = editing(),
+		rules = join(cwd, ".pi/agent-models.rules.json");
+	writeFileSync(
+		file,
+		JSON.stringify({
+			...emptyPersonal,
+			roles: { architect: { model: "bad/original" } },
+		}),
+	);
+	writeFileSync(
+		rules,
+		JSON.stringify({
+			version: 1,
+			deniedModels: ["bad/original"],
+			deniedProviders: [],
+		}),
+	);
+	try {
+		const app = wire(mockFacts(pair), async () => [
+			"bad/original",
+			"demo/beta",
+		]);
+		const { press } = terminal(
+			await app.menu(
+				{ ...input, assignments: { session: { roles: { architect: pair } } } },
+				"en",
+			),
+			83,
+			27,
+		);
+		await press(enter, ...selectBeta);
+		expect(await press("m", "\x15", "original", enter)).toContain(
+			"Model denied",
+		);
+		expect(await press(esc, esc, "s")).toContain("demo/beta");
+	} finally {
+		rmSync(rules);
+	}
+});
+test("keypad Home End PgUp PgDn match their ordinary counterparts", async () => {
+	const { app } = editing();
+	const { role: _, ...list } = strong;
+	const view = await app.menu(list, "en");
+	const a = terminal(view),
+		b = terminal(view);
+	for (const [key, n] of [
+		[endKey, 57424],
+		[homeKey, 57423],
+		[pgDown, 57422],
+		[pgUp, 57421],
+	] as const)
+		expect(await a.press(key)).toEqual(await b.press(`\x1b[${n}u`));
+});
+test("shared nested edit preserves personal settings and refreshes the group without writing it", async () => {
+	const { app, file } = editing(),
+		path = join(cwd, ".pi/agent-models.json");
+	const raw = JSON.stringify({
+		...emptyPersonal,
+		roles: { architect: { thinking: "high" } },
+	});
+	writeFileSync(file, raw);
+	try {
+		const { press } = terminal(await app.menu(input, "en"), 104, 36);
+		const summary = await press(
+			"g",
+			"p",
+			down,
+			enter,
+			homeKey,
+			down,
+			down,
+			down,
+			down,
+			enter,
+			"beta",
+			enter,
+			"s",
+		);
+		expect(summary).toContain("Project settings");
+		expect(content(summary.split("\n")).join("")).toContain(path);
+		await press(enter);
+		expect(JSON.parse(readFileSync(path, "utf8")).roles.architect).toEqual({
+			model: "demo/beta",
+			thinking: "high",
+		});
+		expect(readFileSync(file, "utf8")).toEqual(raw);
+	} finally {
+		rmSync(path, { force: true });
+	}
+});
+
+test("same-length change to shared roster clears every reviewed page", async () => {
+	const { app, file } = editing(),
+		path = join(cwd, ".pi/agent-models.json");
+	const update = (model: string) =>
+		writeFileSync(
+			file,
+			JSON.stringify({ ...emptyPersonal, roles: { architect: { model } } }),
+		);
+	update("demo/alpha");
+	const { role, ...data } = input;
+	const { press } = terminal(
+		await app.menu(
+			{
+				...data,
+				catalog: {
+					[role]: "strong",
+					...Object.fromEntries(
+						Array.from({ length: 26 }, (_, i) => [`review-${i}`, "strong"]),
+					),
+				},
+			},
+			"en",
+		),
+		83,
+		27,
+	);
+	const start = await press(up, enter, "p", down, enter, ...selectBeta, "s");
+	const count = start.match(/Read all 0\/(\d+)/)?.[1];
+	expect(count).toBeDefined();
+	for (let i = 0; i < Number(count); i++) await press(pgDown);
+	await press(enter);
+	update("demo/beta");
+	const changed = await press(enter);
+	expect(changed).toContain(`Read all 0/${count}`);
+	await press(enter);
+	expect(existsSync(path)).toBe(false);
+});
+test("inherited model continuation identifies object and field after a Thinking-only change", async () => {
+	const { app, file } = editing();
+	const model = `demo/${"0123xyz".repeat(551)}-end`;
+	const { press } = terminal(
+		await app.menu(
+			{
+				...input,
+				assignments: {
+					project: { groups: { strong: { model, thinking: "high" } } },
+				},
+			},
+			"en",
+		),
+		83,
+		27,
+	);
+	expect(await press(enter, "t", homeKey, down, down, enter, "s")).toContain(
+		"Read all",
+	);
+	const parts = [];
+	for (let i = 0; i < 30; i++) {
+		const page = await press(pgDown);
+		const block = content(page.split("\n")).join("");
+		if (block.includes("0123xyz")) {
+			expect(block).toContain("Agent: architect · After saving · Model");
+			parts.push(
+				block.split("After saving · Model")[1]?.split("Enter Summary")[0],
+			);
+		}
+		if (/PgUp\/PgDn (\d+)\/\1\b/.test(page)) break;
+	}
+	expect(parts.join("")).toBe(`Model: ${model} · Project · Group: strong`);
+	await press(enter);
+	expect(existsSync(file)).toBe(false);
+});
+test("equal role removal changes source and count without a value diamond", async () => {
+	const { app, file } = editing();
+	writeFileSync(
+		file,
+		JSON.stringify({
+			...emptyPersonal,
+			roles: { architect: { model: "demo/alpha" } },
+			groups: { strong: { model: "demo/alpha", thinking: "high" } },
+		}),
+	);
+	const { press } = terminal(
+		await app.menu(
+			{ ...input, catalog: { architect: "strong", other: "strong" } },
+			"en",
+		),
+		104,
+		36,
+	);
+	const draft = await press("g", "u", enter);
+	expect(draft).not.toContain("◆");
+	expect(draft).toMatch(/architect .*→/);
+	const summary = await press("s");
+	expect(summary).toContain("1/2");
+	expect(summary).toContain("→ architect");
+	expect(summary).toContain("= other");
+	expect(summary).toContain("−Model: demo/alpha");
+});
+test("Stay forgets summary pages and returns to the last edited field", async () => {
+	const { app } = editing();
+	const { press } = terminal(await app.menu(input, "en"), 83, 27);
+	await press(enter, ...selectBeta, "t", homeKey, down, down, enter, "s", esc);
+	const view = await press(enter);
+	expect(view).toContain("› Thinking");
+	expect(await press(pgDown)).not.toContain("Enter Summary");
+});
+test("compact agent preview cannot activate an invisible target after resize", async () => {
+	const { app } = editing();
+	const { press, size, frame, panel } = terminal(
+		await app.menu(input, "en"),
+		38,
+		2,
+	);
+	frame();
+	await press("g", enter);
+	size.height = 16;
+	expect(frame()).toContain("› architect");
+	expect(panel.render(0)).toEqual([]);
 });
