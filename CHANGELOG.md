@@ -7,7 +7,10 @@
   or card settings. Home/End move focus and PgUp/PgDn scroll details.
 - Show the current and proposed launch, destination, group impact and exceptions.
   Enter on ✓ preserves inheritance. Esc asks before discarding a draft.
-  The save shortcut focuses the summary rather than writing immediately.
+- Keep the menu opaque and the selection visible during loading and resizing.
+  Moving to **Back** or **Save changes** no longer replaces the card. Arrows
+  and `s` only move focus. Enter opens the summary, a separate Enter confirms,
+  and Esc returns to the draft.
 - Require a visible summary at 38×16 or larger, review of all required pages,
   and fresh confirmation after a changed forecast. Keep
   separate member saves and recheck pending group edits before writing.

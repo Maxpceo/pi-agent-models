@@ -171,8 +171,9 @@ async function pendingSave(cwd: string, shared: boolean) {
 				"\x1b[B",
 				"\r",
 				"s",
+				"\r",
 			)
-		: await press("g", "u", "\r", "m", "\x1b[B", "\r", "s");
+		: await press("g", "u", "\r", "m", "\x1b[B", "\r", "s", "\r");
 	expect(draft).toContain("› Save changes");
 	return async (installed: boolean) => {
 		const writes = vi.spyOn(storage, "replace");

@@ -1137,7 +1137,7 @@ test("lost main checkout after review keeps the linked file and draft intact; va
 		return card.render(200).join("\n");
 	};
 	expect(
-		await edit("\r", "p", "\x1b[B", "\r", "m", "beta", "\r", "s"),
+		await edit("\r", "p", "\x1b[B", "\r", "m", "beta", "\r", "s", "\r"),
 	).toContain(main);
 	expect(readFileSync(copy("profile"), "utf8")).toBe(original);
 	vi.stubEnv("PI_CODING_AGENT_DIR", join(home, "second"));
@@ -1233,7 +1233,7 @@ test.each([true, false])(
 			expect(await second.press([], "architect")).toContain(
 				"The editor is already open in another session of this project.",
 			);
-			expect(await first.press(["s", "\r"])).toContain("Saved ·");
+			expect(await first.press(["s", "\r", "\r"])).toContain("Saved ·");
 			expect(await second.press(["\r"])).toContain(
 				"Close it there and try again.",
 			);
@@ -1301,7 +1301,7 @@ test("shared assignment frames in a linked subdirectory bind the path, affected 
 	expect(await press(up, enter, "p", down, enter, "m")).toContain(
 		"› ✓ demo/opus",
 	);
-	const summary = await press(enter, "m", "sonnet", enter, "\x1b[F", up);
+	const summary = await press(enter, "m", "sonnet", enter, "\x1b[F", up, enter);
 	expect(summary).toContain("1/2");
 	expect(summary).toMatch(/→ architect/);
 	expect(summary).toMatch(/= code-reviewer .*Personal/);
@@ -1412,6 +1412,7 @@ test.each([
 					"sonnet",
 					"\r",
 					"s",
+					"\r",
 				]) {
 					await ui.handleInput(k);
 					ui.render(38);

@@ -201,10 +201,13 @@ sources below the selected record; wide lists put sources under the values.
   scope, save the group first. Saving the member first makes the unsaved
   group draft stale. **Reset a member** (`u`) previews removal
   in the selected scope; Enter applies it to the group draft. Repeat to undo.
-- Compare **Current** and **After saving**. Select **Save changes** (`s` focuses
-  it) and press Enter on the visible summary. For example, change Thinking from
-  inherited `high` to supported `max`, then press End, ↑, Enter. My settings
-  apply only to your profile in this project until reset. With a draft, Esc
+- Compare **Current** and **After saving**. The arrows and `s` only move focus:
+  **Back** does not leave the card until you press Enter. On **Save changes**,
+  press Enter to review the summary without writing. Esc returns to the card
+  with your draft. Press Enter again on the complete, current summary to save.
+  For example, change Thinking from inherited `high` to supported `max`, then
+  press End, ↑, Enter, review the summary and press Enter again. My settings
+  apply only to your profile in this project until reset. Esc on a draft card
   offers **Stay** or **Discard changes and exit**. Discard requires the full
   warning and both choices to be visible. It does not write assignments.
   Reading a valid shared file refreshes its private copy (see below).
@@ -262,16 +265,18 @@ A project rule can block a new shared model even when a personal override
 hides it. Compatibility is checked for your own effective model and Thinking.
 Compare the assignment with **After saving**, including exceptions. Personal
 settings still win: remove the corresponding field under **My settings** for
-the role or group shown as the source. Choose **Save changes** (`s`) to review
-the path, audience and forecast. `→` marks a changed result (including a
-source change), `=` an unchanged result. The filter does not reduce the group.
+the role or group shown as the source. Focus **Save changes** (`s`) and press
+Enter to review the path, audience and forecast. `→` marks a changed result
+(including a source change), `=` an unchanged result. The filter does not
+reduce the group.
 
 Confirmation needs at least **38 columns × 16 rows** and a complete visible
 summary. Enlarge the window if necessary. For long values or rosters read all
 required pages with PgUp/PgDn. Enter in details only restores the summary;
 press Enter again after it appears. Resize or a changed forecast can require
-another review. Esc with a draft asks whether to discard it; choose **Stay**
-to edit. On failure check the reason, then retry. Reopen to verify the result.
+another review. Esc returns to the card. Esc there asks whether to discard
+a draft; choose **Stay** to edit. On failure check the reason, then retry.
+Reopen to verify the result.
 
 Only `.pi/agent-models.json` in the verified **main worktree** changes, even
 from a linked checkout or subdirectory. Outside Git it belongs to the project

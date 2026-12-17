@@ -75,7 +75,7 @@ def frame(raw):
             if op == "m":
                 if params[:2] == [48, 2]:
                     bg = tuple(params[2:5])
-                elif n == 49 or params == [0]:
+                elif 40 <= n <= 49 or 100 <= n <= 107 or params == [0]:
                     bg = None
             if op == "A":
                 y = max(0, y - n)
@@ -156,16 +156,80 @@ def check_split_sequences():
 check_split_sequences()
 
 
-def wait_for(predicate, label, fd=master, output=None):
+# Pi wraps each redraw in synchronized output. Keep partial redraws off the
+# visible screen and inspect every completion, even several in one PTY read.
+begin, finish = b"\x1b[?2026h", b"\x1b[?2026l"
+pending = {}
+menus = {}
+backgrounds = {(19, 23, 32), (11, 14, 20), (26, 59, 61), (32, 41, 56), (24, 32, 45)}
+
+
+def redraws(fd, output, data, navigation=None):
+    buffer = pending.setdefault(fd, bytearray())
+    buffer.extend(data)
+    while (end := buffer.find(finish)) >= 0:
+        end += len(finish)
+        output.extend(buffer[:end])
+        del buffer[:end]
+        if fd not in menus:
+            continue
+        lines, colors = frame(output)
+        if menus[fd] == "opening":
+            if not any("╭" in line or "Loading…" in line or "Read failed" in line for line in lines):
+                continue
+            menus[fd] = "open"
+        assert all(cell in backgrounds for row in colors for cell in row), (cols, rows, "uncovered menu")
+        assert any("╭" in line and "╮" in line for line in lines)
+        assert any("╰" in line and "╯" in line for line in lines)
+        if navigation:
+            title, badge, focus = navigation
+            assert any(title in line and badge in line for line in lines), (cols, rows, "missing card")
+            selected = [i for i, line in enumerate(lines) if "›" in line]
+            assert len(selected) == 1 and focus in lines[selected[0]], (cols, rows, focus)
+            assert (26, 59, 61) in colors[selected[0]]
+            assert not any("Working…" in line or "Подождите, идёт обработка…" in line for line in lines)
+
+
+def check_missing_redraw():
+    sample = bytearray()
+    fd = -1
+    full = begin + b"\x1b[H\x1b[48;2;19;23;32m" + "\r\n".join(
+        ["╭" + "─" * (cols - 2) + "╮"] + ["│" + " " * (cols - 2) + "│"] * (rows - 2)
+        + ["╰" + "─" * (cols - 2) + "╯"]
+    ).encode() + finish
+    menus[fd] = "opening"
+    redraws(fd, sample, full[:-1])
+    assert not sample
+    redraws(fd, sample, full[-1:])
+    assert menus[fd] == "open"
+    for invalid in [begin + b"\x1b[2J" + finish, full.replace(b"19;23;32", b"1;2;3")]:
+        try:
+            redraws(fd, sample, invalid + full)
+        except AssertionError as error:
+            assert error.args == ((cols, rows, "uncovered menu"),)
+            assert pending[fd] == full
+            redraws(fd, sample, b"")
+        else:
+            raise AssertionError("missed an intermediate redraw")
+    del menus[fd], pending[fd], frames[id(sample)]
+
+
+check_missing_redraw()
+
+
+def wait_for(predicate, label, fd=master, output=None, navigation=None):
     if output is None:
         output = terminal
     end = time.monotonic() + 10
     while time.monotonic() < end:
         if select.select([fd], [], [], 0.05)[0]:
-            output.extend(os.read(fd, 65536))
-            # A single redraw can span several PTY reads, even inside an escape sequence.
-            while select.select([fd], [], [], 0.005)[0] and time.monotonic() < end:
-                output.extend(os.read(fd, 65536))
+            redraws(fd, output, os.read(fd, 65536), navigation)
+        if fd in menus:
+            if begin in pending.get(fd, b""):
+                continue
+            view = text(output)
+            if "Working…" in view or "Подождите, идёт обработка…" in view:
+                continue
         if predicate():
             return
     raise RuntimeError(
@@ -174,6 +238,8 @@ def wait_for(predicate, label, fd=master, output=None):
 
 
 def command(name, fd=master):
+    if name == "agent-models":
+        menus[fd] = "opening"
     os.write(fd, ("/" + name).encode())
     time.sleep(0.12)
     os.write(fd, b"\r")
@@ -215,22 +281,29 @@ def text(output=None):
     return "\n".join(screen(terminal if output is None else output))
 
 
-def key(seq, *expected):
+def key(seq, *expected, unchanged=False, navigation=None):
+    previous = len(terminal)
     if seq:
         os.write(master, seq)
 
     def seen():
+        if seq and not unchanged and len(terminal) == previous:
+            return False
         view = text().replace("\n", "")
         return all(
             word in view or word in text().replace("\n", " ") for word in expected
         )
 
-    wait_for(seen, " / ".join(expected))
+    wait_for(seen, " / ".join(expected), navigation=navigation)
 
 
-def close():
-    os.write(master, esc)
-    wait_for(lambda: "│" not in "".join(frame(terminal)[0]), "closed menu")
+def close(fd=master, output=None):
+    assert menus[fd] == "open"
+    del menus[fd]
+    os.write(fd, esc)
+    if output is None:
+        output = terminal
+    wait_for(lambda: "│" not in "".join(frame(output)[0]), "closed menu", fd, output)
 
 
 def resize(width, height):
@@ -268,7 +341,6 @@ def verify_menu():
     for language in ("ru", "en"):
         set_language(language)
         ru = language == "ru"
-        title = title_bar(ru)
         role = "Роль" if ru else "Role"
         project = "Проект" if ru else "Project"
         personal = "Мои настройки" if ru else "Personal"
@@ -310,8 +382,7 @@ def verify_menu():
             visible([("Агент" if ru else "Agent") + ": architect"])
             os.write(master, b"\x1b")
             visible(expected)
-            os.write(master, b"\x1b")
-            wait_for(lambda: title not in screen(terminal), "closed menu")
+            close()
         rules = Path.cwd() / ".pi" / "agent-models.rules.json"
         policy = json.dumps(
             {"version": 1, "deniedModels": ["demo/alpha"], "deniedProviders": []}
@@ -340,8 +411,7 @@ def verify_menu():
         assert screen(terminal)[-2] == ("Esc Назад" if ru else "Esc Back")
         os.write(master, b"\x1b")
         visible(["› architect", *blocked])
-        os.write(master, b"\x1b")
-        wait_for(lambda: title not in screen(terminal), "closed refusal")
+        close()
         assert rules.read_text() == policy
         rules.unlink()
     assert starts() == before
@@ -454,14 +524,7 @@ def verify_catalog():
         command("agent-models")
         visible(["Ошибка чтения каталога" if ru else "Catalog read failed"])
         key(None, "Enter Прочитать снова" if ru else "Enter Reload", dismiss)
-        key(b"\x1b")
-        wait_for(
-            lambda: not any(
-                "каталога" in line or "Catalog read failed" in line
-                for line in screen(terminal)
-            ),
-            "closed error",
-        )
+        close()
         directory.unlink()
         directory.mkdir()
         assert marker.read_text() == source
@@ -509,7 +572,8 @@ def verify_long_write_errors():
         key(b"m", "› ✓")
         key(b"provider", "› " + model)
         key(enter, "Черновик" if ru else "Draft", mine)
-        key(b"s", save, mine)
+        key(b"s", save)
+        key(enter, save, mine, "PgUp/PgDn")
         if not wide:
             pages = review_pages(ru)
             assert role in pages and model in pages
@@ -525,6 +589,7 @@ def verify_long_write_errors():
             assert {p: p.read_bytes() for p in folder.iterdir()} == previous
         finally:
             folder.chmod(permissions)
+        key(esc, "Черновик" if ru else "Draft")
         key(esc, "› Остаться" if ru else "› Stay")
         key(down, "› Отменить" if ru else "› Discard")
         key(enter, title_bar(ru))
@@ -556,11 +621,16 @@ def verify_roster():
     key(b"long", "› demo/long")
     key(enter, "Draft")
     key(end, "› Back")
-    key(up, "23/23", "Read all")
+    key(up, "› Save changes", "Draft")
+    key(enter, "23/23", "Read all")
     key(pgdn, "PgUp/PgDn 1/")
     key(enter, "Read all 1/")
-    key(enter, "Read all 1/")
+    key(enter, "Read all 1/", unchanged=True)
     assert not shared.exists()
+    key(pgdn, "PgUp/PgDn 1/")
+    assert not shared.exists()
+    assert {p: p.read_bytes() for p in folder.iterdir()} == previous
+    key(enter, "Read all 1/")
     pages = review_pages()
     if wide:
         key(
@@ -577,7 +647,10 @@ def verify_roster():
     assert {p: p.read_bytes() for p in folder.iterdir()} == previous
     resize(37, 20)
     key(None, "Enlarge")
-    key(enter, "Enlarge")
+    key(enter, "Enlarge", unchanged=True)
+    key(esc, "Draft")
+    assert not shared.exists()
+    assert {p: p.read_bytes() for p in folder.iterdir()} == previous
     key(esc, "› Stay", "Unsaved changes will be lost.")
     key(down, "› Discard changes and exit")
     key(enter, "writer-00")
@@ -640,19 +713,20 @@ def verify_personal():
             owner,
         )
         key(b"s", "› Сохранение недоступно" if ru else "› Save disabled")
-        key(enter, mine)
+        key(enter, mine, unchanged=True)
+        assert (path.read_bytes() if path.exists() else None) == previous
+        key(b"t" if ru else b"m", "› ✓" if ru else "› ✓ demo/alpha")
         assert (path.read_bytes() if path.exists() else None) == previous
         if ru:
-            key(b"t", "› ✓")
             key(end, "› high")
             assert not any(line.strip() == "max" for line in screen(terminal))
         else:
-            key(b"m", "› ✓ demo/alpha")
             key(esc, "demo/extended", "› ✓ demo/alpha")
             key(down, "› demo/beta")
             key(end, "› demo/extended")
         key(enter, "Черновик" if ru else "Draft")
         key(b"s", save)
+        key(enter, "Enter Сохранить" if ru else "Enter Save")
         key(enter, ("Сохранено" if ru else "Saved") + " · " + mine)
         key(esc, title_bar(ru))
         close()
@@ -712,7 +786,7 @@ def verify_personal():
     key(esc, "› Thinking")
     key(b"u", "› Remove override · architect")
     key(down, "› Remove override · code-reviewer")
-    key(esc, "Group: strong")
+    key(esc, "Group: strong", "› Reset and Pi defaults")
     key(b"m", "› ✓")
     key(b"alpha", "› demo/alpha")
     key(enter, "Incompatible Thinking")
@@ -765,7 +839,8 @@ def verify_shared():
         key(down, "› Следовать Pi" if ru else "› Follow Pi")
         key(down, "› off")
         key(enter, "Черновик" if ru else "Draft")
-        key(b"s", confirm, shared, audience, git, publication, str(path))
+        key(b"s", confirm)
+        key(enter, confirm, shared, audience, git, publication, str(path))
         key(pgdn, "PgUp/PgDn 1/")
         key(enter, confirm)
         assert (path.read_bytes() if path.exists() else None) == previous
@@ -789,6 +864,90 @@ def external_change(ru):
 
 
 sizes = [(38, 16), (66, 20), (83, 27), (104, 36), (160, 49)]
+
+
+def verify_navigation():
+    before = starts()
+    digest = hashlib.sha256(str(Path.cwd().resolve()).encode("utf-8")).hexdigest()
+    personal = language_file.parent / "projects" / (digest + ".json")
+    previous = personal.read_bytes() if personal.exists() else None
+    empty = json.dumps({"version": 1, "roles": {}, "groups": {}}).encode()
+    personal.write_bytes(empty)
+    data = {**request, "catalog": {"architect": "strong", "code-reviewer": "strong"}}
+    del data["role"]
+    (home / "view.json").write_text(json.dumps({"request": data, "edit": True}))
+    try:
+        for ru in (True, False):
+            set_language("ru" if ru else "en")
+            role = ("Агент" if ru else "Agent") + ": architect"
+            group = ("Группа" if ru else "Group") + ": strong"
+            back = "› Назад" if ru else "› Back"
+            disabled = "› Сохранение недоступно" if ru else "› Save disabled"
+            reason = "Нет изменений" if ru else "No changes"
+            draft = "Черновик" if ru else "Draft"
+            save = "› Сохранить изменения" if ru else "› Save changes"
+            command("agent-models")
+            key(None, "›   architect")
+            key(up, "› ▾ strong")
+            key(enter, group, "› Модель" if ru else "› Model")
+            settings = "Tab Настройки" if ru else "Tab Settings"
+            key(end, back, navigation=(group, settings, back))
+            key(up, disabled, navigation=(group, settings, disabled))
+            member = "› code-reviewer" if wide else ("› ←→ Модель" if ru else "› ←→ Model") + " · code-reviewer"
+            key(up, member)
+            key(enter, "Выбор модели" if ru else "Choose model", "› ✓")
+            key(esc, "code-reviewer", "› Модель" if ru else "› Model")
+            key(esc, group, member)
+            key(esc, "› ▾ strong")
+            key(down, "›   architect")
+            key(enter, role)
+
+            def move(seq, focus, *expected):
+                badge = draft if draft in expected else settings
+                key(seq, role, focus, *expected, navigation=(role, badge, focus))
+
+            reset = "› Возврат и настройки Pi" if ru else "› Reset and Pi defaults"
+            for w, h in sizes:
+                resize(w, h)
+                key(None, role)
+                move(end if (w, h) == sizes[0] else None, back, reason)
+                move(up, disabled, reason)
+                move(up, reset)
+                move(down, disabled, reason)
+                move(down, back, reason)
+                check_palette()
+            key(enter, "›   architect")
+            key(enter, role)
+            key(b"m", "› ✓")
+            key(b"beta", "› demo/beta")
+            key(enter, draft)
+            for w, h in sizes:
+                resize(w, h)
+                key(None, draft)
+                move(end, back, draft)
+                move(up, save, draft)
+                move(up, reset, draft)
+                move(down, save, draft)
+                assert "Enter Save" not in text() and "Enter Сохранить" not in text()
+                key(enter, save, "Enter Сохранить" if ru else "Enter Save", "demo/beta")
+                assert personal.read_bytes() == empty
+                key(esc, save, draft)
+            move(down, back, draft)
+            key(enter, "› Остаться" if ru else "› Stay")
+            key(esc, draft, "demo/beta")
+            key(esc, "› Остаться" if ru else "› Stay")
+            key(down, "› Отменить" if ru else "› Discard")
+            key(enter, "›   architect")
+            resize(int(width), 30)
+            key(None, title_bar(ru))
+            close()
+            assert personal.read_bytes() == empty
+    finally:
+        if previous is None:
+            personal.unlink(missing_ok=True)
+        else:
+            personal.write_bytes(previous)
+    assert starts() == before
 
 
 def verify_refusal_frames(ru, *expected):
@@ -822,6 +981,8 @@ def verify_external_changes():
             current = original + b" "
             path.write_bytes(current)
             key(b"s", "› Сохранить изменения" if ru else "› Save changes")
+            key(enter, "Enter Сохранить" if ru else "Enter Save")
+            assert path.read_bytes() == current
             key(enter, external_change(ru), scope, "demo/beta")
             verify_refusal_frames(ru, scope, "demo/beta", "› Сохранение" if ru else "› Save disabled")
             key(esc, "Несохранённые" if ru else "Unsaved")
@@ -885,8 +1046,7 @@ def verify_language(peer):
     other(enter, "› ✓ Auto — Русский")
     other(down, "› English")
     other(enter, "Profile language saved")
-    os.write(peer, esc)
-    wait_for(lambda: title_bar(False) not in text(output), "closed peer", peer, output)
+    close(peer, output)
     key(enter, external_change(False), "› Русский")
     verify_refusal_frames(False, "› Русский")
     assert json.loads(language_file.read_text())["language"] == "en"
@@ -910,8 +1070,7 @@ def verify_language(peer):
     other(enter, "› ✓ Русский")
     other(esc, "› Language / Язык")
     other(esc, title_bar(True))
-    os.write(peer, esc)
-    wait_for(lambda: "│" not in "".join(frame(output)[0]), "closed language peer", peer, output)
+    close(peer, output)
     key(b"\t", "› Агенты")
     key(end, "› Language / Язык")
     key(enter, "› ✓ Русский")
@@ -955,6 +1114,7 @@ def verify_reset():
         key(enter, mine)
         key(b"r", "Черновик" if ru else "Draft")
         key(b"s", "› Сохранить изменения" if ru else "› Save changes")
+        key(enter, "Enter Сохранить" if ru else "Enter Save")
         key(enter, ("Сохранено" if ru else "Saved") + " · " + mine, "›   " + role)
         del data["roles"][role]
         assert json.loads(personal.read_text()) == data
@@ -1001,6 +1161,7 @@ def run_peer(directory, run):
         run(peer)
         stop_pi(children[-1], peer)
     finally:
+        pending.pop(peer, None)
         os.close(peer)
         os.close(peer_slave)
 
@@ -1025,8 +1186,7 @@ def verify_linked(peer):
         close()
         os.write(peer, enter)
         wait_for(lambda: title_bar(ru) in text(output), "linked editor after close", peer, output)
-        os.write(peer, esc)
-        wait_for(lambda: "│" not in "".join(frame(output)[0]), "closed linked peer", peer, output)
+        close(peer, output)
 
 
 def linked_copy():
@@ -1170,6 +1330,7 @@ try:
     assert json.loads((home / "request.json").read_text()) == request
     assert (home / "checks").read_text() == "verify\nverify\n"
     verify_personal()
+    verify_navigation()
     verify_long_write_errors()
     verify_roster()
     verify_shared()
@@ -1183,7 +1344,7 @@ try:
     linked_copy()
     assert (home / "requests").read_text() == ""
     print(
-        f"{cols} columns: RU/EN sources, catalog, keyboard, errors, long-ID write failures, personal saves, shared scope and confirmation, group cancellation, external changes, linked editors, cross-project language, alternate keys, reset, high/max repairs; main, agent and unrelated argv unchanged"
+        f"{cols} columns: {mode}, RU/EN synchronized frames at five sizes, Back and two-step Save, nested cards, sources, catalog, keyboard, errors, long-ID write failures, personal saves, shared scope and confirmation, group cancellation, external changes, linked editors, cross-project language, alternate keys, reset, high/max repairs; main, agent and unrelated argv unchanged"
     )
 finally:
     for child in children:
