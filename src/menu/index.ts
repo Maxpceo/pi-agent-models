@@ -1,15 +1,14 @@
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import type {
-	Conflict,
 	Description,
 	DiscoveryInput,
 	Editor,
+	EditorSession,
 	EditScope,
 	Fields,
 	Group,
 	Input,
 	Language,
-	LanguageConflict,
 	LanguageMode,
 	LanguageState,
 	ListInput,
@@ -48,6 +47,16 @@ function wrap(line: string, width: number) {
 		used += size > width ? 1 : size;
 	}
 	return [...lines, text];
+}
+function wrapNotice(text: string, width: number) {
+	const result: string[] = [];
+	for (const word of text.split(" ")) {
+		const last = result.at(-1);
+		if (last && measure(`${last} ${word}`) <= width)
+			result[result.length - 1] = `${last} ${word}`;
+		else result.push(...wrap(word, width));
+	}
+	return result;
 }
 function ellipsize(text: string, width?: number, suffix = "") {
 	text = text.replace(/\p{Cc}/gu, "?");
@@ -283,28 +292,57 @@ export function bindMenu(operations: Operations) {
 	return async (
 		input: Input | DiscoveryInput | ListInput,
 		language?: Language,
+		signal?: AbortSignal,
 	) => {
+		const { role: _, ...request } = { role: null, ...input };
+		let session: EditorSession | undefined,
+			disposed = false,
+			mounted = false;
+		function dispose() {
+			disposed = true;
+			session?.close();
+		}
 		const load = async () => {
 			if (input && typeof input === "object" && "role" in input)
-				return operations.selected(input);
-			const response = await operations.list(input);
+				return (session ?? operations).selected(input);
+			const response = await (session ?? operations).list(input);
 			return {
 				response,
 				group: null,
 				fileNotice: response.kind === "list" ? response.fileNotice : undefined,
 			};
 		};
-		const [initial, initialLanguage] = await Promise.all([
-			load(),
-			operations.language?.(),
-		]);
-		function component(
+		async function initialize() {
+			const result = await operations.begin?.(request, signal);
+			if (result && "kind" in result)
+				return {
+					initial: { response: result, group: null, fileNotice: undefined },
+					initialLanguage: undefined,
+					locale: await operations.locale?.(),
+				};
+			session = result;
+			if (disposed) session?.close();
+			try {
+				const [initial, initialLanguage, locale] = await Promise.all([
+					load(),
+					session?.language?.(),
+					session ? undefined : operations.locale?.(),
+				]);
+				return { initial, initialLanguage, locale };
+			} catch (error) {
+				session?.close();
+				session = undefined;
+				throw error;
+			}
+		}
+		const { initial, initialLanguage, locale } = await initialize();
+		function mount(
 			redraw: () => void,
 			close: () => void,
 			height?: () => number,
 			theme?: Theme,
 		) {
-			let t = translations(initialLanguage, language);
+			let t = translations(initialLanguage, language ?? locale);
 			function warning(
 				{ reason, fix }: Pick<Description, "reason" | "fix">,
 				card: boolean,
@@ -360,7 +398,11 @@ export function bindMenu(operations: Operations) {
 					[errors.git[0]]: [t.gitError, t.checkProject],
 					[errors.catalog[0]]: [t.catalogError, t.hint],
 					[errors.unknown[0]]: [t.unknownRole],
-					[errors.changed[0]]: [t.changed],
+					[errors.changed[0]]: card ? [t.mine, t.unstable] : [t.unstable],
+					[errors.editorBusy[0]]: [t.editorBusy],
+					[errors.unsafeLocation[0]]: [t.unsafeLocation],
+					[errors.permission[0]]: [t.permission],
+					[errors.locked[0]]: [t.locked],
 				};
 				const message = warnings[reason] ?? [t.unverified, t.verifyChild];
 				return card ? message : message.slice(0, 1);
@@ -441,7 +483,16 @@ export function bindMenu(operations: Operations) {
 				focus: Action = "m",
 				lastEdit: Action = "m",
 				memberField: Field = "model",
-				parent: { card: Editor; member: string; query: string } | undefined;
+				parent:
+					| {
+							card: Editor;
+							member: string;
+							query: string;
+							status: typeof status;
+							retryRefresh: boolean;
+							stale: typeof stale;
+					  }
+					| undefined;
 			let dialog:
 				| "scope"
 				| "switch"
@@ -449,19 +500,18 @@ export function bindMenu(operations: Operations) {
 				| "defaults"
 				| "member"
 				| Field
-				| Conflict
 				| undefined;
 			let choice = 0,
 				modelQuery = "",
 				forecast: Editor | undefined,
 				inherited: Description | undefined,
 				generation = 0;
-			let settings: "menu" | "language" | LanguageConflict | undefined,
+			let settings: "menu" | "language" | undefined,
 				setting = 0,
 				languageChoice = 0,
-				answer = 0,
+				stale: "changed" | "collision" | undefined,
 				languageNotice = "";
-			let status: (() => string) | undefined,
+			let status: ((width: number) => string[]) | undefined,
 				busy = false,
 				reread = false,
 				retryRefresh = false;
@@ -490,19 +540,12 @@ export function bindMenu(operations: Operations) {
 				card.members.length ? { group: card.name } : { role: card.name };
 			const identity = (card: Editor) =>
 				`${card.members.length ? t.group : t.card}: ${card.name}`;
-			const { role: _, ...request } = { role: null, ...input };
 			function configure(key: string, visible: boolean) {
 				if (!profile) return;
 				resetView();
 				if (key === "\t" || key === esc) {
-					if (profile.save) profile.discardAnswer();
 					languageNotice = "";
-					settings =
-						key === "\t" || settings === "menu"
-							? undefined
-							: settings === "language"
-								? "menu"
-								: "language";
+					settings = key === "\t" || settings === "menu" ? undefined : "menu";
 					return;
 				}
 				if (settings === "menu") {
@@ -525,35 +568,21 @@ export function bindMenu(operations: Operations) {
 						settings = "language";
 						languageNotice = "";
 					};
-					if (!profile.save && operations.language)
-						return operations.language().then(show);
+					if (!profile.save && session?.language)
+						return session.language().then(show);
 					show(profile);
 					return;
 				}
 				if (!settings) return;
-				if (settings === "language") {
-					const next = move(key, languageChoice, 3);
-					if (next !== languageChoice && profile.save) {
-						profile.discardAnswer();
-						languageNotice = "";
-					}
-					languageChoice = next;
-				} else answer = move(key, answer, 2);
+				const next = move(key, languageChoice, 3);
+				if (next !== languageChoice) languageNotice = "";
+				languageChoice = next;
 				if (key !== enter || !visible || !profile.save) return;
-				const result =
-					settings === "language"
-						? profile.save(modes[languageChoice] ?? "auto")
-						: settings.resolve(answer ? "draft" : "saved");
+				const result = profile.save(modes[languageChoice] ?? "auto");
 				return result.then((r) => {
 					if (typeof r === "string") {
 						languageNotice = r === "locked" ? t.languageLocked : t[r];
 						settings = "language";
-						return;
-					}
-					if ("resolve" in r) {
-						settings = r;
-						answer = 0;
-						languageNotice = "";
 						return;
 					}
 					profile = r;
@@ -565,7 +594,12 @@ export function bindMenu(operations: Operations) {
 			async function reload() {
 				const pos = position();
 				affected = [];
-				({ response, group, fileNotice } = await load());
+				if (!session && operations.begin) {
+					const state = await initialize();
+					({ response, group, fileNotice } = state.initial);
+					profile = state.initialLanguage;
+					t = translations(profile, language ?? state.locale);
+				} else ({ response, group, fileNotice } = await load());
 				restore(pos);
 				reread = false;
 				if (!group) previewGroup = false;
@@ -575,11 +609,11 @@ export function bindMenu(operations: Operations) {
 				scope: EditScope = "personal",
 				nested = false,
 			) {
-				if (!operations.open) return;
-				const card = await operations.open(request, target, scope, true);
+				if (!session?.open) return;
+				const card = await session.open(request, target, scope, true);
 				if ("kind" in card) {
 					if (editor) {
-						status = () => warning(card, true).join(" · ");
+						status = () => warning(card, true);
 						return;
 					}
 					affected = card.affected ?? [];
@@ -587,11 +621,19 @@ export function bindMenu(operations: Operations) {
 					return;
 				}
 				if (nested && editor && "role" in target)
-					parent = { card: editor, member: target.role, query: modelQuery };
+					parent = {
+						card: editor,
+						member: target.role,
+						query: modelQuery,
+						status,
+						retryRefresh,
+						stale,
+					};
 				focus = editor && !nested ? "p" : "m";
 				lastEdit = focus;
 				modelQuery = "";
 				editor = card;
+				stale = undefined;
 				status = undefined;
 				retryRefresh = false;
 				if (nested) await pick(card, memberField);
@@ -667,11 +709,13 @@ export function bindMenu(operations: Operations) {
 						(m) => m.role === parent?.member,
 					);
 					modelQuery = parent.query;
+					({ status, retryRefresh, stale } = parent);
 					parent = undefined;
-					status = undefined;
 					return;
 				}
 				editor = undefined;
+				stale = undefined;
+				retryRefresh = false;
 				status = undefined;
 				if (reread) await reload();
 			}
@@ -680,23 +724,26 @@ export function bindMenu(operations: Operations) {
 				resetView();
 				dialog = undefined;
 				retryRefresh = refresh;
+				reread = true;
 				if (result === "saved") {
-					const saved = () =>
-						`${t.saved} · ${scopeName(card.scope)} · ${card.name}`;
-					reread = true;
+					const saved = (width?: number) => [
+						`${t.saved} · ${scopeName(card.scope)} · ${ellipsize(card.name, width)}`,
+					];
 					if (parent) {
 						await leave();
 						const outer = editor;
 						if (outer) await refreshParent(outer);
+						const message = status;
+						status = (width) => [...saved(width), ...(message?.(width) ?? [])];
 						return;
 					}
-					status = saved;
+					status = () => saved();
 					if (response.kind === "list") {
 						editor = undefined;
 						await reload();
 						return;
 					}
-					const reopened = await operations.open?.(
+					const reopened = await session?.open(
 						request,
 						subject(card),
 						card.scope,
@@ -705,7 +752,7 @@ export function bindMenu(operations: Operations) {
 					if (reopened && "kind" in reopened) {
 						editor = undefined;
 						response = reopened;
-						status = saved;
+						status = () => saved();
 						return;
 					}
 					modelQuery = "";
@@ -714,63 +761,46 @@ export function bindMenu(operations: Operations) {
 					return;
 				}
 				if (typeof result === "string") {
+					const code = result === "conflict" ? "collision" : result;
+					if (code === "changed" || code === "collision") {
+						stale = code;
+						retryRefresh = false;
+					}
 					if (refresh) focus = "s";
-					status = () => (result === "conflict" ? t.collision : t[result]);
+					status = () =>
+						code === "unstablePersonal" ? [t.mine, t.unstable] : [t[code]];
 					return;
 				}
 				if ("edit" in result) {
 					editor = result;
+					stale = undefined;
 					retryRefresh = false;
-					status = refresh ? undefined : () => t.review;
-					return;
-				}
-				if ("resolve" in result) {
-					dialog = result;
-					choice = 0;
-					status = undefined;
+					status = refresh ? undefined : () => [t.review];
 					return;
 				}
 				if (refresh) focus = "s";
 				status = () =>
-					[result.role, ...warning(result, true)].filter(Boolean).join(" · ");
+					[result.role, ...warning(result, true)].filter(
+						(line): line is string => !!line,
+					);
 			}
 			async function refreshParent(card: Editor) {
-				await receive(
-					card,
-					await card.save({ describeSharedChange: true, previewOnly: true }),
-					true,
-				);
+				await receive(card, await card.save({ previewOnly: true }), true);
 			}
 			const prohibited = () => forecast?.assignmentIssue;
 			async function change(card: Editor, key: string, visible: boolean) {
 				const moving = direction(key) || key === home || key === end;
 				const previous = dialog;
 				if (previous === "member" && key === enter && !visible) return;
-				if (typeof previous === "object") {
-					if (moving) {
-						choice = move(key, choice, 2);
-						return;
-					}
-					if (key === esc) {
-						resetView();
-						dialog = undefined;
-						focus = lastEdit;
-						if (previous.refreshed) {
-							editor = previous.refreshed;
-							retryRefresh = false;
-						}
-						return;
-					}
-					if (key === enter && visible)
-						await receive(
-							card,
-							await previous.resolve(choice ? "draft" : "saved"),
-							retryRefresh,
-						);
-					return;
-				}
 				if (!previous && focus === "s" && key === enter && !visible) return;
 				resetView();
+				function canEdit() {
+					if (!retryRefresh || card.changed) return true;
+					// Keep the parent clean so retry can load a verified snapshot.
+					dialog = undefined;
+					focus = "s";
+					return false;
+				}
 				if (previous) {
 					if (key === esc && previous === "model" && modelQuery) {
 						modelQuery = "";
@@ -800,7 +830,7 @@ export function bindMenu(operations: Operations) {
 							choice = move(key, choice, values.length);
 							return predict(card);
 						}
-						if (key === enter && forecast && !prohibited()) {
+						if (key === enter && forecast && !prohibited() && canEdit()) {
 							editor = forecast;
 							dialog = undefined;
 							status = undefined;
@@ -812,7 +842,7 @@ export function bindMenu(operations: Operations) {
 							choice = move(key, choice, card.members.length);
 							return predict(card);
 						}
-						if (key === enter && forecast && visible) {
+						if (key === enter && forecast && visible && canEdit()) {
 							editor = forecast;
 							dialog = undefined;
 							status = undefined;
@@ -828,6 +858,7 @@ export function bindMenu(operations: Operations) {
 							choice = 0;
 							return predict(card);
 						}
+						if (!canEdit()) return;
 						const field = choice === 0 || choice === 3 ? "model" : "thinking";
 						editor = await card.edit(
 							choice === 2
@@ -894,6 +925,7 @@ export function bindMenu(operations: Operations) {
 					choice = 0;
 					return predict(card);
 				} else if (key === "r") {
+					if (!canEdit()) return;
 					editor = await card.edit({});
 					status = undefined;
 					focus = lastEdit = "defaults";
@@ -918,14 +950,7 @@ export function bindMenu(operations: Operations) {
 				}
 				if (focus === "s" && visible) {
 					if (retryRefresh) return refreshParent(card);
-					if (card.canSave)
-						await receive(
-							card,
-							await card.save({
-								describeSharedChange: true,
-								reviewShared: true,
-							}),
-						);
+					if (!stale && card.canSave) await receive(card, await card.save());
 				}
 			}
 			function render(width: number) {
@@ -943,7 +968,11 @@ export function bindMenu(operations: Operations) {
 				}
 				const minimum = width >= 38 && H >= 16;
 				const lines = (...texts: string[]) =>
-					texts.flatMap((text) => wrap(text, w));
+					texts.flatMap((text) =>
+						text === t.changed || text === t.editorBusy
+							? wrapNotice(text, w)
+							: wrap(text, w),
+					);
 				const cut = (text: string, suffix = "") => ellipsize(text, w, suffix);
 				const prefix = (on: boolean) => (on ? "› " : "  ");
 				const option = (text: string, on: boolean, checked = false) =>
@@ -951,7 +980,7 @@ export function bindMenu(operations: Operations) {
 				const info = [
 					...(languageNotice ? [languageNotice] : []),
 					...(profile && !profile.save ? [t.languageRead] : []),
-					...(status ? [status()] : []),
+					...(status?.(w) ?? (stale ? [t[stale]] : [])),
 				];
 				const file = editor ? editor.fileNotice : fileNotice;
 				const diagnostics = [
@@ -1088,9 +1117,7 @@ export function bindMenu(operations: Operations) {
 					}
 					const done = !required || reviewed.size === total;
 					const intent =
-						dialog === "member" ||
-						retryRefresh ||
-						(typeof dialog === "object" && editor?.scope === "project")
+						dialog === "member" || retryRefresh
 							? t.select
 							: t.save.split(" ")[0];
 					const progress = !allowed
@@ -1111,11 +1138,7 @@ export function bindMenu(operations: Operations) {
 					if (summary.length >= h || summary.some((line) => measure(line) > w))
 						return enlarge();
 					confirmed = allowed && done;
-					return footer(summary, [
-						typeof dialog === "object" && !required
-							? `Enter ${intent}  ${t.back}`
-							: hint,
-					]);
+					return footer(summary, [hint]);
 				}
 				function memberData(card: Editor, m: Editor["members"][number]) {
 					const overrides = fields.flatMap((k) => {
@@ -1356,45 +1379,6 @@ export function bindMenu(operations: Operations) {
 					];
 					return review(short, sections, true);
 				}
-				function conflictView(card: Editor, q: Conflict) {
-					if (!minimum) return enlarge();
-					const label = fieldName(q.field),
-						who = q.kind === "groups" ? t.group : t.card;
-					const name = `${who}: ${q.name} · ${label}`;
-					const sections = [
-						{ label: who, value: q.name },
-						{
-							label: `${ellipsize(q.name, 18)}\n${t.alreadySaved} · ${label}`,
-							value: display(q.saved),
-						},
-						{
-							label: `${ellipsize(q.name, 18)}\n${t.myDraft} · ${label}`,
-							value: display(q.draft),
-						},
-					];
-					const choices = [
-						`${t.alreadySaved}: ${display(q.saved)}`,
-						`${t.myDraft}: ${display(q.draft)}`,
-					].map((s, i) => option(s, i === choice));
-					const base = lines(
-						scopeName(card.scope),
-						...(card.scope === "project" ? [card.destination] : []),
-						t.which,
-					);
-					const full = [...base, ...lines(name, ...choices)];
-					const long = full.length >= h;
-					return review(
-						long
-							? [
-									...base,
-									ellipsize(`${who}: ${q.name}`, w, ` · ${label}`),
-									...choices.map((x) => cut(x)),
-								]
-							: full,
-						sections,
-						long,
-					);
-				}
 				function memberView(card: Editor) {
 					const m = card.members[choice],
 						next = forecast?.members[choice];
@@ -1467,19 +1451,21 @@ export function bindMenu(operations: Operations) {
 							`Enter ${t.open}  ${t.back}`,
 						);
 					if (!minimum || !settings) return enlarge();
-					const items =
-						settings === "language"
-							? modes.map(
-									(m) => (profile?.mode === m ? "✓ " : "") + modeName(m),
-								)
-							: [
-									`${t.alreadySaved}: ${modeName(settings.saved)}`,
-									`${t.myDraft}: ${modeName(settings.draft)}`,
-								];
+					const items = modes.map(
+						(m) => (profile?.mode === m ? "✓ " : "") + modeName(m),
+					);
 					return choices(
-						lines("Language / Язык", t.profile, ...info),
+						lines(
+							"Language / Язык",
+							t.profile,
+							...(languageNotice
+								? [languageNotice]
+								: !profile?.save
+									? [t.languageRead]
+									: []),
+						),
 						items,
-						settings === "language" ? languageChoice : answer,
+						languageChoice,
 						t.pick,
 						true,
 					);
@@ -1576,7 +1562,7 @@ export function bindMenu(operations: Operations) {
 							t.pick,
 						);
 					if (dialog === "member") return memberView(card);
-					if (typeof dialog === "object") return conflictView(card, dialog);
+
 					if (dialog) return pickerView(card, dialog);
 					if (focus === "s" && retryRefresh) {
 						const prompt = lines(cut(title), scope, ...info);
@@ -1585,7 +1571,26 @@ export function bindMenu(operations: Operations) {
 							? footer(prompt, [`› ${t.retryRead}`, t.back])
 							: enlarge();
 					}
-					if (focus === "s" && card.canSave) return saveView(card);
+					if (focus === "s" && stale && !page) {
+						total = 1;
+						return footer(
+							[
+								...lines(...info),
+								scope,
+								...fields
+									.filter((k) => card.before[k] !== card.assignment[k])
+									.map((k) =>
+										cut(`${fieldName(k)}: ${display(card.assignment[k])}`),
+									),
+								cut(title),
+								cut(
+									`${card.proposed.model.value} · ${card.proposed.thinking.value}`,
+								),
+							],
+							[`› ${t.disabled}`, `${t.back}  ${pager}`],
+						);
+					}
+					if (focus === "s" && card.canSave && !stale) return saveView(card);
 					const body: string[] = [];
 					let at = 0;
 					const add = (action: Action, text: string) => {
@@ -1683,7 +1688,11 @@ export function bindMenu(operations: Operations) {
 					});
 					add(
 						"s",
-						retryRefresh ? t.retryRead : card.canSave ? t.save : t.disabled,
+						retryRefresh
+							? t.retryRead
+							: card.canSave && !stale
+								? t.save
+								: t.disabled,
 					);
 					if (!card.changed) body.push(t.noChanges);
 					add("back", t.return);
@@ -1778,10 +1787,10 @@ export function bindMenu(operations: Operations) {
 					const who = details
 						? `${t.card}: ${name}`
 						: option(name, !previewGroup);
-					const more = !details && operations.open && team;
+					const more = !details && session?.open && team;
 					const hint = details
 						? t.back
-						: operations.open
+						: session?.open
 							? more
 								? t.singleKeys
 								: t.editKeys
@@ -1846,7 +1855,7 @@ export function bindMenu(operations: Operations) {
 								[cut(option(groupChoice, true)), ...warnings],
 								[hint],
 							);
-						hidden = !!operations.open && h < 4;
+						hidden = !!session?.open && h < 4;
 						return footer(
 							[cut(warning(d, false)[0] ?? ""), ...body],
 							[h < 4 ? (details ? t.back : t.dismiss) : hint],
@@ -2031,7 +2040,7 @@ export function bindMenu(operations: Operations) {
 								row.differences ?? undefined,
 							);
 					}
-					const hint = operations.open
+					const hint = session?.open
 						? `↑↓ ←→ Enter ${t.open}  ${closeHint}`
 						: `↑↓ Enter ${t.open}  ${closeHint}`;
 					const sources =
@@ -2224,7 +2233,16 @@ export function bindMenu(operations: Operations) {
 			}
 			function handleInput(data: string) {
 				const key = decodeKey(data);
-				if (!key || busy) return;
+				if (!key || disposed || signal?.aborted) return;
+				if (
+					busy &&
+					!(
+						key === esc &&
+						response.kind === "denied" &&
+						response.reason === errors.editorBusy[0]
+					)
+				)
+					return;
 				const visible = confirmed && lastHeight === (height?.() ?? 46);
 				if (key === pgUp || key === pgDown) {
 					page = Math.max(0, Math.min(total, page + (key === pgDown ? 1 : -1)));
@@ -2259,20 +2277,23 @@ export function bindMenu(operations: Operations) {
 				else if (key === esc) {
 					if (details) details = false;
 					else if (response.kind === "list" && query) searchList("");
-					else return close();
+					else {
+						dispose();
+						return close();
+					}
 				} else if (details) return;
 				else if (response.kind === "denied") {
 					if (response.reason === errors.invalid[0]) return;
 					if (key === enter) task = reload();
 				} else if (response.kind === "preview") {
-					if (direction(key) && group && operations.open)
+					if (direction(key) && group && session?.open)
 						previewGroup = direction(key) > 0;
-					if (key === "g" && group && operations.open) {
+					if (key === "g" && group && session?.open) {
 						if ((height?.() ?? 46) < 4) return;
 						previewGroup = true;
 						task = open({ group });
 					} else if (key === enter) {
-						if (!operations.open) details = true;
+						if (!session?.open) details = true;
 						else
 							task = open(
 								previewGroup && group ? { group } : { role: response.role },
@@ -2284,9 +2305,9 @@ export function bindMenu(operations: Operations) {
 						if (!row) {
 							if (query) searchList("");
 							else task = reload();
-						} else if (onHeader && (!row.group.name || !operations.open))
+						} else if (onHeader && (!row.group.name || !session?.open))
 							navigate(row.folded ? right : left);
-						else if (operations.open)
+						else if (session?.open)
 							task = open(
 								onHeader && row.group.name
 									? { group: row.group.name }
@@ -2300,7 +2321,7 @@ export function bindMenu(operations: Operations) {
 					redraw();
 					return task
 						.catch(() => {
-							status = () => t.writeFailed;
+							status = () => [t.writeFailed];
 						})
 						.finally(() => {
 							if (!prediction) busy = false;
@@ -2311,74 +2332,115 @@ export function bindMenu(operations: Operations) {
 			}
 			return {
 				render,
+				dispose,
 				handleInput,
 				invalidate() {
 					resetView();
 				},
 			};
 		}
-		return { response: initial.response, component };
+		function component(...args: Parameters<typeof mount>) {
+			if (operations.begin && (mounted || disposed))
+				throw Error("Editor already mounted or closed");
+			mounted = true;
+			try {
+				return mount(...args);
+			} catch (error) {
+				dispose();
+				throw error;
+			}
+		}
+		return { response: initial.response, component, dispose };
 	};
 }
 export function registerMenu(
 	pi: Pick<ExtensionAPI, "registerCommand">,
-	open: (cwd: string) => ReturnType<ReturnType<typeof bindMenu>>,
+	open: (
+		cwd: string,
+		signal: AbortSignal,
+	) => ReturnType<ReturnType<typeof bindMenu>>,
 ) {
 	pi.registerCommand("agent-models", {
 		async handler(_args, ctx) {
-			await ctx.ui.custom<void>(
-				(tui, theme, _keys, done) => {
-					// The profile (and thus the locale) is itself part of the initial read.
-					const height = () => Math.max(1, tui.terminal?.rows ?? 46);
-					let panel:
-						| ReturnType<Awaited<ReturnType<typeof open>>["component"]>
-						| undefined;
-					let renderedColumns: number | undefined;
-					let closed = false,
-						failed = false;
-					const redraw = () => {
-						if (!closed) tui.requestRender();
-					};
-					const close = () => {
-						closed = true;
-						done();
-					};
-					open(ctx.cwd).then(
-						({ component }) => {
-							panel = component(redraw, close, height, theme);
-							redraw();
-						},
-						() => {
+			const controller = new AbortController();
+			let dispose = () => controller.abort();
+			try {
+				await ctx.ui.custom<void>(
+					(tui, theme, _keys, done) => {
+						// The profile (and thus the locale) is itself part of the initial read.
+						const height = () => Math.max(1, tui.terminal?.rows ?? 46);
+						let panel:
+							| ReturnType<Awaited<ReturnType<typeof open>>["component"]>
+							| undefined;
+						let renderedColumns: number | undefined;
+						let closed = false,
+							failed = false;
+						const redraw = () => {
+							if (!closed) tui.requestRender();
+						};
+						dispose = () => {
+							if (closed) return;
+							closed = true;
+							controller.abort();
+							panel?.dispose();
+						};
+						const close = () => {
+							if (!closed) {
+								dispose();
+								done();
+							}
+						};
+						const fail = () => {
 							failed = true;
+							controller.abort();
 							redraw();
-						},
-					);
-					return {
-						render(width) {
-							renderedColumns = tui.terminal?.columns;
-							if (panel) return panel.render(width);
-							return [en, ru]
-								.flatMap((t) =>
-									wrap(failed ? t.readFailed : t.loading, width).map(
-										(line) =>
-											theme?.fg(failed ? "error" : "muted", line) ?? line,
-									),
-								)
-								.slice(0, height());
-						},
-						handleInput(data) {
-							if (renderedColumns !== tui.terminal?.columns)
+						};
+						open(ctx.cwd, controller.signal).then((view) => {
+							if (closed) {
+								view.dispose();
+								return;
+							}
+							try {
+								panel = view.component(redraw, close, height, theme);
+								redraw();
+							} catch {
+								view.dispose();
+								fail();
+							}
+						}, fail);
+						return {
+							dispose,
+							render(width) {
+								renderedColumns = tui.terminal?.columns;
+								if (panel) return panel.render(width);
+								return [en, ru]
+									.flatMap((t) =>
+										wrap(failed ? t.readFailed : t.loading, width).map(
+											(line) =>
+												theme?.fg(failed ? "error" : "muted", line) ?? line,
+										),
+									)
+									.slice(0, height());
+							},
+							handleInput(data) {
+								if (renderedColumns !== tui.terminal?.columns)
+									panel?.invalidate();
+								if (panel) return panel.handleInput(data);
+								if (decodeKey(data) === "\x1b") close();
+							},
+							invalidate() {
 								panel?.invalidate();
-							if (panel) return panel.handleInput(data);
-							if (decodeKey(data) === "\x1b") close();
-						},
-						invalidate() {
-							panel?.invalidate();
-						},
-					};
-				},
-				{ overlay: true, overlayOptions: { width: "100%", maxHeight: "100%" } },
-			);
+							},
+						};
+					},
+					{
+						overlay: true,
+						overlayOptions: { width: "100%", maxHeight: "100%" },
+					},
+				);
+			} finally {
+				dispose();
+			}
 		},
 	});
 }

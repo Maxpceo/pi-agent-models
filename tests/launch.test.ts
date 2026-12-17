@@ -189,7 +189,9 @@ const lab = (marked = true) => {
 		return { answer, child };
 	}
 	const data: Input = { ...sample, cwd, protocolVersion: 1 };
+	const editor: { dispose?: () => void } = {};
 	function cleanup() {
+		editor.dispose?.();
 		try {
 			expect(read("attempts")).toBe("");
 		} finally {
@@ -198,6 +200,7 @@ const lab = (marked = true) => {
 		}
 	}
 	return {
+		editor,
 		run,
 		read,
 		write,
@@ -1589,7 +1592,9 @@ async function editCard(t: Lab, input: Input | DiscoveryInput, group = false) {
 		fixtureFacts(input.cwd, { ...t.env, EXPECTED_SESSION: input.session }),
 		fixtureModels,
 	);
+	t.editor.dispose?.();
 	const panel = (await menu(input, "en")).component(vi.fn(), vi.fn());
+	t.editor.dispose = panel.dispose;
 	const press = async (...keys: string[]) => {
 		for (const key of keys) {
 			await panel.handleInput(key);
@@ -2071,6 +2076,7 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 			vi.fn(),
 			() => height,
 		);
+		t.editor.dispose = screen.dispose;
 		const press = async (...keys: string[]) => {
 			let frame = "";
 			for (const key of keys) {
@@ -2108,6 +2114,7 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 		expect(readFileSync(path, "utf8")).toBe(original);
 		expect(readFileSync(join(linked, filename), "utf8")).toBe(foreign);
 		expect(index()).toEqual(before);
+		screen.dispose();
 		const edit = await editCard(t, task, true);
 		const preview = await edit("p", down, enter, "m", "beta", enter, "s");
 		expect(preview.replaceAll("\n", "")).toContain(path);
@@ -2259,7 +2266,7 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 }, 60000);
 
 test.each(["personal", "project"] as const)(
-	"both %s conflict decisions reach Pi from disk, including omitted flags and a fresh refusal",
+	"a %s draft never reaches Pi before save or after a stale refusal, including omitted flags and a fresh refusal",
 	async (scope) => {
 		const t = lab();
 		try {
@@ -2268,60 +2275,35 @@ test.each(["personal", "project"] as const)(
 				scope === "project"
 					? join(t.cwd, ".pi/agent-models.json")
 					: settingsPath(t, digest(t.cwd));
-			const switchScope = scope === "project" ? ["p", down, enter] : [];
-			const save = ["s", enter];
-			for (const mine of [false, true]) {
-				rmSync(path, { force: true });
-				const writer = await editCard(t, input),
-					other = await editCard(t, input);
-				await writer(...switchScope, "m", "beta", enter);
-				await other(
-					...switchScope,
-					"m",
-					"\x1b[H",
-					down,
-					enter,
-					"t",
-					"\x1b[H",
-					down,
-					down,
-					enter,
-				);
-				expect(await writer(...save)).toContain("Saved");
-				const before = readFileSync(path);
-				expect(await other(...save)).toContain("My draft: Follow Pi");
-				expect(readFileSync(path)).toEqual(before);
-				const third = await editCard(t, input, true);
-				expect(
-					await third(...switchScope, "m", "extended", enter, ...save),
-				).toContain("Saved");
-				const compared = await other(...(mine ? [down] : []), enter);
-				if (scope === "project") {
-					expect(compared).toContain("› Save changes");
-					expect(compared).toContain(`${mine ? alpha : beta} · off`);
-					expect(compared).toContain(
-						mine ? "Project · Role · Pi" : "Project · Role",
-					);
-					expect(compared).toContain("All project participants");
-					expect(
-						JSON.parse(readFileSync(path, "utf8")).roles.architect,
-					).toEqual({ model: beta, thinking: "high" });
-					expect(await other(enter)).toContain("Saved");
-				} else expect(compared).toContain("Saved");
-				const disk = JSON.parse(readFileSync(path, "utf8"));
-				expect(disk.groups.strong.model).toBe("demo/extended");
-				expect(disk.roles.architect).toEqual({
-					model: mine ? "pi" : beta,
-					thinking: "off",
-				});
-				await assignmentLaunch(
-					t,
-					input,
-					expectedField(mine ? alpha : beta, mine ? "role-pi" : "role", scope),
-					expectedField("off", "role", scope),
-					mine ? ["--thinking", "off"] : ["--model", beta, "--thinking", "off"],
-				);
-			}
+			const edit = await editCard(t, input);
+			await edit(
+				...(scope === "project" ? ["p", down, enter] : []),
+				"m",
+				"beta",
+				enter,
+			);
+			await assignmentLaunch(t, input, inheritedModel, inheritedThinking, [
+				"--model",
+				alpha,
+				"--thinking",
+				"high",
+			]);
+			const bytes = JSON.stringify({
+				version: 1,
+				roles: { architect: { model: "pi", thinking: "off" } },
+				groups: {},
+			});
+			mkdirSync(dirname(path), { recursive: true });
+			writeFileSync(path, bytes);
+			expect(await edit("s", enter)).toContain("The file has changed.");
+			expect(readFileSync(path, "utf8")).toBe(bytes);
+			await assignmentLaunch(
+				t,
+				input,
+				expectedField(alpha, "role-pi", scope),
+				expectedField("off", "role", scope),
+				["--thinking", "off"],
+			);
 			t.env.OFFLINE_MODEL = alpha;
 			const before = counts(t);
 			const { answer, child } = await t.launch(
@@ -2352,6 +2334,7 @@ test("language uses the profile and environment, never changes child arguments o
 		const { role: _, ...list } = t.data;
 		const app = wire(fixtureFacts(t.cwd, t.env), fixtureModels);
 		const panel = (await app.menu(list)).component(vi.fn(), vi.fn());
+		t.editor.dispose = panel.dispose;
 		expect(panel.render(38).join("")).toMatch(/Агенты +Tab Разделы/);
 		for (const key of ["\t", down, enter, down, enter]) {
 			await panel.handleInput(key);

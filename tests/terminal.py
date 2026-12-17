@@ -53,7 +53,7 @@ frames = {}
 def frame(raw):
     previous, x, y, bg, grid, backgrounds = frames.get(
         id(raw), (0, 0, 0, None, None, None)
-    )
+    )[:6]
     if grid is None:
         grid = [[" "] * cols for _ in range(rows)]
         backgrounds = [[None] * cols for _ in range(rows)]
@@ -130,7 +130,7 @@ def frame(raw):
                 grid[y][x : x + size] = [ch] + [""] * (size - 1)
                 backgrounds[y][x : x + size] = [bg] * size
                 x += size
-    frames[id(raw)] = previous, x, y, bg, grid, backgrounds
+    frames[id(raw)] = previous, x, y, bg, grid, backgrounds, raw
     return ["".join(row).rstrip() for row in grid], backgrounds
 
 
@@ -783,42 +783,53 @@ def verify_shared():
     unchanged()
 
 
-def verify_conflicts():
+def external_change(ru):
+    return ("Файл изменился. При сохранении эти изменения будут потеряны." if ru else
+            "The file has changed. Saving would overwrite other changes.")
+
+
+sizes = [(38, 16), (66, 20), (83, 27), (104, 36), (160, 49)]
+
+
+def verify_refusal_frames(ru, *expected):
+    for w, h in [*sizes, (int(width), 30)]:
+        resize(w, h)
+        key(None, external_change(ru), *expected)
+
+
+def verify_external_changes():
     digest = hashlib.sha256(str(Path.cwd().resolve()).encode("utf-8")).hexdigest()
-    path = home / "profile" / "agent-models" / "projects" / (digest + ".json")
+    personal = language_file.parent / "projects" / (digest + ".json")
+    shared = Path.cwd() / ".pi" / "agent-models.json"
     before = starts()
-    for ru in (True, False):
-        set_language("ru" if ru else "en")
-        mine = "Мои настройки" if ru else "My settings"
-        agent = "Агент: architect · Модель" if ru else "Agent: architect · Model"
-        saved = "› Уже сохранено: Следовать Pi" if ru else "› Already saved: Follow Pi"
-        draft = "Мой черновик: demo/beta" if ru else "My draft: demo/alpha"
-        save = "› Сохранить изменения" if ru else "› Save changes"
-        (home / "view.json").write_text(json.dumps({"request": request, "edit": True}))
-        command("agent-models")
-        key(None, "› architect")
-        key(enter, mine)
-        key(b"m", "› ✓")
-        key(b"beta" if ru else b"alpha", "› demo/beta" if ru else "› demo/alpha")
-        key(enter, "Черновик" if ru else "Draft")
-        external = json.loads(path.read_text())
-        external["roles"]["architect"]["model"] = "pi"
-        path.write_text(json.dumps(external))
-        current = path.read_bytes()
-        key(b"s", save)
-        key(enter, mine, agent, saved, draft)
-        key(esc, "Черновик" if ru else "Draft")
-        assert path.read_bytes() == current
-        key(b"s", save)
-        key(enter, mine, agent, saved, draft)
-        if ru:
-            key(down, "› " + draft)
-        key(enter, ("Сохранено" if ru else "Saved") + " · " + mine)
-        if ru:
-            external["roles"]["architect"]["model"] = "demo/beta"
-        assert json.loads(path.read_text()) == external
-        key(esc, title_bar(ru))
-        close()
+    (home / "view.json").write_text(json.dumps({"request": request, "edit": True}))
+    for path in (personal, shared):
+        original = path.read_bytes()
+        for ru in (True, False):
+            set_language("ru" if ru else "en")
+            scope = "Мои настройки" if ru else "My settings"
+            command("agent-models")
+            key(None, "› architect")
+            key(enter, scope)
+            if path == shared:
+                key(b"p", "› ✓ " + scope)
+                scope = "Общие настройки проекта" if ru else "Project settings"
+                key(down, "› " + scope)
+                key(enter, "Git покажет" if ru else "Git shows")
+            key(b"m", "› ✓")
+            key(b"beta", "› demo/beta")
+            key(enter, "Черновик" if ru else "Draft")
+            current = original + b" "
+            path.write_bytes(current)
+            key(b"s", "› Сохранить изменения" if ru else "› Save changes")
+            key(enter, external_change(ru), scope, "demo/beta")
+            verify_refusal_frames(ru, scope, "demo/beta", "› Сохранение" if ru else "› Save disabled")
+            key(esc, "Несохранённые" if ru else "Unsaved")
+            key(down, "› Отменить" if ru else "› Discard")
+            key(enter, title_bar(ru))
+            close()
+            assert path.read_bytes() == current
+            path.write_bytes(original)
     assert starts() == before
     unchanged()
 
@@ -876,27 +887,48 @@ def verify_language(peer):
     other(enter, "Profile language saved")
     os.write(peer, esc)
     wait_for(lambda: title_bar(False) not in text(output), "closed peer", peer, output)
-    key(enter, "› Already saved: English", "My draft: Русский")
-    key(esc, "› Русский")
+    key(enter, external_change(False), "› Русский")
+    verify_refusal_frames(False, "› Русский")
     assert json.loads(language_file.read_text())["language"] == "en"
-    key(enter, "› Already saved: English")
-    key(down, "› My draft: Русский")
-    key(enter, "Git покажет", "Язык профиля сохранён")
+    key(esc, "› Language / Язык")
+    key(esc, "Git shows")
+    key(esc, "›   code-reviewer", "⌕ rev▏")
+    key(b"\x15", "› ▸ strong · 2")
+    close()
+    command("agent-models")
+    key(None, title_bar(False))
+    key(b"\t", "› Agents")
+    key(end, "› Language / Язык")
+    key(enter, "› ✓ English")
+    key(down, "› Русский")
+    key(enter, "Язык профиля сохранён")
     assert json.loads(language_file.read_text())["language"] == "ru"
     command("agent-models", peer)
     other(None, title_bar(True))
     other(b"\t", "› Агенты")
     other(down, "› Language / Язык")
     other(enter, "› ✓ Русский")
-    key(esc, "›   code-reviewer", "⌕ rev▏")
-    key(b"\x15", "› ▸ strong · 2")
-    close()
-    command("agent-models")
-    key(None, title_bar(True))
+    other(esc, "› Language / Язык")
+    other(esc, title_bar(True))
+    os.write(peer, esc)
+    wait_for(lambda: "│" not in "".join(frame(output)[0]), "closed language peer", peer, output)
     key(b"\t", "› Агенты")
     key(end, "› Language / Язык")
     key(enter, "› ✓ Русский")
     key(up, "› English")
+    key(up, "› Auto — English")
+    set_language("en")
+    key(enter, external_change(True), "› Auto — English")
+    verify_refusal_frames(True, "› Auto — English")
+    key(esc, "› Language / Язык")
+    key(esc, title_bar(True))
+    close()
+    assert json.loads(language_file.read_text())["language"] == "en"
+    command("agent-models")
+    key(None, title_bar(False))
+    key(b"\t", "› Agents")
+    key(end, "› Language / Язык")
+    key(enter, "› ✓ English")
     key(up, "› Auto — English")
     key(enter, title_bar(False))
     assert json.loads(language_file.read_text())["language"] == "auto"
@@ -930,6 +962,99 @@ def verify_reset():
         close()
     assert starts() == before
     unchanged()
+
+
+def stop_pi(child, fd):
+    # Drain final redraws while Pi returns the PTY to its original state.
+    os.write(fd, b"\x04")
+    wait_for(lambda: child.poll() is not None, "Pi exit", fd, bytearray())
+    assert child.returncode == 0
+
+
+def run_peer(directory, run):
+    (home / "ready").unlink()
+    peer, peer_slave = pty.openpty()
+    try:
+        fcntl.ioctl(
+            peer_slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0)
+        )
+        children.append(
+            subprocess.Popen(
+                main.args,
+                cwd=directory,
+                stdin=peer_slave,
+                stdout=peer_slave,
+                stderr=peer_slave,
+                start_new_session=True,
+                env=dict(
+                    os.environ,
+                    TERM="xterm-256color",
+                    NO_COLOR="1",
+                    LC_ALL="ru_RU.UTF-8",
+                ),
+            )
+        )
+        wait_for(
+            lambda: (home / "ready").exists(), "second project ready", peer, bytearray()
+        )
+        time.sleep(0.5)
+        run(peer)
+        stop_pi(children[-1], peer)
+    finally:
+        os.close(peer)
+        os.close(peer_slave)
+
+
+def verify_linked(peer):
+    global rows, cols
+    output = bytearray()
+    for ru in (True, False):
+        set_language("ru" if ru else "en")
+        command("agent-models")
+        key(None, title_bar(ru))
+        command("agent-models", peer)
+        busy = ("Редактор уже открыт в другой сессии этого проекта. Закройте его там и повторите попытку." if ru else
+                "The editor is already open in another session of this project. Close it there and try again.")
+        wait_for(lambda: busy in " ".join(text(output).split()), busy, peer, output)
+        for cols, rows in [*sizes, (int(width), 30)]:
+            frames.pop(id(output), None)
+            output.clear()
+            fcntl.ioctl(peer, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            os.kill(children[-1].pid, signal.SIGWINCH)
+            wait_for(lambda: busy in " ".join(text(output).split()), busy, peer, output)
+        close()
+        os.write(peer, enter)
+        wait_for(lambda: title_bar(ru) in text(output), "linked editor after close", peer, output)
+        os.write(peer, esc)
+        wait_for(lambda: "│" not in "".join(frame(output)[0]), "closed linked peer", peer, output)
+
+
+def linked_copy():
+    root = Path.cwd().resolve()
+    linked = home / "linked"
+    def git(*args):
+        subprocess.run(["git", *args], check=True, stdout=subprocess.DEVNULL)
+    git("init", "-q", "-b", "primary")
+    rules = root / ".pi/agent-models.rules.json"
+    rules.write_text(json.dumps({"version": 1, "deniedProviders": ["blocked"], "deniedModels": []}))
+    rules_before = rules.read_bytes()
+    git("add", ".pi/agent-models.json", ".pi/agent-models.rules.json")
+    git("-c", "user.name=Synthetic", "-c", "user.email=test@example.invalid", "commit", "-qm", "Initial")
+    git("worktree", "add", "-q", "--detach", str(linked))
+    (linked / "sub").mkdir()
+    run_peer(linked / "sub", verify_linked)
+    stop_pi(main, master)
+    path = root / ".pi/agent-models.json"
+    previous = path.read_bytes()
+    path.write_text("{")
+    for directory in (root, linked / "sub"):
+        common = subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=directory).decode().strip()
+        digest = hashlib.sha256(common.encode()).hexdigest()
+        copy = language_file.parent / "shared" / (digest + ".json")
+        assert copy.read_bytes() == previous
+        assert set(json.loads(previous)) == {"version", "roles", "groups"}
+    assert rules.read_bytes() == rules_before
+    path.write_bytes(previous)
 
 
 def state_timeout(_signum, _frame):
@@ -1048,45 +1173,17 @@ try:
     verify_long_write_errors()
     verify_roster()
     verify_shared()
-    verify_conflicts()
+    verify_external_changes()
     other = home / "other"
     (other / ".pi" / "agents").mkdir(parents=True)
     (other / "sub").mkdir()
-    (home / "ready").unlink()
-    peer, peer_slave = pty.openpty()
-    try:
-        fcntl.ioctl(
-            peer_slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0)
-        )
-        children.append(
-            subprocess.Popen(
-                main.args,
-                cwd=other / "sub",
-                stdin=peer_slave,
-                stdout=peer_slave,
-                stderr=peer_slave,
-                start_new_session=True,
-                env=dict(
-                    os.environ,
-                    TERM="xterm-256color",
-                    NO_COLOR="1",
-                    LC_ALL="ru_RU.UTF-8",
-                ),
-            )
-        )
-        wait_for(
-            lambda: (home / "ready").exists(), "second project ready", peer, bytearray()
-        )
-        time.sleep(0.5)
-        verify_language(peer)
-        assert not (other / ".pi" / "agent-models.json").exists()
-    finally:
-        os.close(peer)
-        os.close(peer_slave)
+    run_peer(other / "sub",verify_language)
+    assert not (other / ".pi" / "agent-models.json").exists()
     verify_reset()
+    linked_copy()
     assert (home / "requests").read_text() == ""
     print(
-        f"{cols} columns: RU/EN sources, catalog, keyboard, errors, long-ID write failures, personal saves, shared scope and confirmation, group cancellation, conflict choices, cross-project language, alternate keys, reset, high/max repairs; main, agent and unrelated argv unchanged"
+        f"{cols} columns: RU/EN sources, catalog, keyboard, errors, long-ID write failures, personal saves, shared scope and confirmation, group cancellation, external changes, linked editors, cross-project language, alternate keys, reset, high/max repairs; main, agent and unrelated argv unchanged"
     )
 finally:
     for child in children:

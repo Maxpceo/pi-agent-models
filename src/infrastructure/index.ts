@@ -161,6 +161,9 @@ async function gitRoots(cwd: string, output: string, read: typeof gitRead) {
 	}
 	return { identity, taskRoot, sharedRoot };
 }
+function personalFile(profile: string, project: string) {
+	return join(profile, "agent-models/projects", `${project}.json`);
+}
 export async function findProject(
 	request: ProjectRequest,
 	read = gitRead,
@@ -234,11 +237,7 @@ export async function findProject(
 			taskRoot,
 			catalogDir,
 			profile,
-			personalFile: join(
-				profileDir,
-				"agent-models/projects",
-				`${project}.json`,
-			),
+			personalFile: personalFile(profileDir, project),
 		};
 	} catch {
 		return { error };
@@ -255,11 +254,14 @@ export const storage = createStorage(gitRead);
 export const languageStorage: LanguageStorage = {
 	...storage.language,
 	read: storage.read,
-	async file() {
-		return join(
-			await canonicalProfile(profilePath()),
-			"agent-models/settings.json",
-		);
+	async file(project) {
+		const profile = await canonicalProfile(profilePath());
+		if (
+			project &&
+			personalFile(profile, project.project) !== project.personalFile
+		)
+			throw Error("profile");
+		return join(profile, "agent-models/settings.json");
 	},
 	auto() {
 		const { LC_ALL, LC_MESSAGES, LANG } = process.env;

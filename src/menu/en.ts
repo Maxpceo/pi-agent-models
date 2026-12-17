@@ -98,12 +98,11 @@ export default {
 	backupFailed: "Cannot preserve the previous version. Check backup access.",
 	unsafeLocation:
 		"Keep profile and locks outside Git. Shared saves require a private folder (0700) on the destination volume.",
-	changed: "Settings changed. Retry.",
+	editorBusy:
+		"The editor is already open in another session of this project. Close it there and try again.",
+	changed: "The file has changed. Saving would overwrite other changes.",
+	unstable: "Settings changed. Retry.",
 	collision: "Conflicting edit. Reopen to review.",
-	which: "Which value should be kept?",
-
-	alreadySaved: "Already saved",
-	myDraft: "My draft",
 	unreadablePersonal: "Cannot read personal settings",
 	invalidPersonal: "Invalid personal settings JSON",
 	personalVersion: "Unsupported personal settings version",

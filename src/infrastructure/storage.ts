@@ -15,6 +15,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type {
 	LanguageStorage,
 	Project,
+	Publication,
 	Storage,
 } from "../application/index.js";
 import { metadata, sharedFile } from "./paths.js";
@@ -139,7 +140,7 @@ async function stage(dir: string, text: string, temps: string[]) {
 }
 async function matches(file: string, previous: string | null) {
 	const bytes = await content(file);
-	if (bytes === "changed") return false;
+	if (bytes === "changed") return "unstable" as const;
 	return previous === null
 		? bytes === null
 		: bytes?.equals(Buffer.from(previous));
@@ -167,9 +168,10 @@ export function createStorage(
 		await directory(dir);
 		await outsideGit(dir);
 	}
-	async function privateDirectory(project: Project) {
+	async function privateDirectory(project: Project, active?: () => boolean) {
 		const dir = join(dirname(dirname(project.personalFile)), "shared");
 		await prepare(dir);
+		if (active && !active()) throw Error("closed");
 		await mkdir(dir, { recursive: true, mode: 0o700 });
 		const info = await directory(dir);
 		if (!info || info.mode & 0o077 || info.uid !== process.getuid?.())
@@ -177,13 +179,25 @@ export function createStorage(
 		return { dir, dev: info.dev };
 	}
 	const lockDirectory = () => join(homedir(), ".pi", "agent-models-locks");
-	async function acquire(locks: string, key: string) {
+	async function acquire(
+		locks: string,
+		key: string,
+		wait = true,
+		active?: () => boolean,
+	) {
+		if (active && !active()) throw Error("closed");
 		await mkdir(locks, { recursive: true, mode: 0o700 });
 		const file = join(locks, `${key}.sqlite`);
-		await regular(file);
+		await writableDirectory(locks);
+		const entry = await regular(file);
+		if (entry) {
+			if (!(entry.mode & 0o222)) throw Error("permission");
+			await access(file, constants.R_OK | constants.W_OK);
+		}
 		// The OS releases SQLite's exclusive local file lock even on SIGKILL.
 		// No application data lives here. Never unlink the shared lock inode.
 		const { DatabaseSync } = await import("node:sqlite");
+		if (active && !active()) throw Error("closed");
 		const db = new DatabaseSync(file);
 		for (let attempts = 0; ; attempts++) {
 			try {
@@ -191,7 +205,12 @@ export function createStorage(
 				return db;
 			} catch (error) {
 				// Yield on SQLITE_BUSY: the current holder can share our event loop.
-				if ((error as { errcode?: number }).errcode !== 5 || attempts >= 100) {
+				if (
+					(error as { errcode?: number }).errcode !== 5 ||
+					!wait ||
+					attempts >= 100 ||
+					(active && !active())
+				) {
 					db.close();
 					throw error;
 				}
@@ -199,20 +218,27 @@ export function createStorage(
 			}
 		}
 	}
-	async function publishCopy(project: Project, raw: string) {
+	async function publishCopy(
+		project: Project,
+		raw: string,
+		active?: () => boolean,
+	) {
 		const temps: string[] = [];
 		try {
-			const { dir } = await privateDirectory(project);
+			const { dir } = await privateDirectory(project, active);
 			const copy = join(dir, `${project.project}.json`);
 			const staged = await stage(dir, raw, temps);
 			// A save already holds the writer lock. Serialize only copy publishers,
 			// from the source recheck through installation, including ordinary views.
 			const locks = lockDirectory();
 			await prepare(locks);
-			const db = await acquire(locks, `${project.project}.copy`);
+			const db = await acquire(locks, `${project.project}.copy`, true, active);
 			try {
 				await checkMutation(copy);
-				if (!(await matches(sharedFile(project), raw)))
+				if (
+					(await matches(sharedFile(project), raw)) !== true ||
+					(active && !active())
+				)
 					return "changed" as const;
 				await rename(staged, copy);
 				return true;
@@ -224,6 +250,7 @@ export function createStorage(
 		}
 	}
 	function accessDenied(error: unknown) {
+		if (error instanceof Error && error.message === "permission") return true;
 		const { code, errcode } = error as { code?: string; errcode?: number };
 		// SQLITE_PERM, SQLITE_READONLY and SQLITE_CANTOPEN, not SQLITE_BUSY.
 		return (
@@ -236,34 +263,25 @@ export function createStorage(
 		locks: string,
 		key: string,
 		run: () => Promise<T>,
+		active?: () => boolean,
 	): Promise<T | "unsafeLocation" | "permission" | "locked"> {
 		try {
 			await prepare(dir);
 			if (locks !== dir) await prepare(locks);
 		} catch (error) {
-			if (locks === dir && accessDenied(error)) return "permission";
+			if (accessDenied(error)) return "permission";
 			return "unsafeLocation";
 		}
 		let db: import("node:sqlite").DatabaseSync;
 		try {
-			if (locks === dir) {
-				// SQLite can open a read-only database even for BEGIN EXCLUSIVE.
-				const parent = await directory(locks);
-				if (parent && !(parent.mode & 0o222)) return "permission";
-				const file = join(locks, `${key}.sqlite`);
-				const entry = await regular(file);
-				if (entry) {
-					if (!(entry.mode & 0o222)) return "permission";
-					await access(file, constants.R_OK | constants.W_OK);
-				}
-			}
-			db = await acquire(locks, key);
+			db = await acquire(locks, key, true, active);
 		} catch (error) {
-			if (locks === dir && accessDenied(error)) return "permission";
+			if (accessDenied(error)) return "permission";
 			return "locked";
 		}
 		try {
 			try {
+				if (active && !active()) return "locked";
 				await mkdir(dir, { recursive: true, mode: 0o700 });
 			} catch {
 				return "permission";
@@ -281,6 +299,7 @@ export function createStorage(
 		staging: string,
 		shared = false,
 		createDirectory = false,
+		publication?: Publication,
 	): ReturnType<Storage["replace"]> {
 		const dir = dirname(file);
 		try {
@@ -300,24 +319,32 @@ export function createStorage(
 				try {
 					await checkMutation(backup);
 					const copy = await stage(dir, previous, temps);
-					if (!(await matches(file, previous))) return "changed";
+					const match = await matches(file, previous);
+					if (match !== true)
+						return match === "unstable" ? "unstable" : "changed";
+					if (publication && !publication.active()) return "writeFailed";
 					await rename(copy, backup);
 				} catch {
 					return "backupFailed";
 				}
 			}
 			try {
+				if (publication && !publication.active()) return "writeFailed";
 				if (createDirectory) await mkdir(dir, { mode: 0o700 });
 				await checkMutation(file);
-				if (!(await matches(file, previous))) return "changed";
+				const match = await matches(file, previous);
+				if (match !== true)
+					return match === "unstable" ? "unstable" : "changed";
 			} catch {
 				return "permission";
 			}
 			try {
+				if (publication && !publication.begin()) return "writeFailed";
 				await rename(staged, file);
 			} catch {
 				return "renameFailed";
 			}
+			publication?.published(text);
 			return "saved";
 		} finally {
 			await cleanup(temps);
@@ -326,36 +353,64 @@ export function createStorage(
 	return {
 		read,
 		sharedFile,
-		async remember(project, raw) {
+		async acquireEditor(project) {
+			const locks = lockDirectory();
 			try {
-				return await publishCopy(project, raw);
+				await prepare(locks);
+			} catch (error) {
+				return accessDenied(error) ? "permission" : "unsafeLocation";
+			}
+			try {
+				const db = await acquire(locks, `${project.project}.editor`, false);
+				return () => db.close();
+			} catch (error) {
+				if (accessDenied(error)) return "permission";
+				return (error as { errcode?: number }).errcode === 5
+					? "editorBusy"
+					: "locked";
+			}
+		},
+		async remember(project, raw, active) {
+			try {
+				return await publishCopy(project, raw, active);
 			} catch {
 				// Only a still-verifiable original can be used after copy failure.
 				try {
-					return (await matches(sharedFile(project), raw)) ? false : "changed";
+					return (await matches(sharedFile(project), raw)) === true
+						? false
+						: "changed";
 				} catch {
 					return "unreadable";
 				}
 			}
 		},
 		language: {
-			lock(file, run) {
+			lock(file, run, active) {
 				const dir = dirname(file);
-				return locked(dir, dir, "settings", run);
+				return locked(dir, dir, "settings", run, active);
 			},
-			replace(file, previous, language) {
-				return write(file, previous, { language }, dirname(file));
+			replace(file, previous, language, publication) {
+				return write(
+					file,
+					previous,
+					{ language },
+					dirname(file),
+					false,
+					false,
+					publication,
+				);
 			},
 		},
-		lock(project, run) {
+		lock(project, run, active) {
 			return locked(
 				dirname(project.personalFile),
 				lockDirectory(),
 				project.project,
 				run,
+				active,
 			);
 		},
-		async replace(project, previous, next, scope = "personal") {
+		async replace(project, previous, next, scope = "personal", publication) {
 			const shared = scope === "project";
 			const file = shared ? sharedFile(project) : project.personalFile;
 			const dir = dirname(file);
@@ -363,7 +418,7 @@ export function createStorage(
 			let createDirectory = false;
 			if (shared) {
 				try {
-					const location = await privateDirectory(project);
+					const location = await privateDirectory(project, publication?.active);
 					const parent = await directory(dir);
 					createDirectory = !parent;
 					const target = parent ?? (await directory(project.sharedRoot));
@@ -373,7 +428,15 @@ export function createStorage(
 					return "unsafeLocation";
 				}
 			}
-			return write(file, previous, next, staging, shared, createDirectory);
+			return write(
+				file,
+				previous,
+				next,
+				staging,
+				shared,
+				createDirectory,
+				publication,
+			);
 		},
 	};
 }

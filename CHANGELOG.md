@@ -9,7 +9,7 @@
   Enter on ✓ preserves inheritance. Esc asks before discarding a draft.
   The save shortcut focuses the summary rather than writing immediately.
 - Require a visible summary at 38×16 or larger, review of all required pages,
-  and fresh confirmation after a shared conflict or changed forecast. Keep
+  and fresh confirmation after a changed forecast. Keep
   separate member saves and recheck pending group edits before writing.
 - Fix a false first-save conflict when a new profile has a symlinked parent.
 - Navigate and fold groups, search agents and provider/model IDs independently
@@ -18,11 +18,10 @@
   English or Русский from Settings without restarting Pi. The menu language
   is shared across projects in one profile, with conflict checks and atomic saves.
 
-- Preserve independent personal and shared edits across linked worktrees.
-  Choose between saved and draft assignments per conflicting field, or
-  cancel without losing the draft. Saves wait briefly for another writer
-  and reread both settings files after each choice. Compatibility is
-  checked before writing.
+- Allow one editor per project across sessions and linked worktrees without
+  blocking launches. Refuse stale assignment and language saves instead of
+  merging or offering version choices. Keep drafts on failure and reread
+  published settings after a lost response.
 
 - Edit shared role and group assignments from any linked worktree. The menu
   previews the main checkout path and asks for confirmation. Both protocol 1

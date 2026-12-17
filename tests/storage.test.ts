@@ -177,10 +177,13 @@ async function pendingSave(cwd: string, shared: boolean) {
 	return async (installed: boolean) => {
 		const writes = vi.spyOn(storage, "replace");
 		try {
-			expect(await press("\r")).toContain("Saved ·");
+			expect(await press("\r")).toContain(
+				installed ? "The file has changed." : "Saved ·",
+			);
 			expect(writes).toHaveBeenCalledTimes(installed ? 0 : 1);
 		} finally {
 			writes.mockRestore();
+			panel.dispose();
 		}
 	};
 }
@@ -304,6 +307,7 @@ test("safe profile does not permit a lock directory inside a different repositor
 	const pi = join(home, ".pi");
 	execFileSync("git", ["init", "-q", pi]);
 	expect(await storage.lock(project, async () => {})).toBe("unsafeLocation");
+	expect(await storage.acquireEditor(project)).toBe("unsafeLocation");
 	expect(existsSync(join(pi, "agent-models-locks"))).toBe(false);
 	expect(existsSync(project.profile)).toBe(false);
 	writeFileSync(storage.sharedFile(project), raw);
@@ -312,7 +316,7 @@ test("safe profile does not permit a lock directory inside a different repositor
 });
 
 test.each([1, 2, 3])(
-	"unstable save read %i repeats reconciliation under the same lock before installing",
+	"unstable save read %i is retryable but a stable different revision refuses replacement",
 	async (point) => {
 		const { createOperations } = await import("../src/application/index.js");
 		const { mockFacts } = await import("./facts.js");
@@ -346,8 +350,9 @@ test.each([1, 2, 3])(
 			catalog: { architect: null },
 			assignments: {},
 		};
-		if (!api.open) throw Error();
-		const card = await api.open(request, { role: "architect" });
+		const owner = await api.begin?.(request);
+		if (!owner || "kind" in owner) throw Error();
+		const card = await owner.open(request, { role: "architect" });
 		if ("kind" in card) throw Error();
 		const draft = await card.edit({ field: "model", value: "demo/beta" });
 		const fs = await import("node:fs/promises");
@@ -375,21 +380,27 @@ test.each([1, 2, 3])(
 			});
 		const lock = vi.spyOn(storage, "lock");
 		try {
-			expect(await draft.save()).toBe("saved");
+			expect(await draft.save()).toBe(
+				point === 1 ? "unstablePersonal" : "unstable",
+			);
 			expect(lock).toHaveBeenCalledTimes(1);
-			expect(reads).toBe(point + 3);
+			expect(reads).toBe(point);
+			expect(await draft.save()).toBe("changed");
+			expect(readFileSync(file, "utf8")).toBe(next);
+			writeFileSync(file, raw);
+			expect(await draft.save()).toBe("saved");
 		} finally {
+			owner.close();
 			swapped.mockRestore();
 			lock.mockRestore();
 		}
-		expect(readFileSync(`${file}.bak`, "utf8")).toBe(next);
+		expect(readFileSync(`${file}.bak`, "utf8")).toBe(raw);
 		expect(JSON.parse(readFileSync(file, "utf8")).roles.architect).toEqual({
 			model: "demo/beta",
-			thinking: "off",
+			thinking: "high",
 		});
 	},
 );
-
 test.each(["project", "personal"] as const)(
 	"%s replacement detects an edit during the last permission check",
 	async (scope) => {
@@ -890,38 +901,82 @@ test("language lock serializes the whole profile independently of project writes
 });
 
 test("language cannot write inside Git, into a redirected directory, or through a stale profile", async () => {
-	const { languageStorage } = await import("../src/infrastructure/index.js");
-	const { createOperations } = await import("../src/application/index.js");
-	const language = createOperations(
-		"1",
-		undefined,
-		undefined,
-		undefined,
-		undefined,
-		languageStorage,
-	).language;
-	const open = async () => {
-		const editor = await language?.();
-		if (!editor?.save) throw Error();
-		return editor;
-	};
-	const first = await open();
+	const owner = await languageOwner();
+	const first = await owner.language?.();
+	if (!first?.save) throw Error();
 	const repo = join(home, "git");
 	execFileSync("git", ["init", "-q", repo]);
 	vi.stubEnv("PI_CODING_AGENT_DIR", repo);
 	expect(await first.save("en")).toBe("unsafeLocation");
 	expect(existsSync(project.profile)).toBe(false);
-	expect(await (await open()).save("ru")).toBe("unsafeLocation");
+	owner.close();
+	const gitOwner = await languageOwner();
+	expect(await (await gitOwner.language?.())?.save?.("ru")).toBe(
+		"unsafeLocation",
+	);
+	gitOwner.close();
 	expect(existsSync(join(repo, "agent-models"))).toBe(false);
 	const other = join(home, "other");
 	mkdirSync(other);
 	vi.stubEnv("PI_CODING_AGENT_DIR", other);
 	symlinkSync(repo, join(other, "agent-models"));
-	expect((await language?.())?.save).toBeUndefined();
+	const redirected = await languageOwner();
+	expect((await redirected.language?.())?.save).toBeUndefined();
 	vi.stubEnv("PI_CODING_AGENT_DIR", "relative");
-	expect((await language?.())?.save).toBeUndefined();
+	expect((await redirected.language?.())?.save).toBeUndefined();
+	redirected.close();
 });
-
+async function languageOwner() {
+	const { languageStorage, readRules, readCatalog } = await import(
+		"../src/infrastructure/index.js"
+	);
+	const { createOperations } = await import("../src/application/index.js");
+	const app = createOperations(
+		"1",
+		undefined,
+		{ findProject, readRules, readCatalog },
+		storage,
+		async () => [],
+		languageStorage,
+	);
+	const owner = await app.begin?.({
+		protocolVersion: 1,
+		discovery: true,
+		cwd: project.taskRoot,
+		user: "demo",
+		session: "owner",
+		assignments: {},
+		catalog: { architect: null },
+	});
+	if (!owner || "kind" in owner) throw Error();
+	return owner;
+}
+test.each([true, false])(
+	"profile symlink change cannot seed language before first read or retry; retry=%s",
+	async (retry) => {
+		const alias = join(home, "alias");
+		const other = join(home, "other");
+		mkdirSync(other);
+		mkdirSync(project.profile);
+		symlinkSync(project.profile, alias);
+		vi.stubEnv("PI_CODING_AGENT_DIR", alias);
+		const owner = await languageOwner();
+		try {
+			if (retry) {
+				const settings = join(project.profile, "agent-models/settings.json");
+				mkdirSync(dirname(settings));
+				writeFileSync(settings, "{");
+				expect((await owner.language?.())?.save).toBeUndefined();
+			}
+			rmSync(alias);
+			symlinkSync(other, alias);
+			expect((await owner.language?.())?.save).toBeUndefined();
+			expect(existsSync(join(other, "agent-models"))).toBe(false);
+		} finally {
+			owner.close();
+		}
+	},
+);
 test("first language save through a linked parent binds the same canonical profile after directory creation", async () => {
 	const { languageStorage } = await import("../src/infrastructure/index.js");
 	const alias = join(home, "alias");
@@ -932,3 +987,282 @@ test("first language save through a linked parent binds the same canonical profi
 		path,
 	);
 });
+
+test("editor ownership and writer permissions use separate SQLite keys", async () => {
+	const owner = await storage.acquireEditor(project);
+	if (typeof owner !== "function") throw Error();
+	try {
+		expect(await storage.acquireEditor(project)).toBe("editorBusy");
+		expect(await storage.lock(project, async () => true)).toBe(true);
+		const db = join(
+			home,
+			".pi/agent-models-locks",
+			`${project.project}.sqlite`,
+		);
+		chmodSync(db, 0o400);
+		expect(await storage.lock(project, async () => true)).toBe("permission");
+		chmodSync(db, 0o600);
+		expect(await storage.lock(project, async () => true)).toBe(true);
+	} finally {
+		owner();
+	}
+});
+
+test("a read-only editor lock is a permission failure, not another editor", async () => {
+	const release = await storage.acquireEditor(project);
+	if (typeof release !== "function") throw Error();
+	release();
+	const db = join(
+		home,
+		".pi/agent-models-locks",
+		`${project.project}.editor.sqlite`,
+	);
+	chmodSync(db, 0o400);
+	try {
+		expect(await storage.acquireEditor(project)).toBe("permission");
+	} finally {
+		chmodSync(db, 0o600);
+	}
+	const again = await storage.acquireEditor(project);
+	if (typeof again !== "function") throw Error(again);
+	again();
+});
+
+async function draftFor(scope: "project" | "personal") {
+	const { createOperations } = await import("../src/application/index.js");
+	const { readCatalog, readRules } = await import(
+		"../src/infrastructure/index.js"
+	);
+	const { mockFacts } = await import("./facts.js");
+	const app = createOperations(
+		"1",
+		async (actions, target) =>
+			mockFacts({
+				model:
+					actions.model.action === "send" ? actions.model.value : "demo/alpha",
+				thinking: "high",
+			})(actions, target),
+		{ findProject, readCatalog, readRules },
+		storage,
+		async () => ["demo/beta"],
+	);
+	const request = {
+		protocolVersion: 1,
+		discovery: true,
+		cwd: project.taskRoot,
+		user: "demo",
+		session: "owner",
+		assignments: {},
+		catalog: { architect: null },
+	} as const;
+	const owner = await app.begin?.(request);
+	if (!owner || "kind" in owner) throw Error();
+	const card = await owner.open(request, { role: "architect" }, scope);
+	if ("kind" in card) throw Error(card.reason);
+	const draft = await card.edit({ field: "model", value: "demo/beta" });
+	return { owner, draft };
+}
+
+test.each(["personal", "project"] as const)(
+	"%s rename retains the writer and editor until publication finishes, even during close",
+	async (scope) => {
+		const { DatabaseSync } = await import("node:sqlite");
+		const fs = await import("node:fs/promises");
+		const rename = fs.rename;
+		const target = scope === "personal" ? file : storage.sharedFile(project);
+		const { owner, draft } = await draftFor(scope);
+		const reached = Promise.withResolvers<void>(),
+			resume = Promise.withResolvers<void>();
+		const paused = vi.spyOn(fs, "rename").mockImplementation(async (a, b) => {
+			if (b === target) {
+				reached.resolve();
+				await resume.promise;
+			}
+			return rename(a, b);
+		});
+		const saving = draft.save();
+		try {
+			await reached.promise;
+			owner.close();
+			expect(await storage.acquireEditor(project)).toBe("editorBusy");
+			const writer = new DatabaseSync(
+				join(home, ".pi/agent-models-locks", `${project.project}.sqlite`),
+			);
+			try {
+				expect(() => writer.exec("BEGIN EXCLUSIVE")).toThrow(/locked/);
+			} finally {
+				writer.close();
+			}
+			expect(existsSync(target)).toBe(false);
+		} finally {
+			resume.resolve();
+			await saving;
+			paused.mockRestore();
+			owner.close();
+		}
+		expect(await saving).toBe("saved");
+		expect(JSON.parse(readFileSync(target, "utf8")).roles.architect.model).toBe(
+			"demo/beta",
+		);
+		const released = await storage.acquireEditor(project);
+		if (typeof released !== "function") throw Error();
+		released();
+		expect(await storage.lock(project, async () => true)).toBe(true);
+	},
+);
+
+test.each(["backup", "mkdir", "copy"] as const)(
+	"closing during preparation cancels %s before it mutates persistent files",
+	async (point) => {
+		const fs = await import("node:fs/promises");
+		const read = fs.readFile;
+		const shared = storage.sharedFile(project);
+		if (point === "backup") {
+			mkdirSync(dirname(file), { recursive: true });
+			writeFileSync(file, raw);
+			writeFileSync(`${file}.bak`, "previous");
+		}
+		if (point === "copy") writeFileSync(shared, raw);
+		if (point === "mkdir") {
+			execFileSync("git", ["init", "-q", project.taskRoot]);
+			rmSync(dirname(shared), { recursive: true });
+		}
+		const pending = await draftFor(point === "mkdir" ? "project" : "personal");
+		const copy = join(
+			project.profile,
+			"agent-models/shared",
+			`${project.project}.json`,
+		);
+		if (point === "copy") writeFileSync(copy, "previous");
+		const hook = vi
+			.spyOn(fs, "readFile")
+			.mockImplementation(async (...args) => {
+				const bytes = await read(...args);
+				if (String(args[0]).endsWith(".tmp")) pending.owner.close();
+				return bytes;
+			});
+		try {
+			expect(await pending.draft.save()).not.toBe("saved");
+			expect(
+				hook.mock.calls.some(([name]) => String(name).endsWith(".tmp")),
+			).toBe(true);
+			if (point === "mkdir") expect(existsSync(dirname(shared))).toBe(false);
+			else {
+				expect(
+					readFileSync(point === "backup" ? `${file}.bak` : copy, "utf8"),
+				).toBe("previous");
+				expect(readFileSync(point === "backup" ? file : shared, "utf8")).toBe(
+					raw,
+				);
+			}
+		} finally {
+			hook.mockRestore();
+			pending.owner.close();
+		}
+	},
+);
+
+for (const scope of ["personal", "project"] as const) {
+	test(`${scope} first save refuses external creation during staging without rotating the backup`, async () => {
+		const fs = await import("node:fs/promises");
+		const read = fs.readFile;
+		const target = scope === "personal" ? file : storage.sharedFile(project);
+		const { owner, draft } = await draftFor(scope);
+		mkdirSync(dirname(target), { recursive: true });
+		writeFileSync(`${target}.bak`, "previous");
+		const staged = vi
+			.spyOn(fs, "readFile")
+			.mockImplementation(async (...args) => {
+				const bytes = await read(...args);
+				if (String(args[0]).endsWith(".tmp"))
+					writeFileSync(target, raw, { flag: "wx" });
+				return bytes;
+			});
+		try {
+			expect(await draft.save()).toBe("changed");
+			expect(readFileSync(target, "utf8")).toBe(raw);
+			expect(readFileSync(`${target}.bak`, "utf8")).toBe("previous");
+		} finally {
+			staged.mockRestore();
+			owner.close();
+		}
+	});
+
+	test(`${scope} failed destination rename preserves the original and allows a same-draft retry`, async () => {
+		const fs = await import("node:fs/promises");
+		const rename = fs.rename;
+		const target = scope === "personal" ? file : storage.sharedFile(project);
+		mkdirSync(dirname(target), { recursive: true });
+		writeFileSync(target, raw);
+		const { owner, draft } = await draftFor(scope);
+		let attempts = 0;
+		const install = vi
+			.spyOn(fs, "rename")
+			.mockImplementation(async (from, to) => {
+				if (to === target && ++attempts === 1) throw Error("rename failed");
+				return rename(from, to);
+			});
+		try {
+			expect(await draft.save()).toBe("renameFailed");
+			expect(readFileSync(target, "utf8")).toBe(raw);
+			expect(await draft.save()).toBe("saved");
+			expect(attempts).toBe(2);
+			expect(JSON.parse(readFileSync(target, "utf8")).roles.architect).toEqual({
+				model: "demo/beta",
+				thinking: "high",
+			});
+		} finally {
+			install.mockRestore();
+			owner.close();
+		}
+	});
+
+	test.each(["intact", "replaced", "retry", "invalid"])(
+		`${scope} cleanup failure after rename: verify %s without another write`,
+		async (outcome) => {
+			const fs = await import("node:fs/promises");
+			const rm = fs.rm;
+			const target = scope === "personal" ? file : storage.sharedFile(project);
+			let published = false;
+			const read = storage.read;
+			const reads = vi
+				.spyOn(storage, "read")
+				.mockImplementation(async (name) =>
+					published && outcome === "retry"
+						? { error: "unreadable" }
+						: read(name),
+				);
+			const { owner, draft } = await draftFor(scope);
+			const writes = vi.spyOn(storage, "replace");
+			const cleanup = vi
+				.spyOn(fs, "rm")
+				.mockImplementation(async (path, options) => {
+					await rm(path, options);
+					if (!existsSync(target)) return;
+					published = true;
+					if (outcome === "replaced")
+						writeFileSync(target, `${readFileSync(target, "utf8")} `);
+					if (outcome === "invalid") writeFileSync(target, "{");
+					throw Error("lost during cleanup");
+				});
+			try {
+				const result = await draft.save();
+				expect(reads).toHaveBeenLastCalledWith(target);
+				expect(published).toBe(true);
+				if (outcome === "retry") {
+					expect(result).toBe("writeFailed");
+					published = false;
+					expect(await draft.save()).toBe("saved");
+				} else expect(result).toBe(outcome === "intact" ? "saved" : "changed");
+				expect(writes).toHaveBeenCalledOnce();
+				expect(await storage.lock(project, async () => true)).toBe(true);
+				expect(await storage.acquireEditor(project)).toBe("editorBusy");
+			} finally {
+				reads.mockRestore();
+				writes.mockRestore();
+				cleanup.mockRestore();
+				owner.close();
+			}
+		},
+	);
+}

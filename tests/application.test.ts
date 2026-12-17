@@ -601,6 +601,7 @@ test("a missing project port cannot be replaced with a catalog and a matching pa
 });
 
 const sharedPorts = {
+	acquireEditor: async () => vi.fn(),
 	sharedFile: () => "/main/.pi/agent-models.json",
 	remember: async () => true,
 };
@@ -610,7 +611,7 @@ const verified: Facts = async (actions, target) =>
 		thinking:
 			actions.thinking.action === "send" ? actions.thinking.value : "low",
 	})(actions, target);
-test("personal edits recheck the full group, merge independent edits, and refuse a conflicting removal", async () => {
+test("personal edits recheck the full group, reject a stale removal without merging", async () => {
 	const disk = {
 		version: 1,
 		roles: { architect: { thinking: "high" } },
@@ -642,8 +643,10 @@ test("personal edits recheck the full group, merge independent edits, and refuse
 		},
 		async () => ["demo/alpha", "demo/beta"],
 	);
-	if (!api.open) throw Error();
-	const editor = await api.open(discovery, { group: "strong" });
+
+	const editor = await (await session(api)).open(discovery, {
+		group: "strong",
+	});
 	if ("kind" in editor) throw Error(editor.reason);
 	const draft = await editor.edit({ field: "model", value: "demo/beta" });
 	expect(draft.members.map((m) => m.role)).toEqual(["architect", "review"]);
@@ -654,23 +657,10 @@ test("personal edits recheck the full group, merge independent edits, and refuse
 	const reset = await draft.edit({ member: "architect" });
 	expect(reset.members[0]?.proposed.thinking).toEqual(thinking);
 	disk.roles.architect.thinking = "off";
-	const conflict = await reset.save();
-	expect(conflict).toMatchObject({
-		kind: "roles",
-		name: "architect",
-		field: "thinking",
-		saved: "off",
-		draft: undefined,
-	});
-	if (typeof conflict === "string" || !("resolve" in conflict)) throw Error();
+	expect(await reset.save()).toBe("changed");
 	expect(replace).not.toHaveBeenCalled();
-	expect(await conflict.resolve("saved")).toBe("saved");
-	expect(disk).toEqual({
-		version: 1,
-		roles: { architect: { thinking: "off" } },
-		groups: { strong: { model: "demo/beta" } },
-	});
-	expect(source.readRules).toHaveBeenCalledTimes(3);
+	expect(disk.groups.strong.model).toBe("demo/alpha");
+	expect(source.readRules).toHaveBeenCalledTimes(2);
 });
 
 test("an external revision triggers a full reread under lock, including rules; no confirmation on repeated churn", async () => {
@@ -705,35 +695,27 @@ test("an external revision triggers a full reread under lock, including rules; n
 		},
 		async () => ["demo/beta"],
 	);
-	if (!api.open) throw Error();
-	const editor = await api.open(discovery, { role: "architect" });
+
+	const editor = await (await session(api)).open(discovery, {
+		role: "architect",
+	});
 	if ("kind" in editor) throw Error();
 	const draft = await editor.edit({ field: "model", value: "demo/beta" });
 	expect(await draft.save()).toBe("changed");
 	expect(locked).toBe(false);
-	expect(replace).toHaveBeenCalledTimes(3);
-	expect(source.readRules).toHaveBeenCalledTimes(4);
-	expect(replace).toHaveBeenLastCalledWith(
+	expect(replace).toHaveBeenCalledTimes(1);
+	expect(source.readRules).toHaveBeenCalledTimes(2);
+	expect(replace).toHaveBeenCalledWith(
 		project,
-		JSON.stringify(external),
-		{
-			roles: { architect: { model: "demo/beta", thinking: "off" } },
-			groups: {},
-		},
+		JSON.stringify(prior),
+		{ roles: { architect: { model: "demo/beta" } }, groups: {} },
 		"personal",
+		expect.any(Object),
 	);
-	source.readRules.mockResolvedValueOnce({
-		deniedModels: ["demo/beta"],
-		deniedProviders: [],
-	});
-	expect(await draft.save()).toMatchObject({
-		canSave: false,
-		proposed: { reason: expect.stringMatching(/Model denied/) },
-	});
+	expect(await draft.save()).toBe("changed");
 	expect(locked).toBe(false);
-	expect(replace).toHaveBeenCalledTimes(3);
+	expect(replace).toHaveBeenCalledTimes(1);
 });
-
 test("edits require a valid seed, a stable catalog and a functioning model source", async () => {
 	const source = ports();
 	const choices = vi.fn(async () => ["demo/beta"]);
@@ -750,21 +732,28 @@ test("edits require a valid seed, a stable catalog and a functioning model sourc
 		},
 		choices,
 	);
-	if (!api.open) throw Error();
+
 	const subject = { group: "strong" };
 	const seed = { roles: { hidden: { model: "invalid" } } };
 	expect(
-		await api.open({ ...discovery, assignments: { personal: seed } }, subject),
+		await (await session(api)).open(
+			{ ...discovery, assignments: { personal: seed } },
+			subject,
+		),
 	).toMatchObject({
 		kind: "denied",
 		reason: expect.stringMatching(/Invalid personal/),
 	});
-	expect(await api.open(discovery, { group: "removed" })).toMatchObject({
+	expect(
+		await (await session(api)).open(discovery, { group: "removed" }),
+	).toMatchObject({
 		kind: "denied",
 	});
 	choices.mockRejectedValueOnce(Error());
-	expect(await api.open(discovery, subject)).toMatchObject({ kind: "denied" });
-	const editor = await api.open(discovery, subject);
+	expect(await (await session(api)).open(discovery, subject)).toMatchObject({
+		kind: "denied",
+	});
+	const editor = await (await session(api)).open(discovery, subject);
 	if ("kind" in editor) throw Error();
 	await expect(editor.edit({ member: "solo" })).rejects.toThrow(
 		"Unknown group member",
@@ -809,8 +798,10 @@ test("a reordered group can retry the same draft after Git and temporary child v
 		},
 		async () => ["demo/beta"],
 	);
-	if (!api.open) throw Error();
-	const editor = await api.open(discovery, { group: "strong" });
+
+	const editor = await (await session(api)).open(discovery, {
+		group: "strong",
+	});
 	if ("kind" in editor) throw Error();
 	const draft = await editor.edit({ field: "model", value: "demo/beta" });
 	failed = true;
@@ -841,6 +832,7 @@ test("a reordered group can retry the same draft after Git and temporary child v
 			roles: {},
 		},
 		"personal",
+		expect.any(Object),
 	);
 });
 
@@ -912,7 +904,7 @@ test.each(["changed", "unreadable"] as const)(
 	},
 );
 
-test("unstable shared reads retry under one lock, retain the draft on churn and merge the stable revision", async () => {
+test("unstable shared reads can retry but never merge a different stable revision", async () => {
 	const p = ports();
 	const document = {
 		version: 1,
@@ -941,28 +933,23 @@ test("unstable shared reads retry under one lock, retain the draft on churn and 
 		},
 		async () => ["demo/beta"],
 	);
-	const card = await api.open?.(discovery, { role: "architect" }, "project");
+	const card = await (await session(api)).open(
+		discovery,
+		{ role: "architect" },
+		"project",
+	);
 	if (!card || "kind" in card) throw Error();
 	const draft = await card.edit({ field: "model", value: "demo/beta" });
 	unstable = 3;
-	expect(await draft.save()).toBe("changed");
-	expect(replace).not.toHaveBeenCalled();
+	expect(await draft.save()).toMatchObject({
+		kind: "denied",
+		reason: "Project settings changed during read",
+	});
 	expect(locks).toBe(1);
-	unstable = 1;
-	expect(await draft.save()).toBe("saved");
+	expect(await draft.save()).toBe("changed");
 	expect(locks).toBe(2);
-	expect(p.readRules).toHaveBeenCalledTimes(6);
-	expect(replace).toHaveBeenCalledExactlyOnceWith(
-		project,
-		JSON.stringify(document),
-		{
-			roles: { architect: { model: "demo/beta", thinking: "off" } },
-			groups: {},
-		},
-		"project",
-	);
+	expect(replace).not.toHaveBeenCalled();
 });
-
 test.each([{ role: "architect" }, { group: "strong" }])(
 	"an explicit shared model obeys rules even when personal settings mask it (%j)",
 	async (subject) => {
@@ -980,7 +967,7 @@ test.each([{ role: "architect" }, { group: "strong" }])(
 			},
 			async () => ["other/beta"],
 		);
-		const card = await api.open?.(
+		const card = await (await session(api)).open(
 			{ ...discovery, assignments: { personal: { groups: { strong: pair } } } },
 			subject,
 			"project",
@@ -1032,6 +1019,7 @@ test("shared forecast uses the actual layer and rereads the destination and pers
 			})(actions, target),
 		p,
 		{
+			...sharedPorts,
 			sharedFile: () => shared,
 			read: async (file) => {
 				const doc = file === shared ? document : personal;
@@ -1043,11 +1031,19 @@ test("shared forecast uses the actual layer and rereads the destination and pers
 		},
 		async () => ["demo/beta"],
 	);
-	const card = await api.open?.(discovery, { group: "strong" }, "project");
+	const card = await (await session(api)).open(
+		discovery,
+		{ group: "strong" },
+		"project",
+	);
 	if (!card || "kind" in card) throw Error();
 	expect(card.scope).toBe("project");
 	expect(card.destination).toBe(shared);
-	expect(remember).toHaveBeenCalledWith(project, JSON.stringify(document));
+	expect(remember).toHaveBeenCalledWith(
+		project,
+		JSON.stringify(document),
+		expect.any(Function),
+	);
 	const edited = await card.edit({ field: "model", value: "demo/beta" });
 	personal = { version: 1, groups: {}, roles: { review: { thinking: "max" } } };
 	expect(await edited.save()).toMatchObject({
@@ -1066,171 +1062,114 @@ test("shared forecast uses the actual layer and rereads the destination and pers
 	});
 	personal = null;
 	p.findProject.mockResolvedValue({ ...project, sharedRoot: "/other" });
-	expect(await edited.save()).toBe("conflict");
-	expect(replace).not.toHaveBeenCalled();
-});
-
-test("answers reacquire the project lock and recheck all disputes after an external replacement", async () => {
-	let locked = false,
-		locks = 0;
-	const pair = { model: "demo/alpha", thinking: "low" };
-	const disk = { version: 1, roles: { architect: pair }, groups: {} };
-	const replace = vi.fn(async () => {
-		expect(locked).toBe(true);
-		pair.model = "demo/alpha";
-		return "changed" as const;
-	});
-	const api = createOperations(
-		"0.1.0",
-		verified,
-		ports(),
-		{
-			...sharedPorts,
-			async read(path) {
-				expect(locked).toBe(locks > 0);
-				return path === project.personalFile
-					? { raw: JSON.stringify(disk), document: structuredClone(disk) }
-					: null;
-			},
-			async lock(_, run) {
-				expect(locked).toBe(false);
-				locks++;
-				locked = true;
-				try {
-					return await run();
-				} finally {
-					locked = false;
-				}
-			},
-			replace,
-		},
-		async () => ["demo/beta"],
-	);
-	const card = await api.open?.(discovery, { role: "architect" });
-	if (!card || "kind" in card) throw Error();
-	const draft = await (
-		await card.edit({ field: "model", value: "demo/beta" })
-	).edit({ field: "thinking", value: "high" });
-	Object.assign(pair, { model: "pi", thinking: "off" });
-	const first = await draft.save();
-	expect(locked).toBe(false);
-	expect(first).toMatchObject({
-		field: "model",
-		saved: "pi",
-		draft: "demo/beta",
-	});
-	if (typeof first === "string" || !("resolve" in first)) throw Error();
-	const second = await first.resolve("draft");
-	expect(locked).toBe(false);
-	expect(second).toMatchObject({
-		field: "thinking",
-		saved: "off",
-		draft: "high",
+	expect(await edited.save()).toMatchObject({
+		kind: "denied",
+		reason: "Project root not verified",
 	});
 	expect(replace).not.toHaveBeenCalled();
-	if (typeof second === "string" || !("resolve" in second)) throw Error();
-	const again = await second.resolve("saved");
-	expect(again).toMatchObject({
-		field: "model",
-		saved: "demo/alpha",
-		draft: "demo/beta",
-	});
-	expect(replace).toHaveBeenCalledTimes(1);
-	expect(locked).toBe(false);
-	if (typeof again === "string" || !("resolve" in again)) throw Error();
-	expect(await again.resolve("saved")).toBe("saved");
-	expect(replace).toHaveBeenCalledTimes(1);
-	expect(locks).toBe(4);
 });
 
-test("language compares modes under a separate lock and rechecks both answers", async () => {
-	let raw: string | null = null,
-		locked = false;
-	const api = createOperations(
-		"1",
-		undefined,
-		undefined,
-		undefined,
-		undefined,
-		{
-			file: async () => "/profile/settings.json",
-			auto: () => "ru",
-			read: async () =>
-				raw === null ? null : { raw, document: JSON.parse(raw) },
-			async lock(_file, run) {
-				expect(locked).toBe(false);
-				locked = true;
-				try {
-					return await run();
-				} finally {
-					locked = false;
-				}
+test.each(["ru", "auto", "en"] as const)(
+	"language %s never accepts a changed revision including the original mode",
+	async (mode) => {
+		let raw: string | null = null;
+		const replace = vi.fn().mockResolvedValue("saved");
+		const api = createOperations(
+			"1",
+			verified,
+			ports(),
+			{
+				...sharedPorts,
+				lock: (_, run) => run(),
+				read: async () => null,
+				replace,
 			},
-			async replace(_file, previous, language) {
-				expect(locked).toBe(true);
-				expect(previous).toBe(raw);
-				raw = JSON.stringify({ version: 1, language });
-				return "saved";
+			async () => [],
+			{
+				file: async () => "/profile/settings.json",
+				auto: () => "ru",
+				read: async () =>
+					raw === null ? null : { raw, document: JSON.parse(raw) },
+				lock: (_, run) => run(),
+				replace,
 			},
-		},
-	);
-	for (const keep of ["draft", "saved"] as const) {
-		raw = null;
-		const a = await api.language?.(),
-			b = await api.language?.();
-		if (!a?.save || !b?.save) throw Error();
-		expect(a.mode).toBe("auto");
-		expect(await a.save("ru")).toMatchObject({ mode: "ru" });
-		expect(await b.save("ru")).toMatchObject({ mode: "ru" });
-		const question = await b.save("en");
-		if (typeof question === "string" || !("resolve" in question)) throw Error();
-		expect(question).toMatchObject({ saved: "ru", draft: "en" });
-		expect(locked).toBe(false);
-		raw = null;
-		const later = await question.resolve(keep);
-		if (typeof later === "string" || !("resolve" in later)) throw Error();
-		expect(later.saved).toBe("auto");
-		expect(await later.resolve(keep)).toMatchObject({
-			mode: keep === "draft" ? "en" : "auto",
-		});
-		expect(raw).toBe(keep === "draft" ? '{"version":1,"language":"en"}' : null);
-	}
-});
-
-test("a failed language replacement retains the last answered comparison point for retries", async () => {
-	let language = "auto";
-	const replace = vi
-		.fn()
-		.mockResolvedValueOnce("permission")
-		.mockRejectedValueOnce(Error());
-	const app = createOperations(
-		"1",
-		undefined,
-		undefined,
-		undefined,
-		undefined,
-		{
-			file: async () => "/profile/settings.json",
-			auto: () => "en",
-			read: async () => ({ raw: "saved", document: { version: 1, language } }),
-			lock: (_file, run) => run(),
-			replace,
-		},
-	);
-	const editor = await app.language?.();
-	if (!editor?.save) throw Error();
-	language = "ru";
-	const conflict = await editor.save("en");
-	if (typeof conflict === "string" || !("resolve" in conflict)) throw Error();
-	expect(await conflict.resolve("draft")).toBe("permission");
-	expect(await editor.save("en")).toBe("writeFailed");
-	language = "auto";
-	expect(await editor.save("en")).toMatchObject({ saved: "auto", draft: "en" });
-	language = "ru";
-	expect(await editor.save("en")).toMatchObject({ saved: "ru", draft: "en" });
-	expect(replace).toHaveBeenCalledTimes(2);
-});
-
+		);
+		const owner = await session(api);
+		const profile = await owner.language?.();
+		if (!profile?.save) throw Error();
+		raw = JSON.stringify({ version: 1, language: mode });
+		expect(await profile.save("en")).toBe("changed");
+		expect(await profile.save("auto")).toBe("changed");
+		expect(replace).not.toHaveBeenCalled();
+		owner.close();
+	},
+);
+test.each([
+	"auto",
+	"ru",
+	"en",
+	"other bytes",
+	"absent",
+	"invalid",
+	"retry",
+	"other choice",
+])(
+	"lost language acknowledgement verifies exact published bytes: %s",
+	async (outcome) => {
+		let raw: string | null = null;
+		let unreadable = false;
+		const api = createOperations(
+			"1",
+			verified,
+			ports(),
+			{
+				...sharedPorts,
+				lock: (_, run) => run(),
+				read: async () => null,
+				replace: async () => "saved",
+			},
+			async () => [],
+			{
+				file: async () => "/profile/settings.json",
+				auto: () => "ru",
+				read: async () =>
+					unreadable
+						? { error: "unreadable" }
+						: raw === null
+							? null
+							: raw === "{"
+								? { error: "invalidJson" }
+								: { raw, document: JSON.parse(raw) },
+				lock: (_, run) => run(),
+				replace: async (_, __, language, publication) => {
+					expect(publication?.begin()).toBe(true);
+					raw = JSON.stringify({ version: 1, language });
+					publication?.published(raw);
+					if (outcome === "other bytes") raw += " ";
+					else if (outcome === "absent") raw = null;
+					else if (outcome === "invalid") raw = "{";
+					else if (outcome === "retry" || outcome === "other choice")
+						unreadable = true;
+					else raw = JSON.stringify({ version: 1, language: outcome });
+					throw Error("lost");
+				},
+			},
+		);
+		const owner = await session(api);
+		const profile = await owner.language?.();
+		if (!profile?.save) throw Error();
+		const result = await profile.save("en");
+		if (unreadable) {
+			expect(result).toBe("writeFailed");
+			unreadable = false;
+			if (outcome === "other choice")
+				expect(await profile.save("ru")).toBe("changed");
+			expect(await profile.save("en")).toMatchObject({ mode: "en" });
+		} else if (outcome === "en") expect(result).toMatchObject({ mode: "en" });
+		else expect(result).toBe("changed");
+		owner.close();
+	},
+);
 test("shared review rechecks the approved impact by field, including equal-valued source changes", async () => {
 	const disk = {
 		version: 1,
@@ -1259,23 +1198,20 @@ test("shared review rechecks the approved impact by field, including equal-value
 		},
 		async () => ["demo/beta"],
 	);
-	const card = await api.open?.(discovery, { group: "strong" }, "project");
+	const card = await (await session(api)).open(
+		discovery,
+		{ group: "strong" },
+		"project",
+	);
 	if (!card || "kind" in card) throw Error();
 	const draft = await card.edit({ field: "model", value: "demo/beta" });
-	disk.groups.strong.model = "pi";
-	const options = { describeSharedChange: true, reviewShared: true };
-	const conflict = await draft.save(options);
-	if (typeof conflict === "string" || !("resolve" in conflict)) throw Error();
-	const preview = await conflict.resolve("draft");
-	expect(replace).not.toHaveBeenCalled();
-	if (typeof preview === "string" || !("edit" in preview)) throw Error();
-	expect(preview.members[0]?.current.model.source).toBe("group-pi");
+
 	personal = {
 		version: 1,
 		roles: {},
 		groups: { strong: { thinking: "high" } },
 	} as typeof disk;
-	const changed = await preview.save(options);
+	const changed = await draft.save();
 	if (typeof changed === "string" || !("edit" in changed)) throw Error();
 	expect(changed.members[0]?.proposed.thinking).toMatchObject({
 		scope: "personal",
@@ -1283,7 +1219,7 @@ test("shared review rechecks the approved impact by field, including equal-value
 	});
 	expect(replace).not.toHaveBeenCalled();
 	personal.roles = { review: { thinking: "high", model: "demo/alpha" } };
-	const memberOnly = await changed.save(options);
+	const memberOnly = await changed.save();
 	if (typeof memberOnly === "string" || !("edit" in memberOnly)) throw Error();
 	expect(memberOnly.proposed).toEqual(changed.proposed);
 	expect(memberOnly.members[1]?.proposed.thinking).toMatchObject({
@@ -1292,12 +1228,9 @@ test("shared review rechecks the approved impact by field, including equal-value
 		value: "high",
 	});
 	expect(replace).not.toHaveBeenCalled();
-	expect(await memberOnly.save(options)).toBe("permission");
-	disk.groups.strong.model = "demo/alpha";
-	expect(await changed.save(options)).toMatchObject({
-		field: "model",
-		saved: "demo/alpha",
-	});
+	expect(await memberOnly.save()).toBe("permission");
+	disk.groups.strong.model = "pi";
+	expect(await changed.save()).toBe("changed");
 	expect(replace).toHaveBeenCalledTimes(1);
 });
 test("menu refuses a personal model forbidden under a session override without changing other callers", async () => {
@@ -1319,7 +1252,7 @@ test("menu refuses a personal model forbidden under a session override without c
 		},
 		async () => ["blocked/m"],
 	);
-	const card = await api.open?.(
+	const card = await (await session(api)).open(
 		{ ...discovery, assignments: { session: { roles: { architect: pair } } } },
 		{ role: "architect" },
 		"personal",
@@ -1330,7 +1263,7 @@ test("menu refuses a personal model forbidden under a session override without c
 	expect(draft.assignmentIssue?.reason).toMatch(/Provider/);
 	expect(draft.canSave).toBe(false);
 	expect(replace).not.toHaveBeenCalled();
-	const other = await api.open?.(
+	const other = await (await session(api)).open(
 		{ ...discovery, assignments: { session: { roles: { architect: pair } } } },
 		{ role: "architect" },
 	);
@@ -1374,20 +1307,18 @@ test("shared review does not recreate a removed file or accept a changed masked 
 		},
 		async () => ["demo/beta"],
 	);
-	const card = await api.open?.(
+	const card = await (await session(api)).open(
 		{ ...discovery, assignments: {} },
 		{ group: "strong" },
 		"project",
 	);
 	if (!card || "kind" in card) throw Error();
-	const options = { describeSharedChange: true, reviewShared: true };
+
 	const draft = await card.edit({ field: "model", value: "demo/beta" });
 	disk.roles.review = { ...pair, thinking: "off" };
-	expect(await draft.save(options)).toMatchObject({
-		members: [{}, { projectOverride: { before: { thinking: "off" } } }],
-	});
+	expect(await draft.save()).toBe("changed");
 	disk = null;
-	expect(await (await card.edit({})).save(options)).not.toBe("saved");
+	expect(await (await card.edit({})).save()).not.toBe("saved");
 	expect(replace).not.toHaveBeenCalled();
 });
 test("shared review keeps transient member failures retryable", async () => {
@@ -1408,21 +1339,25 @@ test("shared review keeps transient member failures retryable", async () => {
 		},
 		async () => ["demo/beta"],
 	);
-	const card = await api.open?.(discovery, { group: "strong" }, "project");
+	const card = await (await session(api)).open(
+		discovery,
+		{ group: "strong" },
+		"project",
+	);
 	if (!card || "kind" in card) throw Error();
 	const draft = await card.edit({ field: "model", value: "demo/beta" });
-	const options = { describeSharedChange: true, reviewShared: true };
+
 	fail = true;
-	expect(await draft.save(options)).toMatchObject({
+	expect(await draft.save()).toMatchObject({
 		kind: "denied",
 		role: "review",
 	});
 	expect(replace).not.toHaveBeenCalled();
 	fail = false;
-	expect(await draft.save(options)).toBe("saved");
+	expect(await draft.save()).toBe("saved");
 });
 
-test("cancelling the second nested conflict retains both resets; undo only rebases that member", async () => {
+test("stale group refresh retains both resets, undo never rebases either member", async () => {
 	const actors = ["constructor", "__proto__"];
 	const catalog = Object.fromEntries(actors.map((id) => [id, "strong"]));
 	let roles = Object.fromEntries(
@@ -1447,7 +1382,7 @@ test("cancelling the second nested conflict retains both resets; undo only rebas
 		},
 		async () => ["demo/beta"],
 	);
-	const start = await api.open?.(
+	const start = await (await session(api)).open(
 		{ ...discovery, catalog },
 		{ group: "strong" },
 	);
@@ -1456,35 +1391,17 @@ test("cancelling the second nested conflict retains both resets; undo only rebas
 	const both = await one.edit({ member: actors[1] as string });
 	const draft = await both.edit({ field: "thinking", value: "off" });
 	roles = Object.fromEntries(actors.map((id) => [id, { model: "demo/beta" }]));
-	const first = await draft.save({
-		describeSharedChange: true,
-		previewOnly: true,
-	});
-	if (typeof first === "string" || !("resolve" in first)) throw Error();
-	const second = await first.resolve("saved");
-	if (typeof second === "string" || !("resolve" in second) || !second.refreshed)
-		throw Error();
-	expect(second.refreshed.members.map((m) => m.assignment)).toEqual([{}, {}]);
-	const undo = await second.refreshed.edit({ member: first.name, undo: true });
-	roles = Object.fromEntries([
-		[first.name, { model: "demo/alpha" }],
-		[second.name, { model: "demo/beta" }],
+	expect(await draft.save({ previewOnly: true })).toBe("changed");
+	expect(draft.members.map((m) => m.assignment)).toEqual([{}, {}]);
+	const undo = await draft.edit({ member: "constructor", undo: true });
+	expect(undo.members.map((m) => m.assignment)).toEqual([
+		{ model: "demo/alpha" },
+		{},
 	]);
-	const again = await undo.save();
-	expect(again).toMatchObject({
-		name: second.name,
-		field: "model",
-		saved: "demo/beta",
-	});
+	expect(await undo.save()).toBe("changed");
 	expect(replace).not.toHaveBeenCalled();
-	if (typeof again === "string" || !("resolve" in again)) throw Error();
-	expect(await again.resolve("draft")).toBe("saved");
-	expect(replace.mock.calls[0]?.[2].roles).toEqual({
-		[first.name]: { model: "demo/alpha" },
-	});
 });
-
-test("cancelled refresh compares an explicit new choice to the refreshed value and retries transient failures", async () => {
+test("clean parent refresh retries temporary failures; dirty parent never rebases", async () => {
 	let model = "demo/alpha",
 		failed = false;
 	const replace = vi.fn().mockResolvedValue("saved");
@@ -1513,10 +1430,10 @@ test("cancelled refresh compares an explicit new choice to the refreshed value a
 		},
 		async () => ["demo/alpha", "demo/beta"],
 	);
-	const start = await api.open?.(discovery, { group: "strong" });
+	const start = await (await session(api)).open(discovery, { group: "strong" });
 	if (!start || "kind" in start) throw Error();
 	const draft = await start.edit({ field: "model", value: "demo/beta" });
-	const options = { describeSharedChange: true, previewOnly: true };
+	const options = { previewOnly: true };
 	failed = true;
 	expect(await draft.save(options)).toMatchObject({
 		kind: "denied",
@@ -1524,21 +1441,105 @@ test("cancelled refresh compares an explicit new choice to the refreshed value a
 	});
 	failed = false;
 	model = "pi";
-	const question = await draft.save(options);
-	if (
-		typeof question === "string" ||
-		!("resolve" in question) ||
-		!question.refreshed
-	)
-		throw Error();
-	expect(await question.refreshed.save()).toMatchObject({
-		saved: model,
-		draft: "demo/beta",
+	expect(await draft.save(options)).toBe("changed");
+	failed = true;
+	expect(await start.save(options)).toMatchObject({
+		kind: "denied",
+		role: "review",
 	});
-	const explicit = await question.refreshed.edit({
+	failed = false;
+	const refreshed = await start.save(options);
+	if (typeof refreshed === "string" || !("edit" in refreshed)) throw Error();
+	expect(refreshed.assignment.model).toBe("pi");
+	const explicit = await refreshed.edit({
 		field: "model",
 		value: "demo/alpha",
 	});
 	expect(await explicit.save()).toBe("saved");
 	expect(replace.mock.calls[0]?.[2].groups.strong.model).toBe("demo/alpha");
+});
+async function session(
+	api: ReturnType<typeof createOperations>,
+	signal?: AbortSignal,
+) {
+	const value = await api.begin?.(discovery, signal);
+	if (!value || "kind" in value) throw Error("No session");
+	return value;
+}
+test("no editing without an active application session, even after a late grant", async () => {
+	const release = vi.fn();
+	const grant = Promise.withResolvers<() => void>();
+	const entered = Promise.withResolvers<void>();
+	const replace = vi.fn().mockResolvedValue("saved");
+	const api = createOperations(
+		"1",
+		verified,
+		ports(),
+		{
+			...sharedPorts,
+			read: async () => null,
+			lock: (_, run) => run(),
+			replace,
+			acquireEditor: async () => {
+				entered.resolve();
+				return grant.promise;
+			},
+		},
+		async () => [],
+	);
+	expect(api).not.toHaveProperty("open");
+	const controller = new AbortController();
+	const loading = api.begin?.(discovery, controller.signal);
+	await entered.promise;
+	controller.abort();
+	grant.resolve(release);
+	await loading;
+	expect(release).toHaveBeenCalledOnce();
+	const owner = await session(api);
+	const card = await owner.open(discovery, { role: "architect" });
+	if ("kind" in card) throw Error();
+	const draft = await card.edit({ field: "model", value: "demo/beta" });
+	owner.close();
+	owner.close();
+	expect(release).toHaveBeenCalledTimes(2);
+	expect(await draft.save()).not.toBe("saved");
+	expect(replace).not.toHaveBeenCalled();
+	expect(await owner.open(discovery, { role: "architect" })).toMatchObject({
+		kind: "denied",
+	});
+});
+
+test("menu reads, first card and retry stay bound to the profile acquired before loading", async () => {
+	const source = ports();
+	const read = vi.fn(async () => null);
+	const replace = vi.fn().mockResolvedValue("saved");
+	const api = createOperations(
+		"1",
+		verified,
+		source,
+		{ ...sharedPorts, lock: (_, run) => run(), read, replace },
+		async () => [],
+	);
+	const owner = await session(api);
+	try {
+		source.findProject.mockResolvedValue({
+			...project,
+			personalFile: "/other/project.json",
+		});
+		expect(await owner.list(discovery)).toMatchObject({
+			kind: "denied",
+			reason: "Project root not verified",
+		});
+		expect(
+			(await owner.selected({ ...discovery, role: "architect" })).response.kind,
+		).toBe("denied");
+		expect(await owner.open(discovery, { role: "architect" })).toMatchObject({
+			kind: "denied",
+			reason: "Project root not verified",
+		});
+		expect(read).not.toHaveBeenCalled();
+		expect(replace).not.toHaveBeenCalled();
+	} finally {
+		owner.close();
+	}
 });

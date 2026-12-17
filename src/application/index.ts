@@ -4,15 +4,12 @@ import {
 	assess,
 	buildCatalog,
 	type CatalogEntry,
+	changedAssignments,
 	differences,
 	type Field,
-	type FieldConflict,
 	type Layer,
 	modelRestriction,
-	type Resolution,
 	type Rules,
-	reconcile,
-	reconcileValue,
 	type Selection,
 	select,
 } from "../domain/index.js";
@@ -115,37 +112,45 @@ export type List = Version & {
 	conflicts: string[];
 };
 type OpenResult = Editor | (Denied & { affected?: string[] });
-type SaveOutcome = SaveStatus | Editor | Denied;
-type CommitResult = SaveOutcome | (FieldConflict & { refreshed?: Editor });
-export type Conflict = FieldConflict & {
-	refreshed?: Editor;
-	resolve: (keep: Resolution["keep"]) => Promise<SaveResult>;
-};
-type SaveResult = SaveOutcome | Conflict;
+type SaveResult = SaveStatus | Editor | Denied;
 type LayerError = "changed" | "invalidJson" | "unreadable" | "version" | "type";
 type PersonalError = (typeof personalErrors)[LayerError];
 type Read =
 	| { raw: string; document: unknown }
 	| { error: "changed" | "invalidJson" | "unreadable"; line?: number }
 	| null;
+type LockError = "unsafeLocation" | "locked" | "permission";
+export type Publication = {
+	active: () => boolean;
+	begin: () => boolean;
+	published: (raw: string) => void;
+};
 export type Storage = {
+	acquireEditor: (
+		project: Project,
+	) => Promise<(() => void) | LockError | "editorBusy">;
 	sharedFile: (project: Project) => string;
 	read: (file: string) => Promise<Read>;
 	remember: (
 		project: Project,
 		raw: string,
+		active?: () => boolean,
 	) => Promise<boolean | "changed" | "unreadable">;
 	lock: <T>(
 		project: Project,
 		run: () => Promise<T>,
-	) => Promise<T | "unsafeLocation" | "locked" | "permission">;
+		active?: () => boolean,
+	) => Promise<T | LockError>;
 	replace: (
 		project: Project,
 		previous: string | null,
 		next: Required<Layer>,
 		scope?: EditScope,
+		publication?: Publication,
 	) => Promise<
 		| "saved"
+		| "unstable"
+		| "writeFailed"
 		| "changed"
 		| "permission"
 		| "backupFailed"
@@ -160,12 +165,10 @@ type Edit = { undo?: boolean; member?: string; field?: Field; value?: string };
 type SaveStatus =
 	| Awaited<ReturnType<Storage["replace"]>>
 	| "conflict"
-	| "writeFailed"
 	| "locked"
+	| "unstablePersonal"
 	| PersonalError;
 type Review = {
-	describeSharedChange: boolean;
-	reviewShared?: boolean;
 	previewOnly?: boolean;
 };
 type Assignment = Partial<Record<Field, string>>;
@@ -224,49 +227,54 @@ type Selected = {
 export type Language = "en" | "ru";
 export type LanguageMode = "auto" | Language;
 export type LanguageStorage = {
-	file: () => Promise<string>;
+	file: (project?: Project) => Promise<string>;
 	auto: () => Language;
 	read: Storage["read"];
 	lock: <T>(
 		file: string,
 		run: () => Promise<T>,
-	) => Promise<T | "unsafeLocation" | "locked" | "permission">;
+		active?: () => boolean,
+	) => Promise<T | LockError>;
 	replace: (
 		file: string,
 		previous: string | null,
 		language: LanguageMode,
+		publication?: Publication,
 	) => ReturnType<Storage["replace"]>;
 };
-export type LanguageConflict = {
-	saved: LanguageMode;
-	draft: LanguageMode;
-	resolve: (keep: Resolution["keep"]) => Promise<LanguageResult>;
-};
+
 export type LanguageEditor = {
 	mode: LanguageMode;
 	auto: Language;
 	save: (mode: LanguageMode) => Promise<LanguageResult>;
-	discardAnswer: () => void;
 };
 type LanguageResult =
 	| LanguageEditor
-	| LanguageConflict
 	| Exclude<Awaited<ReturnType<LanguageStorage["replace"]>>, "saved">
 	| "languageRead"
-	| "locked"
-	| "writeFailed";
+	| "locked";
 export type LanguageState =
 	LanguageEditor | { mode: "auto"; auto: Language; save?: never };
-export type Operations = {
+type MenuReader = {
+	list: (input: unknown) => Promise<List | Denied>;
+	selected: (input: unknown) => Promise<Selected>;
+};
+export type EditorSession = MenuReader & {
+	close: () => void;
 	language?: () => Promise<LanguageState>;
-	open?: (
+	open: (
 		input: ListInput,
 		subject: Subject,
 		scope?: EditScope,
 		menu?: boolean,
 	) => Promise<OpenResult>;
-	list: (input: unknown) => Promise<List | Denied>;
-	selected: (input: unknown) => Promise<Selected>;
+};
+export type Operations = MenuReader & {
+	begin?: (
+		input: ListInput,
+		signal?: AbortSignal,
+	) => Promise<EditorSession | Denied>;
+	locale?: () => Promise<Language>;
 	preview: (input: unknown) => Promise<Preview | Denied>;
 	resolveLaunch: (input: unknown) => Promise<Launch>;
 };
@@ -369,6 +377,10 @@ export const rulePath = ".pi/agent-models.rules.json";
 const restoreModel =
 	"Restore access and retry or explicitly choose another model.";
 export const errors = {
+	editorBusy: ["Project editor busy", "Close it in the other session."],
+	unsafeLocation: ["Unsafe lock location", "Keep locks outside Git."],
+	locked: ["Cannot lock project", "Retry."],
+	permission: ["Cannot access lock", "Check permissions."],
 	sharedChanged: ["Project settings changed during read", "Retry: "],
 	unreadableShared: ["Cannot read project settings", "Check file access: "],
 	invalidShared: ["Invalid project settings JSON", "Repair JSON: "],
@@ -544,77 +556,151 @@ function sourceError(snapshot: Snapshot) {
 	const notice = snapshot.fileNotice;
 	return notice?.code === "copyFailed" ? undefined : notice;
 }
-async function languageEditor(store: LanguageStorage): Promise<LanguageState> {
-	const auto = store.auto();
-	async function read(
-		file: string,
-	): Promise<{ mode: LanguageMode; raw: string | null } | null> {
-		const data = await store.read(file);
-		if (data === null) return { mode: "auto", raw: null };
-		if ("error" in data) return null;
-		const doc = data.document;
-		if (
-			!record(doc) ||
-			!only(doc, ["version", "language"]) ||
-			doc.version !== 1
-		)
-			return null;
-		const mode = doc.language;
-		if (mode !== "auto" && mode !== "ru" && mode !== "en") return null;
-		return { mode, raw: data.raw };
+function projectRequest(data: ListInput): ProjectRequest {
+	const { cwd, catalog } = data;
+	return "projectRoot" in data && data.projectRoot && data.catalogDir
+		? { cwd, projectRoot: data.projectRoot, catalogDir: data.catalogDir }
+		: catalog
+			? { cwd, suppliedCatalog: true }
+			: { cwd };
+}
+function sameProject(a: Project, b: Project) {
+	return (
+		a.project === b.project &&
+		a.personalFile === b.personalFile &&
+		a.sharedRoot === b.sharedRoot &&
+		a.taskRoot === b.taskRoot
+	);
+}
+function ownership(
+	project: Project,
+	release: () => void,
+	signal?: AbortSignal,
+) {
+	let closed = false,
+		publishing = 0;
+	function close() {
+		if (closed) return;
+		closed = true;
+		signal?.removeEventListener("abort", close);
+		if (!publishing) release();
 	}
+	if (signal?.aborted) close();
+	else signal?.addEventListener("abort", close, { once: true });
+	const active = () => !closed;
+	// A rename already handed to the OS must finish before admitting a new owner.
+	async function publish(
+		run: (publication: Publication) => ReturnType<Storage["replace"]>,
+		published: Publication["published"],
+	) {
+		if (closed) return "writeFailed" as const;
+		let started = false;
+		try {
+			return await run({
+				active,
+				published,
+				begin() {
+					if (closed || started) return false;
+					started = true;
+					publishing++;
+					return true;
+				},
+			});
+		} finally {
+			if (started && --publishing === 0 && closed) release();
+		}
+	}
+	return { project, active, close, publish };
+}
+type Ownership = ReturnType<typeof ownership>;
+// Only the post-rename signal establishes our own revision. Keep it through
+// temporary read failures so retry never repeats a published write.
+function receipt(owner: Ownership, read: () => Promise<Read>) {
+	let installed: string | undefined;
+	async function verify() {
+		if (installed === undefined) return "writeFailed" as const;
+		const data = await read().catch(() => ({
+			error: "unreadable" as const,
+		}));
+		if (data && "error" in data)
+			return data.error === "invalidJson"
+				? ("changed" as const)
+				: ("writeFailed" as const);
+		return data?.raw === installed ? ("saved" as const) : ("changed" as const);
+	}
+	return {
+		raw: () => installed,
+		pending: () => installed !== undefined,
+		verify,
+		write: (run: Parameters<Ownership["publish"]>[0]) =>
+			owner.publish(run, (raw) => {
+				installed = raw;
+			}),
+	};
+}
+function languageMode(data: Read): LanguageMode | null {
+	if (data === null) return "auto";
+	if ("error" in data) return null;
+	const doc = data.document;
+	if (!record(doc) || !only(doc, ["version", "language"]) || doc.version !== 1)
+		return null;
+	const mode = doc.language;
+	return mode === "auto" || mode === "ru" || mode === "en" ? mode : null;
+}
+async function languageEditor(
+	store: LanguageStorage,
+	owner: Ownership,
+): Promise<LanguageState> {
+	const auto = store.auto();
 	try {
-		const file = await store.file();
-		function editor(mode: LanguageMode): LanguageEditor {
-			let answer:
-				| { draft: LanguageMode; saved: LanguageMode; keep: Resolution["keep"] }
-				| undefined;
+		const file = await store.file(owner.project);
+		const initial = await store.read(file);
+		const mode = languageMode(initial);
+		function editor(mode: LanguageMode, raw: string | null): LanguageEditor {
+			const proof = receipt(owner, () => store.read(file));
+			let publishedMode: LanguageMode | undefined;
+			async function confirmed(draft: LanguageMode): Promise<LanguageResult> {
+				const result = await proof.verify();
+				if (result !== "saved") return result;
+				if (draft !== publishedMode) return "changed";
+				return editor(draft, proof.raw() ?? null);
+			}
 			async function save(draft: LanguageMode): Promise<LanguageResult> {
+				if (!owner.active()) return "writeFailed";
+				const matches = async () =>
+					(await store.file(owner.project).catch(() => null)) === file;
 				try {
-					if ((await store.file()) !== file) return "unsafeLocation";
-					return await store.lock<LanguageResult>(file, async () => {
-						if ((await store.file()) !== file) return "unsafeLocation";
-						const latest = await read(file);
-						if (!latest) return "languageRead";
-						const saved = latest.mode;
-						const choice = reconcileValue(
-							mode,
-							saved,
-							draft,
-							answer?.draft === draft ? answer : undefined,
-						);
-						if (choice === "conflict") {
-							answer = undefined;
-							return {
-								saved,
-								draft,
-								resolve: (keep) => {
-									answer = { draft, saved, keep };
-									return save(draft);
-								},
-							};
-						}
-						if (choice === "saved") return editor(saved);
-						const outcome = await store.replace(file, latest.raw, draft);
-						return outcome === "saved" ? editor(draft) : outcome;
-					});
+					if (!(await matches())) return "unsafeLocation";
+					return await store.lock<LanguageResult>(
+						file,
+						async () => {
+							if (!owner.active()) return "writeFailed";
+							if (!(await matches())) return "unsafeLocation";
+							if (proof.pending()) return confirmed(draft);
+							const latest = await store.read(file);
+							if (latest && "error" in latest)
+								return latest.error === "changed" ? "unstable" : "languageRead";
+							if ((latest?.raw ?? null) !== raw) return "changed";
+							if (draft === mode) return editor(mode, raw);
+							publishedMode = draft;
+							const result = await proof.write((publication) =>
+								store.replace(file, raw, draft, publication),
+							);
+							if (result !== "saved") return result;
+							return editor(draft, proof.raw() ?? null);
+						},
+						owner.active,
+					);
 				} catch {
-					return "writeFailed";
+					return proof.pending() ? confirmed(draft) : "writeFailed";
 				}
 			}
-			return {
-				mode,
-				auto: store.auto(),
-				save,
-				discardAnswer() {
-					answer = undefined;
-				},
-			};
+			return { mode, auto, save };
 		}
-		const initial = await read(file);
-		if (initial) return editor(initial.mode);
+		if (mode && owner.active())
+			return editor(mode, initial && "raw" in initial ? initial.raw : null);
 	} catch {
-		/* Unverified profile: display Auto, but do not seed a write. */
+		/* Never seed an edit from an unverified profile. */
 	}
 	return { mode: "auto", auto };
 }
@@ -631,6 +717,7 @@ export function createOperations(
 		raw: unknown,
 		mode: M,
 		run: (snapshot: Snapshot, input: Request<M>) => Promise<T>,
+		owner?: Ownership,
 	): Promise<T | Denied> {
 		let data: unknown;
 		try {
@@ -651,13 +738,13 @@ export function createOperations(
 		let entries: CatalogEntry[] = [];
 		let malformed: string[] = [];
 		if (!ports) return deny("project");
-		const found = await ports.findProject(
-			"projectRoot" in data && data.projectRoot && data.catalogDir
-				? { cwd, projectRoot: data.projectRoot, catalogDir: data.catalogDir }
-				: catalog
-					? { cwd, suppliedCatalog: true }
-					: { cwd },
-		);
+		const found = await ports.findProject(projectRequest(data));
+		if (
+			owner &&
+			(!owner.active() ||
+				(!("error" in found) && !sameProject(found, owner.project)))
+		)
+			return deny("project");
 		let project: string;
 		if ("discovery" in data) {
 			if ("error" in found) return deny(found.error);
@@ -703,7 +790,7 @@ export function createOperations(
 			} else if (shared && "raw" in shared) {
 				previous.project = shared.raw;
 				const copy = await storage
-					.remember(location, shared.raw)
+					.remember(location, shared.raw, owner?.active)
 					.catch(() => "unreadable" as const);
 				if (typeof copy === "string") {
 					delete assignments.project;
@@ -802,7 +889,47 @@ export function createOperations(
 		if ("reason" in result) return result;
 		return { model: result.model, thinking: result.thinking };
 	}
-	async function selected(raw: unknown): Promise<Selected> {
+	function list(raw: unknown, owner?: Ownership) {
+		return prepare(
+			raw,
+			"list",
+			async (snapshot): Promise<List> => {
+				const { assignments, malformed, conflicts, members } = snapshot;
+				const grouped = Map.groupBy(members, ([, group]) => group);
+				const groups: Group[] = [];
+				for (const [name, entries] of grouped) {
+					const header =
+						name === null
+							? null
+							: await describe(snapshot, null, assignments, name);
+					const roles = await Promise.all(
+						entries.map(async ([role]) => {
+							const current = await describe(snapshot, role, assignments, name);
+							return {
+								role,
+								current,
+								differences: differences(current, header),
+							};
+						}),
+					);
+					groups.push({ name, header, roles });
+				}
+				groups.sort(
+					(a, b) => Number(a.name === null) - Number(b.name === null),
+				);
+				return {
+					...version,
+					kind: "list",
+					...(snapshot.fileNotice ? { fileNotice: snapshot.fileNotice } : {}),
+					groups,
+					malformed,
+					conflicts: [...conflicts],
+				};
+			},
+			owner,
+		);
+	}
+	async function selected(raw: unknown, owner?: Ownership): Promise<Selected> {
 		const result = await prepare(
 			raw,
 			"preview",
@@ -833,6 +960,7 @@ export function createOperations(
 					},
 				};
 			},
+			owner,
 		);
 		return "kind" in result ? { response: result, group: null } : result;
 	}
@@ -841,6 +969,7 @@ export function createOperations(
 		subject: Subject,
 		store: Storage,
 		choices: Models,
+		owner: Ownership,
 		scope: EditScope = "personal",
 		menu = false,
 	) {
@@ -851,7 +980,8 @@ export function createOperations(
 			[...s.members].filter(([id, group]) =>
 				role === null ? group === name : id === role,
 			);
-		return prepare(input, "list", async (initial): Promise<OpenResult> => {
+		return prepare(input, "list", initialize, owner);
+		async function initialize(initial: Snapshot): Promise<OpenResult> {
 			const membership = affected(initial);
 			const refuse = (issue: keyof typeof errors | FileNotice): Denied => ({
 				...version,
@@ -887,185 +1017,121 @@ export function createOperations(
 			}
 			type PendingSave = {
 				impact: string;
-				filePresent: boolean;
-				base: Layer;
 				draft: Layer;
-				importsProject: boolean;
-				retry: Resolution[];
+				previous: string | null;
+				changed: boolean;
+				proof: ReturnType<typeof receipt>;
 			};
 			async function save(
 				pending: PendingSave,
 				review: Review,
-				answers: Resolution[] = pending.retry,
-				answered = false,
 			): Promise<SaveResult> {
+				if (!owner.active()) return "writeFailed";
 				try {
-					const result = await store.lock(project, async () => {
-						for (let remaining = 3; remaining > 0; remaining--) {
-							const outcome = await commit(
-								pending,
-								remaining === 1 && review.describeSharedChange,
-								review,
-								answered,
-								answers,
-							);
-							if (outcome !== "changed") return outcome;
-						}
-						return "changed" as const;
-					});
-					if (typeof result === "string" || !("field" in result)) {
-						// An unanswered question can still be cancelled. Only retain
-						// completed decisions for a retry of this exact draft.
-						pending.retry = answers;
-						return result;
-					}
-					return {
-						...result,
-						resolve: (keep) =>
-							save(
-								pending,
-								review,
-								[
-									...answers,
-									{
-										kind: result.kind,
-										name: result.name,
-										field: result.field,
-										saved: result.saved,
-										draft: result.draft,
-										keep,
-									},
-								],
-								true,
-							),
-					};
+					return await store.lock<SaveResult>(
+						project,
+						async () => {
+							if (!owner.active()) return "writeFailed";
+							if (pending.proof.pending()) return pending.proof.verify();
+							for (let attempt = 1; ; attempt++) {
+								const result = await prepare(
+									input,
+									"list",
+									(fresh) => commit(fresh, pending, review),
+									owner,
+								);
+								if (
+									attempt === 3 ||
+									typeof result === "string" ||
+									!("reason" in result) ||
+									result.reason !== errors.sharedChanged[0]
+								)
+									return result;
+							}
+						},
+						owner.active,
+					);
 				} catch {
-					pending.retry = answers;
-					return "writeFailed";
+					return pending.proof.verify();
 				}
 			}
 			async function commit(
-				{
-					base,
-					draft,
-					importsProject,
-					impact: approved,
-					filePresent,
-				}: PendingSave,
-				describeSharedChange: boolean,
+				fresh: Snapshot,
+				pending: PendingSave,
 				review: Review,
-				answered: boolean,
-				answers: Resolution[],
-			) {
-				return prepare(input, "list", async (fresh): Promise<CommitResult> => {
-					if ("error" in fresh.verification)
-						return refuse(fresh.verification.error);
-					if (
-						fresh.location?.personalFile !== project.personalFile ||
-						fresh.location.sharedRoot !== project.sharedRoot ||
-						fresh.location.taskRoot !== project.taskRoot ||
-						affected(fresh).length !== membership.length ||
-						membership.some(([id, group]) => fresh.members.get(id) !== group)
-					)
-						return "conflict";
-					if (fresh.personalError) return fresh.personalError;
-					const issue = sourceError(fresh);
-					if (issue?.code === "sharedChanged")
-						return describeSharedChange ? refuse(issue) : "changed";
-					if (scope === "project" && issue) return refuse(issue);
-					const merged = reconcile(
-						base,
-						fresh.assignments[scope] ?? {},
-						draft,
-						answers,
+			): Promise<SaveResult> {
+				if ("error" in fresh.verification)
+					return refuse(fresh.verification.error);
+				if (
+					!fresh.location ||
+					affected(fresh).length !== membership.length ||
+					membership.some(([id, group]) => fresh.members.get(id) !== group)
+				)
+					return "conflict";
+				if (fresh.personalError)
+					return fresh.personalError === "changed"
+						? "unstablePersonal"
+						: fresh.personalError;
+				const issue = sourceError(fresh);
+				if (scope === "project" && issue) return refuse(issue);
+				const cleanRefresh = review.previewOnly && !pending.changed;
+				if (!cleanRefresh && fresh.previous[scope] !== pending.previous)
+					return "changed";
+				const draft = cleanRefresh
+					? (fresh.assignments[scope] ?? {})
+					: pending.draft;
+				if (!validLayer(draft)) return refuse(invalid);
+				const checked = await forecast(fresh, draft);
+				const transient = [
+					"failed",
+					"untrusted",
+					"unverified",
+					"offline",
+					"unavailable",
+					"invalidRules",
+					"unreadableRules",
+				] as const;
+				let retry: Denied | undefined;
+				for (const row of [
+					{ role, proposed: checked.proposed },
+					...checked.members,
+				]) {
+					if (!row.proposed.reason) continue;
+					if (issue && row.proposed.reason === errors[issue.code][0])
+						return refuse(issue);
+					const code = transient.find(
+						(code) => errors[code][0] === row.proposed.reason,
 					);
-					if ("field" in merged) {
-						if (!review.previewOnly) return merged;
-						// A nested write is already durable. Esc cancels the entire series of
-						// answers, not the write. Only disputed fields keep their old ancestor.
-						const saved = fresh.assignments[scope] ?? {};
-						const comparison = structuredClone(saved);
-						const unresolved: Resolution[] = [];
-						for (;;) {
-							const full = reconcile(base, saved, draft, unresolved);
-							if (!("field" in full))
-								return {
-									...merged,
-									refreshed: await forecast(fresh, full, comparison),
-								};
-							const { kind, name, field } = full;
-							setAncestor(
-								comparison,
-								kind,
-								name,
-								field,
-								base[kind]?.[name]?.[field],
-							);
-							unresolved.push({ ...full, keep: "draft" });
-						}
-					}
-					if (!validLayer(merged)) return refuse(invalid);
-					const checked = await forecast(fresh, merged);
-					const transient = [
-						"failed",
-						"untrusted",
-						"unverified",
-						"offline",
-						"unavailable",
-						"invalidRules",
-						"unreadableRules",
-					] as const;
-					let retry: Denied | undefined;
-					for (const row of [
-						{ role, proposed: checked.proposed },
-						...checked.members,
-					]) {
-						if (!row.proposed.reason) continue;
-						if (issue && row.proposed.reason === errors[issue.code][0])
-							return refuse(issue);
-						const code = transient.find(
-							(code) => errors[code][0] === row.proposed.reason,
-						);
-						if (!code) return checked;
-						retry ??= { ...refuse(code), ...row.proposed, role: row.role };
-					}
-					if (retry) return retry;
-					if (checked.assignmentIssue || review.previewOnly) return checked;
-					if (
-						scope === "project" &&
-						review.reviewShared &&
-						(answered ||
-							(filePresent && fresh.previous[scope] === null) ||
-							(approved !== impact(checked) &&
-								(checked.changed || fresh.previous[scope] === null)))
-					)
-						return checked;
-					// Neither a lost acknowledgement nor keeping a removal needs a write.
-					if (
-						!checked.changed &&
-						(fresh.previous[scope] !== null || answers.length > 0)
-					)
-						return "saved";
-					if (checked.importsProject && !importsProject) return checked;
-					return store.replace(project, fresh.previous[scope], merged, scope);
-				});
-			}
-			function setAncestor(
-				layer: Layer,
-				kind: keyof Layer,
-				id: string,
-				field: Field,
-				value?: string,
-			) {
-				const pair = { ...layer[kind]?.[id] };
-				if (value === undefined) delete pair[field];
-				else pair[field] = value;
-				layer[kind] = { ...layer[kind], [id]: pair };
+					if (!code) return checked;
+					retry ??= {
+						...refuse(code),
+						...row.proposed,
+						role: row.role,
+					};
+				}
+				if (retry) return retry;
+				if (
+					checked.assignmentIssue ||
+					review.previewOnly ||
+					pending.impact !== impact(checked)
+				)
+					return checked;
+				return pending.proof.write((publication) =>
+					store.replace(
+						project,
+						pending.previous,
+						{
+							roles: draft.roles ?? {},
+							groups: draft.groups ?? {},
+						},
+						scope,
+						publication,
+					),
+				);
 			}
 			async function forecast(
 				snapshot: Snapshot,
 				draft: Layer,
-				comparison: Layer = snapshot.assignments[scope] ?? {},
 				selecting = false,
 			): Promise<Editor> {
 				const base = snapshot.assignments[scope] ?? {};
@@ -1134,31 +1200,29 @@ export function createOperations(
 					!proposed.reason &&
 					members.every((m) => !m.proposed.reason) &&
 					validLayer(draft);
-				const changed =
-					JSON.stringify(reconcile(base, base, draft)) !==
-					JSON.stringify(reconcile(base, base, base));
+				const changed = changedAssignments(base, draft);
+				const destination =
+					scope === "project"
+						? store.sharedFile(project)
+						: project.personalFile;
 				const pending: PendingSave = {
 					impact: "",
-					filePresent: snapshot.previous[scope] !== null,
-					base: comparison,
 					draft,
-					retry: [],
-					importsProject:
-						scope === "project" &&
-						snapshot.previous.project === null &&
-						Object.values(base).some((map) => Object.keys(map).length > 0),
+					previous: snapshot.previous[scope],
+					changed,
+					proof: receipt(owner, () => store.read(destination)),
 				};
 				const card: Editor = {
 					name,
 					scope,
 					before: { ...base[kind]?.[name] },
 					changed,
-					destination:
-						scope === "project"
-							? store.sharedFile(project)
-							: project.personalFile,
+					destination,
 					assignment,
-					importsProject: pending.importsProject,
+					importsProject:
+						scope === "project" &&
+						snapshot.previous.project === null &&
+						Object.values(base).some((map) => Object.keys(map).length > 0),
 					...(restriction ? { assignmentIssue: diagnostic(restriction) } : {}),
 					...(snapshot.fileNotice ? { fileNotice: snapshot.fileNotice } : {}),
 					group,
@@ -1183,42 +1247,76 @@ export function createOperations(
 						}
 						const map = { ...draft[kind], [id]: pair };
 						if (!field || !Object.keys(pair).length) delete map[id];
-						const ancestor = structuredClone(comparison);
-						for (const key of ["model", "thinking"] as const) {
-							if (!field || field === key)
-								setAncestor(ancestor, kind, id, key, base[kind]?.[id]?.[key]);
-						}
+
 						if (undo && Object.hasOwn(base[kind] ?? {}, id))
 							map[id] = { ...base[kind]?.[id] };
 						return forecast(
 							snapshot,
 							{ ...draft, [kind]: map },
-							ancestor,
 							field === "model",
 						);
 					},
 					async save(options) {
 						if (!options?.previewOnly && (!valid || !changed)) return "changed";
-						return save(pending, options ?? { describeSharedChange: false });
+						return save(pending, options ?? {});
 					},
 				};
 				pending.impact = impact(card);
 				return card;
 			}
 			return forecast(initial, initial.assignments[scope] ?? {});
-		});
+		}
 	}
 	return {
-		...(languages ? { language: () => languageEditor(languages) } : {}),
+		...(languages
+			? {
+					async locale() {
+						try {
+							const mode = languageMode(
+								await languages.read(await languages.file()),
+							);
+							if (mode && mode !== "auto") return mode;
+						} catch {
+							/* Unverified profile: display Auto. */
+						}
+						return languages.auto();
+					},
+				}
+			: {}),
 		selected,
 		...(storage && models
 			? {
-					open: (
+					async begin(
 						raw: ListInput,
-						subject: Subject,
-						scope?: EditScope,
-						menu?: boolean,
-					) => open(raw, subject, storage, models, scope, menu),
+						signal?: AbortSignal,
+					): Promise<EditorSession | Denied> {
+						const deny = (reason: keyof typeof errors): Denied => ({
+							...version,
+							kind: "denied",
+							role: null,
+							...select({}, null, null),
+							...diagnostic(reason),
+						});
+						if (!valid(raw, "list")) return deny("invalid");
+						if (!ports) return deny("project");
+						const location = await ports.findProject(projectRequest(raw));
+						if ("error" in location) return deny(location.error);
+						if (signal?.aborted) return deny("locked");
+						const release = await storage.acquireEditor(location);
+						if (typeof release === "string") return deny(release);
+						const owner = ownership(location, release, signal);
+						if (!owner.active()) return deny("locked");
+						return {
+							close: owner.close,
+							list: (raw) => list(raw, owner),
+							selected: (raw) => selected(raw, owner),
+							open: (input, subject, scope, menu) =>
+								open(input, subject, storage, models, owner, scope, menu),
+							...(languages
+								? { language: () => languageEditor(languages, owner) }
+								: {}),
+						};
+					},
 				}
 			: {}),
 		async preview(raw) {
@@ -1241,40 +1339,6 @@ export function createOperations(
 				},
 			);
 		},
-		list(raw) {
-			return prepare(raw, "list", async (snapshot): Promise<List> => {
-				const { assignments, malformed, conflicts, members } = snapshot;
-				const grouped = Map.groupBy(members, ([, group]) => group);
-				const groups: Group[] = [];
-				for (const [name, entries] of grouped) {
-					const header =
-						name === null
-							? null
-							: await describe(snapshot, null, assignments, name);
-					const roles = await Promise.all(
-						entries.map(async ([role]) => {
-							const current = await describe(snapshot, role, assignments, name);
-							return {
-								role,
-								current,
-								differences: differences(current, header),
-							};
-						}),
-					);
-					groups.push({ name, header, roles });
-				}
-				groups.sort(
-					(a, b) => Number(a.name === null) - Number(b.name === null),
-				);
-				return {
-					...version,
-					kind: "list",
-					...(snapshot.fileNotice ? { fileNotice: snapshot.fileNotice } : {}),
-					groups,
-					malformed,
-					conflicts: [...conflicts],
-				};
-			});
-		},
+		list,
 	};
 }

@@ -168,8 +168,9 @@ never saves the assignment draft. Tab leaves a model or Thinking picker alone.
 - The profile file is `agent-models/settings.json` under Pi's `getAgentDir()`
   outside Git, e.g. `{"version":1,"language":"auto"}` (`auto`, `en` or `ru`).
   No migration is needed. A missing file means Auto. Repair an invalid file
-  before retrying. Concurrent edits compare **modes**, not detected languages.
-  If they differ, choose which to keep or press Esc to return to the draft.
+  before retrying. If another project changes this file, the menu
+  keeps your selection but refuses to overwrite the file, even for the same
+  mode. Reopen the menu to read the new settings before choosing again.
   Replacements keep the previous valid version in `settings.json.bak`.
   Older builds ignore the language file; rolling back need not touch assignments.
 
@@ -196,7 +197,9 @@ sources below the selected record; wide lists put sources under the values.
 - **Reset and Pi defaults** lets you remove overrides or **Follow Pi** (omit
   the flag). **Reset both** (`r`) removes both. In a group use ←/→ on a member
   to choose the field to edit separately. A saved member change survives
-  cancellation of the group draft. **Reset a member** (`u`) previews removal
+  cancellation of the group draft. If both changes are needed in the same
+  scope, save the group first. Saving the member first makes the unsaved
+  group draft stale. **Reset a member** (`u`) previews removal
   in the selected scope; Enter applies it to the group draft. Repeat to undo.
 - Compare **Current** and **After saving**. Select **Save changes** (`s` focuses
   it) and press Enter on the visible summary. For example, change Thinking from
@@ -206,15 +209,19 @@ sources below the selected record; wide lists put sources under the values.
   warning and both choices to be visible. It does not write assignments.
   Reading a valid shared file refreshes its private copy (see below).
 
-In both **My settings** and **Project settings**, saves briefly wait for
-other editors in the same project, including linked worktrees. Independent
-changes and identical choices merge automatically. If two edits disagree
-on one field, compare **Already saved** and **My draft**. Removing an
-override is different from following Pi. Use ↑/↓ and Enter to keep a value
-and retry the save, or Esc to keep editing the entire draft without writing.
-For a shared edit, check the recalculated summary and confirm again.
-The question holds no lock. The editor rereads both files, asks again if
-there is a new conflict and checks compatibility before writing.
+Only one editor can be open per project, including linked worktrees and
+subdirectories. A member card uses the same editor. If the editor is busy,
+close it in the other session and press Enter to retry. Closing Pi also
+releases the editor. Other projects stay independent. Launches read saved
+settings, not the draft, and see a successful save without restarting Pi.
+
+For **My settings** and **Project settings**, a separate short write lock
+covers validation and replacement. If the target file has changed since the
+card opened, saving stops and the draft stays in the selected scope. Even
+unrelated changes and identical choices are not merged. Note the draft,
+discard it and reopen the card to review the current file before editing
+again. If only another source changes the forecast, review the new result
+and confirm again. Incompatible pairs cannot be saved.
 
 Both protocol inputs locate `agent-models/projects/<id>.json` under the Pi
 profile (`PI_CODING_AGENT_DIR`, normally `~/.pi/agent`) using `cwd`, not the
@@ -236,7 +243,8 @@ need this layer. There is no automatic recovery.
 Keep the profile and `~/.pi/agent-models-locks/` outside Git. Saves on a local
 filesystem recheck changes under a project lock, preserve the previous valid
 bytes in `<id>.json.bak` before replacement, and rename a complete file.
-If confirmation is lost, retry from the card to recheck disk first. To roll
+If a save reply is lost, the editor rechecks the published bytes. Retry
+from the card if the result could not be read. To roll
 back, stop all editors, keep the current file separately and restore the checked
 backup for the same project and profile. To return to input-only behavior, move
 the file aside instead; old input overrides will apply again.
