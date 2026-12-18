@@ -5,9 +5,16 @@ export default async function probe(pi) {
 	const { registerMenu, wire } = await import(entry.href);
 	const home = process.env.HOME;
 	registerMenu(pi, async (cwd, signal) => {
-		const { request, edit, longModel } = JSON.parse(
+		const { request, edit, longModel, holdRead } = JSON.parse(
 			readFileSync(`${home}/view.json`, "utf8"),
 		);
+		// Hold the initial read until Esc so even a fast disk cannot skip its frame.
+		if (holdRead)
+			return new Promise((_, reject) => {
+				signal.addEventListener("abort", () => reject(signal.reason), {
+					once: true,
+				});
+			});
 		const { fixtureFacts, fixtureModels, mockFacts } = await import(
 			"./facts.ts"
 		);
@@ -48,7 +55,14 @@ export default async function probe(pi) {
 			);
 		},
 	});
-	pi.on("session_start", () => {
+	pi.on("session_start", (_event, ctx) => {
+		// Ignored input need not repaint. Signal a completed event loop turn so a
+		// delayed standalone Escape cannot race the next PTY resize.
+		ctx.ui.onTerminalInput((data) => {
+			if (process.stdout.columns < 38 || process.stdout.rows < 16) {
+				setImmediate(() => writeFileSync(`${home}/paused-input`, data));
+			}
+		});
 		writeFileSync(`${home}/ready`, "1");
 	});
 }

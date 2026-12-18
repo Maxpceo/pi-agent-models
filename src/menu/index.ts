@@ -19,55 +19,126 @@ import en from "./en.js";
 import ru from "./ru.js";
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-// Pi is not a runtime dependency. Reserve two cells outside known narrow text.
-function cells(segment: string) {
+// Pi is type-only. Unicode East_Asian_Width W/F outside emoji presentation,
+// and the spacing marks that Pi counts as cells even within one grapheme.
+const wideBmp =
+	/[\u1100-\u115f\u2329-\u232a\u2630-\u2637\u268a-\u268f\u2e80-\u2e99\u2e9b-\u2ef3\u2f00-\u2fd5\u2ff0-\u303e\u3041-\u3096\u3099-\u30ff\u3105-\u312f\u3131-\u318e\u3190-\u31e5\u31ef-\u321e\u3220-\u3247\u3250-\ua48c\ua490-\ua4c6\ua960-\ua97c\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe52\ufe54-\ufe66\ufe68-\ufe6b\uff01-\uff60\uffe0-\uffe6]/u;
+const wideSupplement =
+	/[\u{16fe0}-\u{16fe4}\u{16ff0}-\u{16ff6}\u{17000}-\u{18cd5}\u{18cff}-\u{18d1e}\u{18d80}-\u{18df2}\u{1aff0}-\u{1aff3}\u{1aff5}-\u{1affb}\u{1affd}-\u{1affe}\u{1b000}-\u{1b122}\u{1b132}\u{1b150}-\u{1b152}\u{1b155}\u{1b164}-\u{1b167}\u{1b170}-\u{1b2fb}\u{1d300}-\u{1d356}\u{1d360}-\u{1d376}\u{1f200}\u{1f202}\u{1f210}-\u{1f219}\u{1f21b}-\u{1f22e}\u{1f230}-\u{1f231}\u{1f237}\u{1f23b}\u{1f240}-\u{1f248}\u{1f260}-\u{1f265}\u{20000}-\u{2fffd}\u{30000}-\u{3fffd}]/u;
+const spacingMark =
+	/[\p{Spacing_Mark}--[\u1734\u302e\u302f]]|[\u065f\u0f7f\u102b\u102c\u1031\u1033-\u1035\u1038\u103a-\u103e]/v;
+function listCells(segment: string) {
+	if (/^[ -~]$/.test(segment)) return 1;
+	// Pi recognizes emoji on the original cluster, before stripping a format prefix.
+	if (/^\p{RGI_Emoji}$/v.test(segment)) return 2;
+	const base = segment.replace(
+		/^[\p{Mark}\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\p{Cs}]+/u,
+		"",
+	);
+	if (!base) {
+		const points = [...segment];
+		return points.every((c) => spacingMark.test(c)) ? points.length : 0;
+	}
+	let width = 0,
+		afterMark = false;
+	for (const char of base) {
+		if (spacingMark.test(char)) width++;
+		else if (/\p{Mark}/u.test(char)) {
+			afterMark = true;
+			continue;
+		} else if (
+			/[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\p{Cs}]/u.test(char)
+		)
+			continue;
+		else if (!width || afterMark || /[\uff00-\uffef]/u.test(char)) {
+			if (!width && /\p{Regional_Indicator}/u.test(char)) return 2;
+			width +=
+				wideBmp.test(char) ||
+				wideSupplement.test(char) ||
+				/\p{Emoji_Presentation}/u.test(char)
+					? 2
+					: 1;
+		} else if (/[\u0e33\u0eb3]/u.test(char)) width++;
+		afterMark = false;
+	}
+	return width;
+}
+// Keep the editor's conservative wrapping: a lossy review must still refuse Save.
+const editorText = typography((segment) => {
 	if (
 		/^[ -~\u00a0-\u04ff›↑↓←→◆…▾▸▴✓⚙─—–−╭╮╰╯│▏⌕][\u0300-\u036f]*$/u.test(segment)
 	)
 		return 1;
 	return /^\p{RGI_Emoji}$/v.test(segment) ? 2 : 2 * [...segment].length;
+});
+const listText = typography(listCells);
+const { pad, ellipsize, wrapNotice } = editorText;
+// Catalog names and source strings have no length limit. Avoid the JS call
+// argument limit when collecting their wrapped lines.
+function appendLines(target: string[], rows: string[]) {
+	for (const row of rows) target.push(row);
 }
-function measure(text: string) {
-	let used = 0;
-	for (const { segment } of graphemes.segment(text)) used += cells(segment);
-	return used;
-}
-function wrap(line: string, width: number) {
-	const lines: string[] = [];
-	let text = "",
-		used = 0;
-	for (const { segment } of graphemes.segment(line.replace(/\p{Cc}/gu, "?"))) {
-		const size = cells(segment);
-		if (used + size > width && text) {
-			lines.push(text);
-			text = "";
+function typography(cells: (segment: string) => number) {
+	// Pi strips ANSI before segmenting. Each list row and column follows at
+	// least one space (frame inset, indent or gap), which can become the
+	// base of a leading cluster. Include that neighbour, not its own cell.
+	const inset = cells === listCells ? " " : "";
+	function measure(text: string) {
+		let used = -inset.length;
+		for (const { segment } of graphemes.segment(inset + text))
+			used += cells(segment);
+		return used;
+	}
+	function wrap(line: string, width: number) {
+		const lines: string[] = [];
+		let text = "",
 			used = 0;
+		function append(segment: string, split = false) {
+			let size = cells(segment);
+			if (used + size > width && text) {
+				lines.push(text);
+				text = "";
+				used = 0;
+			}
+			if (!text && inset) size = measure(segment);
+			// Only split a cluster if it cannot fit even on its own list row.
+			if (size > width && inset && !split) {
+				for (const point of segment) append(point, true);
+				return;
+			}
+			text += size > width ? "?" : segment;
+			used += size > width ? 1 : size;
 		}
-		text += size > width ? "?" : segment;
-		used += size > width ? 1 : size;
+		for (const { segment } of graphemes.segment(line.replace(/\p{Cc}/gu, "?")))
+			append(segment);
+		return [...lines, text];
 	}
-	return [...lines, text];
-}
-function wrapNotice(text: string, width: number) {
-	const result: string[] = [];
-	for (const word of text.split(" ")) {
-		const last = result.at(-1);
-		if (last && measure(`${last} ${word}`) <= width)
-			result[result.length - 1] = `${last} ${word}`;
-		else result.push(...wrap(word, width));
+	function wrapNotice(text: string, width: number) {
+		const result: string[] = [];
+		for (const word of text.split(" ")) {
+			const last = result.at(-1);
+			if (last && measure(`${last} ${word}`) <= width)
+				result[result.length - 1] = `${last} ${word}`;
+			else appendLines(result, wrap(word, width));
+		}
+		return result;
 	}
-	return result;
-}
-function ellipsize(text: string, width?: number, suffix = "") {
-	text = text.replace(/\p{Cc}/gu, "?");
-	if (width !== undefined && width <= 0) return "";
-	if (width === undefined || measure(text + suffix) <= width)
-		return text + suffix;
-	const room = width - measure(suffix) - 1;
-	if (room < 0) return ellipsize(text + suffix, width);
-	if (!room) return `…${suffix}`;
-	const [prefix] = wrap(text, room);
-	return `${prefix}…${suffix}`;
+	function ellipsize(text: string, width?: number, suffix = "") {
+		text = text.replace(/\p{Cc}/gu, "?");
+		if (width !== undefined && width <= 0) return "";
+		if (width === undefined || measure(text + suffix) <= width)
+			return text + suffix;
+		const room = width - measure(suffix) - 1;
+		if (room < 0) return ellipsize(text + suffix, width);
+		if (!room) return `…${suffix}`;
+		const [prefix] = wrap(text, room);
+		return `${prefix}…${suffix}`;
+	}
+	const pad = (text: string, n: number) =>
+		text + " ".repeat(Math.max(0, n - measure(text)));
+	const pair = (a: string, b: string, width: number) =>
+		pad(a, width - measure(b)) + b;
+	return { cells, measure, wrap, wrapNotice, ellipsize, pad, pair };
 }
 
 // Normalize legacy, application-cursor, Kitty and modifyOtherKeys sequences
@@ -165,10 +236,6 @@ function move(key: string, at: number, length: number) {
 		),
 	);
 }
-const pad = (text: string, n: number) =>
-	text + " ".repeat(Math.max(0, n - measure(text)));
-const pair = (a: string, b: string, width: number) =>
-	pad(a, width - measure(b)) + b;
 const palette = {
 	bg: "19;23;32",
 	edge: "55;65;87",
@@ -183,14 +250,138 @@ const palette = {
 	black: "11;14;20",
 };
 type Tone = keyof typeof palette;
+const paused = (width: number, height: number) => width < 38 || height < 16;
+function pauseFrame(
+	width: number,
+	height: number,
+	prompt: string,
+	color: boolean,
+) {
+	if (width <= 0 || height <= 0) return [];
+	const message = ellipsize(prompt, width);
+	return Array.from({ length: height }, (_, i) => {
+		const row = pad(i === Math.floor(height / 2) ? message : "", width);
+		return color
+			? `\x1b[48;2;${palette.bg}m\x1b[38;2;${palette.warn}m${row}\x1b[0m`
+			: row;
+	});
+}
+// Keep the list's column colours and row backgrounds independent of its text.
+type Part = { text: string; tone: Tone; bold: boolean };
+type ListLine = { parts: Part[]; background: Tone };
+const part = (text: string, tone: Tone = "ink", bold = false): Part => ({
+	text,
+	tone,
+	bold,
+});
+const line = (parts: Part[], background: Tone = "bg"): ListLine => ({
+	parts,
+	background,
+});
+// Keep the browsed record across reflow. Physical rows are only for display.
+// Details belong to the selection; moving or filtering clears the anchor.
+type Continuation = {
+	section:
+		| "notice"
+		| "name"
+		| Field
+		| "modelSource"
+		| "thinkingSource"
+		| "fileCause"
+		| "fileAddress"
+		| "languageNotice"
+		| "languageRead"
+		| "status"
+		| `conflict:${string}`
+		| `malformed:${string}`;
+	offset: number;
+};
+type ContinuationLine = Continuation & { text: string; mark: string };
+function continuationLines(
+	section: Continuation["section"],
+	parts: string[],
+	prefix = 0,
+	mark = "",
+): ContinuationLine[] {
+	let offset = -prefix;
+	return parts.map((text, i) => {
+		const start = Math.max(0, offset);
+		offset += text.length;
+		return {
+			section,
+			offset: start,
+			text,
+			mark: i === parts.length - 1 ? mark : "",
+		};
+	});
+}
+type ListAnchor = { record: number; keepFocus: boolean } | Continuation;
+// Overlap the last visible record only when the next one still fits.
+function listWindow(
+	starts: number[],
+	room: number,
+	focus: number,
+	requested: ListAnchor | undefined,
+	details: Continuation[] = [],
+) {
+	const count = starts.length - 1;
+	const row = (i: number) => starts[i] ?? 0;
+	function endingAt(end: number) {
+		let first = end - 1;
+		while (first > 0 && row(end) - row(first - 1) <= room) first--;
+		return first;
+	}
+	const last = endingAt(count);
+	const detailsStart = row(count) - details.length;
+	const showsFocus = (first: number) =>
+		first <= focus && row(focus + 1) - row(first) <= room;
+	let start = endingAt(focus + 1);
+	if (requested && "section" in requested) {
+		// Reflow can move the text to a different page, or back into the owner.
+		const at = details.findLastIndex(
+			(d) => d.section === requested.section && d.offset <= requested.offset,
+		);
+		if (at >= 0)
+			start = Math.min(
+				last,
+				starts.findLastIndex((n) => n <= detailsStart + at),
+			);
+	} else if (requested) {
+		const first = Math.min(requested.record, last);
+		if (!requested.keepFocus || showsFocus(first)) start = first;
+	}
+	const anchor = (index: number): ListAnchor | undefined =>
+		index === start
+			? undefined
+			: (details[row(index) - detailsStart] ?? {
+					record: index,
+					keepFocus: showsFocus(index),
+				});
+	let end = start + 1;
+	while (end < count && row(end + 1) - row(start) <= room) end++;
+	const up = start === 0 ? 0 : Math.min(start - 1, endingAt(start + 1));
+	const down =
+		end === count
+			? start
+			: Math.min(last, row(end + 1) - row(end - 1) <= room ? end - 1 : end);
+	return {
+		offset: row(start),
+		end: row(end),
+		up: anchor(up),
+		down: anchor(down),
+		hidden: focus < start || focus >= end,
+	};
+}
 function paint(
-	lines: string[],
+	lines: (string | ListLine)[],
 	width: number,
 	height: number,
 	color: boolean,
 	messageTone?: Tone,
+	textStyle = editorText,
 ) {
 	if (width <= 0 || height <= 0) return [];
+	const { pad, ellipsize } = textStyle;
 	const { room, inset, box, framed, limit } = geometry(width, height);
 	const space = " ".repeat(inset),
 		outer = " ".repeat(Math.floor((width - box) / 2));
@@ -211,8 +402,43 @@ function paint(
 		return outside(bg("bg") + fg("edge") + a + "─".repeat(box - 2) + b);
 	}
 	// Pi composites only the rows we return, including during loading and errors.
-	const content = Array.from({ length: limit }, (_, i) => {
+	const length =
+		textStyle === listText || lines.some((row) => typeof row !== "string")
+			? Math.min(limit, lines.length)
+			: limit;
+	const content = Array.from({ length }, (_, i) => {
 		const raw = lines[i] ?? "";
+		if (typeof raw !== "string") {
+			const { measure, ellipsize } = listText;
+			const plain = raw.parts.map((p) => p.text).join("");
+			const text =
+				measure(plain) > room
+					? fg("ink") + ellipsize(plain, room)
+					: raw.parts
+							.map(
+								(p) =>
+									fg(p.tone) +
+									(color && p.bold ? "\x1b[1m" : "") +
+									p.text +
+									(color && p.bold ? "\x1b[22m" : ""),
+							)
+							.join("");
+			return outside(
+				bg("bg") +
+					fg("edge") +
+					"│" +
+					space +
+					bg(raw.background) +
+					text +
+					" ".repeat(Math.max(0, room - measure(plain))) +
+					reset +
+					bg("bg") +
+					space +
+					bg("bg") +
+					fg("edge") +
+					"│",
+			);
+		}
 		const s = ellipsize(raw, room),
 			active = s.startsWith("›"),
 			group = /^..[▸▾]/.test(s),
@@ -283,6 +509,25 @@ function geometry(width: number, height: number) {
 	};
 }
 type Field = keyof Fields;
+// Copy failures leave the verified fields intact. Only read failures can
+// turn an otherwise unassigned field into one with an unknown source.
+const sourceReadErrors = new Set<string>(
+	[
+		errors.project,
+		errors.git,
+		errors.main,
+		errors.changed,
+		errors.invalidPersonal,
+		errors.unreadablePersonal,
+		errors.personalType,
+		errors.personalVersion,
+		errors.sharedChanged,
+		errors.invalidShared,
+		errors.unreadableShared,
+		errors.sharedType,
+		errors.sharedVersion,
+	].map(([reason]) => reason),
+);
 const fields = ["model", "thinking"] as const;
 const differs = (item: Editor["members"][number]) =>
 	fields.some((key) => {
@@ -424,16 +669,30 @@ export function bindMenu(operations: Operations) {
 				fields: Description,
 				name: string | null,
 				differences?: (keyof Fields)[] | null,
+				list = false,
 			) {
 				function field(key: keyof Fields) {
 					const f = fields[key];
 					const group = f.source.startsWith("group");
 					const owner = group ? `${t.group}: ${name}` : t.role;
-					const source =
-						(f.scope === null ? t.unset : `${t[f.scope]} · ${owner}`) +
-						(f.source.endsWith("-pi") ? " · Pi" : "");
+					const place =
+						f.scope === "personal"
+							? t.mine
+							: f.scope === "session"
+								? t.listSession
+								: t.project;
+					const obscured = fields.reason && sourceReadErrors.has(fields.reason);
+					const source = list
+						? f.scope === null
+							? obscured
+								? t.unknown
+								: t.piDefault
+							: `${f.source.endsWith("-pi") ? t.piDefault + " · " : ""}${place}${group ? " · " + name : ""}`
+						: (f.scope === null ? t.unset : `${t[f.scope]} · ${owner}`) +
+							(f.source.endsWith("-pi") ? " · Pi" : "");
 					const mark = differences?.includes(key) ? " ◆" : "";
-					const value = f.value ?? t.unknown;
+					const raw = f.value ?? t.unknown;
+					const value = list ? raw.replace(/\p{Cc}/gu, "?") : raw;
 					return {
 						key,
 						value,
@@ -446,7 +705,10 @@ export function bindMenu(operations: Operations) {
 			}
 			let { response, group, fileNotice } = initial,
 				profile = initialLanguage;
-			let details = false,
+			let listStart: ListAnchor | undefined,
+				listHeight: number | undefined,
+				searching = false,
+				details = false,
 				previewGroup = false,
 				query = "",
 				cursor = 0,
@@ -481,6 +743,7 @@ export function bindMenu(operations: Operations) {
 			}
 			function searchList(next: string) {
 				if (next === query) return;
+				listStart = undefined;
 				if (!query) prior = position();
 				query = next;
 				filteredCollapsed.clear();
@@ -521,10 +784,11 @@ export function bindMenu(operations: Operations) {
 				stale: "changed" | "collision" | undefined,
 				languageNotice = "";
 			let status: ((width: number) => string[]) | undefined,
-				busy: boolean | "reopening" = false,
+				busy: boolean | "reopening" | "loading" = false,
 				reread = false,
 				retryRefresh = false;
-			let size = "",
+			let lastWidth = 38,
+				size = "",
 				lastHeight = 0,
 				confirmed = false,
 				hidden = false,
@@ -537,6 +801,10 @@ export function bindMenu(operations: Operations) {
 				hidden = false;
 				reviewed.clear();
 			}
+			const agentsLabel = () =>
+				response.kind === "list"
+					? `${t.agents} ${response.groups.reduce((n, g) => n + g.roles.length, 0)}`
+					: t.agents;
 			const modeName = (mode: LanguageMode) =>
 				mode === "auto"
 					? `Auto — ${languageName[language ?? profile?.auto ?? "en"]}`
@@ -982,18 +1250,37 @@ export function bindMenu(operations: Operations) {
 			}
 			function render(width: number) {
 				const H = height?.() ?? 46;
-				const { room: w, wide, limit: h } = geometry(width, H);
+				lastWidth = width;
 				if (size !== `${width}/${H}`) {
 					size = `${width}/${H}`;
 					resetView();
 				}
 				lastHeight = H;
 				confirmed = hidden = false;
-				if (width <= 0 || H <= 0) {
-					hidden = true;
-					return [];
-				}
-				const minimum = width >= 38 && H >= 16;
+				if (paused(width, H)) return pauseFrame(width, H, t.pause, !!theme);
+				listHeight = H;
+				const { view, range } = layout(width, H);
+				if (range && !busy && listStart && "record" in listStart)
+					listStart.keepFocus = !range.hidden;
+				return paint(view, width, H, !!theme, undefined, layoutText());
+			}
+			function layoutText() {
+				if (settings === "language") return listText;
+				return !editor && !details && !settings && response.kind === "list"
+					? listText
+					: editorText;
+			}
+			function layout(
+				width: number,
+				H: number,
+			): {
+				view: (string | ListLine)[];
+				range: ReturnType<typeof listWindow> | undefined;
+			} {
+				const { room: w, wide, limit: h } = geometry(width, H);
+				let range: ReturnType<typeof listWindow> | undefined;
+				const { cells, measure, wrap, wrapNotice, ellipsize, pad, pair } =
+					layoutText();
 				const lines = (...texts: string[]) =>
 					texts.flatMap((text) =>
 						text === t.changed || text === t.editorBusy
@@ -1004,21 +1291,32 @@ export function bindMenu(operations: Operations) {
 				const prefix = (on: boolean) => (on ? "› " : "  ");
 				const option = (text: string, on: boolean, checked = false) =>
 					prefix(on) + (checked ? "✓ " : "") + text;
-				const info = [
-					...(languageNotice ? [languageNotice] : []),
-					...(profile && !profile.save ? [t.languageRead] : []),
-					...(status?.(w) ?? (stale ? [t[stale]] : [])),
-				];
+				// Anchor by origin: inserting a profile notice must not rename a
+				// saved assignment or an already browsed file diagnostic.
+				type Message = [Continuation["section"], string];
+				const messages: Message[] = [];
+				if (languageNotice) messages.push(["languageNotice", languageNotice]);
+				if (profile && !profile.save)
+					messages.push(["languageRead", t.languageRead]);
+				for (const text of status?.(w) ?? (stale ? [t[stale]] : []))
+					messages.push(["status", text]);
+				const info = messages.map(([, text]) => text);
 				const file = editor ? editor.fileNotice : fileNotice;
-				const diagnostics = [
-					...info,
-					...(file ? [t[file.code], file.address] : []),
-				];
+				if (file)
+					messages.push(
+						["fileCause", t[file.code]],
+						["fileAddress", file.address],
+					);
+				const diagnostics = messages.map(([, text]) => text);
 				const labels = (d: Description, name: string | null) =>
 					fieldLabels(d, name).map((f) => `${f.label} · ${f.source}`);
 				const marker = (item: Editor["members"][number]) =>
 					differs(item) ? "→" : "=";
-				const tabs = pair(wide ? t.title : t.agents, `Tab ${t.sections}`, w);
+				const tabs = pair(
+					wide ? t.title : agentsLabel(),
+					`Tab ${t.sections}`,
+					w,
+				);
 				const enlarge = () => [
 					cut(width >= 128 && H >= 46 ? t.limit : t.enlarge),
 				];
@@ -1038,13 +1336,22 @@ export function bindMenu(operations: Operations) {
 					}
 					return `⌕ ${result}▏`;
 				}
-				function footer(body: string[], foot: string[]) {
+				function footer(body: (string | ListLine)[], foot: string[]) {
 					const n = Math.max(0, h - foot.length);
 					return [
 						...body.slice(0, n),
 						...(Array(Math.max(0, n - body.length)).fill("") as string[]),
 						...foot.slice(-h),
 					];
+				}
+				function listKeys(keys: string) {
+					return line(
+						keys
+							.split(/(↑↓ |Enter |Esc |←→)/)
+							.map((text, i) =>
+								part(text, i % 2 ? "accent" : "ink", i % 2 === 1),
+							),
+					);
 				}
 				function viewport(
 					head: string[],
@@ -1092,7 +1399,7 @@ export function bindMenu(operations: Operations) {
 					summary: string[],
 					sections: Section[],
 					required: boolean,
-					allowed = minimum,
+					allowed = true,
 				) {
 					const pages: string[][] = [];
 					const capacity = h - 1;
@@ -1204,7 +1511,6 @@ export function bindMenu(operations: Operations) {
 					return { changes: byField.flat(), byField, overrides };
 				}
 				function saveView(card: Editor) {
-					if (!minimum) return enlarge();
 					const shared = card.scope === "project";
 					const name = identity(card),
 						scope = scopeName(card.scope),
@@ -1474,32 +1780,57 @@ export function bindMenu(operations: Operations) {
 					return viewport(head.slice(0, Math.max(0, h - 2)), body, at, hint);
 				}
 				function configureView() {
-					if (settings === "menu")
-						return choices(
-							[`${t.sections} · ${t.settings.slice(4)}`],
-							editor
-								? ["Language / Язык", t.where]
-								: [t.agents, "Language / Язык"],
-							setting,
-							`Enter ${t.open}  ${t.back}`,
-						);
-					if (!minimum || !settings) return enlarge();
+					const settingsTitle = t.settings.slice(4);
+					const hint = `↑↓ ${wide ? t.move + "  " : ""}Enter ${t.select}  ${t.back}`;
+					if (settings === "menu") {
+						if (editor)
+							return choices(
+								[`${t.sections} · ${settingsTitle}`],
+								["Language / Язык", t.where],
+								setting,
+								`Enter ${t.open}  ${t.back}`,
+							);
+						const action = (name: string, i: number) =>
+							line(
+								[
+									part(
+										option(name, i === setting),
+										i === setting ? "accent" : "ink",
+										i === setting,
+									),
+								],
+								i === setting ? "focus" : "bg",
+							);
+						return [
+							line([part(`${t.sections} · ${settingsTitle}`, "accent", true)]),
+							line([part(bar, "edge")]),
+							action(agentsLabel(), 0),
+							line([part(settingsTitle, "accent")]),
+							action("Language / Язык", 1),
+							...(busy ? [] : [listKeys(hint)]),
+						];
+					}
 					const items = modes.map(
 						(m) => (profile?.mode === m ? "✓ " : "") + modeName(m),
 					);
+					const notice =
+						languageNotice || (!profile?.save ? t.languageRead : "");
+					const next = modes[languageChoice];
+					const head = [
+						settingsTitle,
+						bar,
+						"Language / Язык",
+						...(profile && next && next !== profile.mode
+							? [`${modeName(profile.mode)} → ${modeName(next)}`]
+							: []),
+						...wrapNotice(t.profile, w),
+						...wrapNotice(notice || t.autoHint, w),
+					];
 					return choices(
-						lines(
-							"Language / Язык",
-							t.profile,
-							...(languageNotice
-								? [languageNotice]
-								: !profile?.save
-									? [t.languageRead]
-									: []),
-						),
+						head,
 						items,
 						languageChoice,
-						t.pick,
+						profile?.save ? hint : `↑↓  ${t.back}`,
 						true,
 					);
 				}
@@ -1938,38 +2269,87 @@ export function bindMenu(operations: Operations) {
 					if (response.kind === "preview")
 						return detailsView(response.current, response.role, group);
 					const active = rows[cursor];
-					const errorsList = lines(
-						...diagnostics,
-						...response.conflicts.map((x) => `${t.conflict}: ${x}`),
-						...response.malformed.map((x) => `${t.malformed}: ${x}`),
+					const issues: Message[] = [];
+					for (const role of response.conflicts)
+						issues.push([`conflict:${role}`, `${t.conflict}: ${role}`]);
+					for (const path of response.malformed)
+						issues.push([`malformed:${path}`, `${t.malformed}: ${path}`]);
+					const errorsList = [...messages, ...issues].flatMap(
+						([section, text]) => continuationLines(section, lines(text)),
 					);
-					const searchLine = queryBar(query, t.search);
-					const closeHint = query ? `Esc ${t.clear}` : t.dismiss;
-					if (!active)
-						return viewport(
-							[tabs, searchLine],
-							lines(
-								...errorsList,
-								...(query ? [t.noMatch] : [t.empty, t.hint]),
-								...(query ? [`› ${t.clearSearch}`] : busy ? [] : [t.retryRead]),
+					const searchLine =
+						searching && !query ? "⌕ ▏" : queryBar(query, t.search);
+					const closeHint =
+						query || searching ? `Esc ${t.clear}` : `Esc ${t.listExit}`;
+					const title = busy ? (wide ? t.title : agentsLabel()) : tabs;
+					const head = [line([part(title, "accent", true)])];
+					if (wide)
+						head.push(line([part(`[ ${agentsLabel()} ]`, "accent", true)]));
+					if (active || query)
+						head.push(
+							line(
+								[
+									part("⌕ "),
+									...(query || searching
+										? [part(searchLine.slice(2), "accent", true)]
+										: [
+												part(searchLine.slice(2, -1), "sub"),
+												...(busy ? [] : [part("/", "accent", true)]),
+											]),
+								],
+								"field",
 							),
-							0,
-							closeHint,
 						);
+					if (!active) {
+						const problems = errorsList.map(({ text }) =>
+							line([part(text, "warn")]),
+						);
+						const action = (text: string) =>
+							line([part(`› ${text}`, "accent", true)], "focus");
+						const before = query
+							? [line([part(t.noResults, "sub")]), action(t.clearSearch)]
+							: [];
+						const after = query
+							? []
+							: [
+									...(issues.length
+										? []
+										: [
+												line([part(t.empty, "accent")]),
+												...wrapNotice(t.hint, w).map((text) =>
+													line([part(text, "sub")]),
+												),
+											]),
+									...(busy ? [] : [action(t.retryRead)]),
+								];
+						const hint = query
+							? `↑↓ ${wide ? t.move + "  " : ""}Enter ${t.select}  ${closeHint}`
+							: t.dismiss;
+						// Only diagnostics scroll. The sole command stays visible and active.
+						const room = h - head.length - before.length - after.length - 2;
+						let divider = bar;
+						if (problems.length > room) {
+							const bounds = listWindow(
+								Array.from({ length: problems.length + 1 }, (_, i) => i),
+								room,
+								0,
+								listStart,
+								errorsList,
+							);
+							range = { ...bounds, hidden: false };
+							const label = `${pager} ${bounds.offset + 1}–${bounds.end}/${problems.length}`;
+							if (!busy) divider = bar.slice(measure(label)) + label;
+						}
+						return [
+							...head,
+							divider,
+							...before,
+							...problems.slice(range?.offset, range?.end),
+							...after,
+							...(busy ? [] : [listKeys(hint)]),
+						];
+					}
 					if (details)
-						return detailsView(
-							active.current,
-							active.role,
-							active.group.name,
-							active.differences,
-						);
-					const focused = onHeader ? active.group.header : active.current;
-					if (
-						!wide &&
-						(h <= 9 || (h === 10 && focused?.reason === errors.offline[0])) &&
-						focused?.reason &&
-						!onHeader
-					)
 						return detailsView(
 							active.current,
 							active.role,
@@ -1981,60 +2361,305 @@ export function bindMenu(operations: Operations) {
 					const columns = (id: string, a: string, b: string) =>
 						pad(id, col) + pad(a, levelWidth) + b;
 					const heading = columns(`  ${t.heading}`, t.model, "Thinking");
-					const table: string[] = [];
-					let at = 0,
-						groupAt = 0;
+					const table: ListLine[] = [];
+					const slots = { model: 1, thinking: 1 };
+					// Reserve space from the whole catalog, including hidden members.
+					if (!wide) {
+						function reserveSources(d: Description, group: string | null) {
+							for (const f of fieldLabels(d, group, undefined, true)) {
+								if (slots[f.key] < 2 && measure(f.source) + 10 > w)
+									slots[f.key] = 2;
+							}
+							return slots.model === 2 && slots.thinking === 2;
+						}
+						for (const g of response.groups) {
+							if (
+								(g.header && reserveSources(g.header, g.name)) ||
+								g.roles.some((r) => reserveSources(r.current, g.name))
+							)
+								break;
+						}
+					}
+					// Title, search, divider and two footer rows. Wide lists also have
+					// a tab, next-launch explanation and column headings.
+					const bodyRoom = h - 5 - (wide ? 3 : slots.model + slots.thinking);
+					const capacity = bodyRoom - Number(errorsList.length > 0);
+					const starts = [0];
+					let focusIndex = 0,
+						maxRecord = 0,
+						maxExtra = 0;
+					let pinned: string[][] = [];
+					const overflow: ContinuationLine[] = [];
+					let detailOwner = "";
+					function markedLines(text: string, width: number, suffix: string) {
+						const parts = wrap(text, width);
+						if (!suffix) return parts;
+						const last = parts.pop() ?? "";
+						if (measure(last + suffix) <= width) parts.push(last + suffix);
+						else {
+							const split =
+								graphemes.segment(last).containing(last.length - 1)?.index ?? 0;
+							if (split) parts.push(last.slice(0, split));
+							const tail = wrap(last.slice(split), width - measure(suffix));
+							tail[tail.length - 1] += suffix;
+							appendLines(parts, tail);
+						}
+						return parts;
+					}
+					function valueParts(
+						text: string,
+						tone: Tone,
+						mark: string,
+						bold = false,
+					) {
+						return mark
+							? [
+									part(text.slice(0, -mark.length), tone, bold),
+									part(mark, "warn"),
+								]
+							: [part(text, tone, bold)];
+					}
+					let expandedHeight = 0;
 					function record(
 						id: string,
 						d: Description | null,
 						team: string | null,
 						selected: boolean,
 						marks?: (keyof Fields)[],
+						countLabel = "",
+						measureOnly = false,
 					) {
-						if (selected) at = table.length;
-						const title = option(id, selected);
-						if (!d) {
-							table.push(cut(title));
-							return;
+						let extra = 0;
+						function more(
+							section: Continuation["section"],
+							parts: string[],
+							prefix = 0,
+							mark = "",
+						) {
+							extra += parts.length;
+							if (selected)
+								for (const row of continuationLines(
+									section,
+									parts,
+									prefix,
+									mark,
+								))
+									overflow.push(row);
 						}
-						const [m, l] = fieldLabels(d, team, marks);
-						if (wide) {
-							const own = measure(title) >= col;
-							if (own) table.push(...lines(title));
-							const add = (name: string, a: string, b: string) => {
-								const left = wrap(a, levelWidth - 1),
-									right = wrap(b, w - col - levelWidth);
-								for (let i = 0; i < Math.max(left.length, right.length); i++)
-									table.push(
-										columns(i ? "" : name, left[i] ?? "", right[i] ?? ""),
-									);
-							};
-							add(own ? "" : title, m.value + m.mark, l.value + l.mark);
-							const compact = (s: string) =>
-								w < 70 && team && team !== t.role && team !== "Pi"
-									? s.replace(`${t.group}: ${team}`, team)
-									: s;
-							add("", compact(m.source), compact(l.source));
-						} else {
-							table.push(
-								...(measure(title) > w * 4 ? [cut(title)] : lines(title)),
+						const notices = d ? warning(d, false) : [];
+						let messages = lines(...notices);
+						if (messages.length > capacity - 3) {
+							more("notice", messages);
+							messages = [cut(notices[0] ?? "")];
+						}
+						const recordRoom = capacity - messages.length;
+						const block: ListLine[] = [];
+						const group = !!countLabel;
+						const fullTitle = option(
+							group ? id + countLabel : "  " + id,
+							selected,
+						);
+						const title = countLabel
+							? ellipsize(option(id, selected), w, countLabel)
+							: fullTitle;
+						const background = selected ? "focus" : group ? "group" : "bg";
+						const name = (text: string) =>
+							part(
+								text,
+								selected || group ? "accent" : "ink",
+								selected || group,
 							);
+						const emit = (...parts: Part[]) =>
+							block.push(line(parts, background));
+						const own = !wide || measure(title) >= col;
+						const labels = d && fieldLabels(d, team, marks, true);
+						// Initial combining marks can join the indent or separator. Measure
+						// the assembled row once, with the minimum one-cell gap.
+						const gap =
+							!wide && labels
+								? w +
+									1 -
+									measure("  " + labels.map((f) => f.value + f.mark).join(" "))
+								: 0;
+						if (own || !d) {
+							const names = wide
+								? wrap(fullTitle.slice(2), w - 2).map(
+										(text, i) => prefix(!i && selected) + text,
+									)
+								: lines(fullTitle);
+							// Keep a long group count with its heading when the complete
+							// columns need details. Short columns leave room for the name.
+							let reserve = 0;
+							if (labels) {
+								const [m, l] = labels;
+								reserve = 2;
+								if (wide && title !== fullTitle) {
+									const height = (left: string, right: string) =>
+										Math.max(
+											wrap(left, levelWidth - 1).length,
+											wrap(right, w - col - levelWidth).length,
+										);
+									reserve =
+										height(m.value, l.value) + height(m.source, l.source);
+								} else if (gap > 0) reserve = 1;
+							}
+							if (names.length > recordRoom - reserve) {
+								emit(name(cut(title)));
+								more("name", lines(id + countLabel));
+							} else for (const row of names) emit(name(row));
+						}
+						if (labels) {
+							const [m, l] = labels;
 							const model = m.value + m.mark,
 								level = l.value + l.mark;
-							if (measure(model + level) + 3 <= w)
-								table.push(pair(`  ${model}`, level, w));
-							else
-								table.push(
-									cut("  " + m.value, m.mark),
-									cut("  " + l.value, l.mark),
+							const value = (text: string, tone: Tone, mark: string) =>
+								valueParts(text, tone, mark, selected);
+							if (wide) {
+								// Use all remaining space for the sources after wrapping both values.
+								let columnRoom = recordRoom - block.length - 1;
+								const column = (
+									section: Continuation["section"],
+									text: string,
+									width: number,
+									label: string,
+									suffix = "",
+								) => {
+									const parts = markedLines(text, width, suffix);
+									if (
+										parts.length <= columnRoom &&
+										parts.join("") === text + suffix
+									)
+										return parts;
+									more(
+										section,
+										markedLines(label + text, w, suffix),
+										label.length,
+										suffix,
+									);
+									return [ellipsize(text, width, suffix)];
+								};
+								const left = column(
+										"model",
+										m.value,
+										levelWidth - 1,
+										t.model + ": ",
+										m.mark,
+									),
+									right = column(
+										"thinking",
+										l.value,
+										w - col - levelWidth,
+										"Thinking: ",
+										l.mark,
+									);
+								for (let i = 0; i < Math.max(left.length, right.length); i++) {
+									const a = left[i] ?? "";
+									emit(
+										name(pad(i || own ? "" : title, col)),
+										...value(a, "ink", i === left.length - 1 ? m.mark : ""),
+										part(" ".repeat(Math.max(0, levelWidth - measure(a)))),
+										...value(
+											right[i] ?? "",
+											"violet",
+											i === right.length - 1 ? l.mark : "",
+										),
+									);
+								}
+								columnRoom = recordRoom - block.length;
+								const from = column(
+										"modelSource",
+										m.source,
+										levelWidth - 1,
+										pad(t.model, 10),
+									),
+									to = column(
+										"thinkingSource",
+										l.source,
+										w - col - levelWidth,
+										pad("Thinking", 10),
+									);
+								for (let i = 0; i < Math.max(from.length, to.length); i++)
+									emit(part(columns("", from[i] ?? "", to[i] ?? ""), "sub"));
+							} else {
+								if (gap > 0)
+									emit(
+										part("  "),
+										...value(model, "ink", m.mark),
+										part(" ".repeat(gap)),
+										...value(level, "violet", l.mark),
+									);
+								else {
+									for (const f of [m, l]) {
+										const parts = markedLines(f.value, w - 2, f.mark);
+										const remaining =
+											recordRoom - block.length - Number(f === m);
+										const tone = f === m ? "ink" : "violet";
+										if (
+											parts.length <= remaining &&
+											parts.every((text) => measure("  " + text) <= w) &&
+											parts.join("") === f.value + f.mark
+										) {
+											for (const [i, text] of parts.entries())
+												emit(
+													...value(
+														"  " + text,
+														tone,
+														i === parts.length - 1 ? f.mark : "",
+													),
+												);
+										} else {
+											emit(...value(cut("  " + f.value, f.mark), tone, f.mark));
+											more(
+												f.key,
+												markedLines(f.label, w, f.mark),
+												f.label.length - f.value.length,
+												f.mark,
+											);
+										}
+									}
+								}
+								const sources = [m, l].map(
+									(f) => pad(fieldName(f.key), 10) + f.source,
 								);
+								const wrapped = sources.map((text) => wrap(text, w));
+								if (wrapped.some((parts) => parts.length > 2)) {
+									const full = wrapped.flat();
+									if (block.length + full.length <= recordRoom) {
+										for (const text of full) emit(part(text, "sub"));
+									} else {
+										more("modelSource", wrapped[0] ?? [], 10);
+										more("thinkingSource", wrapped[1] ?? [], 10);
+									}
+								}
+								if (selected)
+									pinned = wrapped.map((parts, i) =>
+										parts.length <= 2
+											? parts
+											: [
+													parts[0] ?? "",
+													ellipsize(
+														sources[i]?.slice(parts[0]?.length) ?? "",
+														w,
+													),
+												],
+									);
+							}
+							for (const message of messages) emit(part(message, "warn"));
 						}
-						table.push(...lines(...warning(d, false)));
+						if (selected) {
+							focusIndex = starts.length - 1;
+							detailOwner = id;
+						}
+						expandedHeight += block.length;
+						maxRecord = Math.max(maxRecord, block.length);
+						if (extra) maxExtra = Math.max(maxExtra, 1 + extra);
+						if (measureOnly) return;
+						table.push(...block);
+						starts.push(table.length);
 					}
 					for (const [i, row] of rows.entries()) {
 						const { group: g, folded } = row;
 						if (g !== rows[i - 1]?.group) {
-							if (g === active.group) groupAt = table.length;
 							const n = g.roles.length;
 							const unit =
 								t === en
@@ -2050,171 +2675,172 @@ export function bindMenu(operations: Operations) {
 												: t.agentMany;
 							const count = query ? `${row.found} / ${n}` : `${n} ${unit}`;
 							record(
-								ellipsize(
-									`${folded ? "▸" : "▾"} ${g.name ?? t.ungrouped}`,
-									w - 2,
-									` · ${count}`,
-								),
+								`${folded ? "▸" : "▾"} ${g.name ?? t.ungrouped}`,
 								g.header,
 								g.name,
 								onHeader && row === active,
+								undefined,
+								` · ${count}`,
 							);
 						}
 						if (!folded)
 							record(
-								"  " + row.role,
+								row.role,
 								row.current,
 								g.name,
 								!onHeader && row === active,
 								row.differences ?? undefined,
 							);
+						else if (!wide && expandedHeight < bodyRoom) {
+							// Folding hides rows, but must not move the pinned source block.
+							const match = matches(query);
+							for (const member of g.roles) {
+								if (match(member.role))
+									record(
+										member.role,
+										member.current,
+										g.name,
+										false,
+										member.differences ?? undefined,
+										"",
+										true,
+									);
+								if (expandedHeight >= bodyRoom) break;
+							}
+						}
 					}
-					const hint = session?.open
-						? `↑↓ ←→ Enter ${t.open}  ${closeHint}`
-						: `↑↓ Enter ${t.open}  ${closeHint}`;
-					const sources =
-						!wide && focused
-							? fieldLabels(focused, active.group.name).flatMap((f) => {
-									const text = pad(fieldName(f.key), 10) + f.source;
-									const parts = wrap(text, w);
-									if (parts.length <= 2) return parts;
-									return [
-										parts[0] ?? "",
-										ellipsize(
-											text.slice(parts[0]?.length).replace(/ · Pi$/, ""),
-											w,
-											f.source.endsWith(" · Pi") ? " · Pi" : "",
-										),
-									];
-								})
-							: [];
-					const tail = [t.difference, ...(wide ? [] : [bar]), hint];
-					const foot =
-						h >= 10
-							? [...sources, ...(errorsList.length && h < 14 ? [hint] : tail)]
-							: [hint];
-					const available = h - foot.length;
-					const head: string[] = [];
-					const reserve = Math.min(
-						available,
-						Math.max(
-							1,
-							Math.min(
-								wide ? 4 : focused?.reason || table.length < 10 ? 8 : 7,
-								table.length,
-							),
-						),
+					const foot: ListLine[] = [];
+					if (!wide)
+						for (const [i, key] of fields.entries()) {
+							for (let j = 0; j < slots[key]; j++)
+								foot.push(
+									line(
+										[
+											part(
+												pinned[i]?.[j] ??
+													(j ? "" : pad(fieldName(key), 10) + "—"),
+												i ? "violet" : "ink",
+											),
+										],
+										"field",
+									),
+								);
+						}
+					foot.push(
+						line([part("◆ ", "warn"), part(t.difference.slice(2), "sub")]),
 					);
-					const spare = available - reserve;
-					const notices =
-						errorsList.length <= spare - 2
-							? errorsList
-							: errorsList.length
-								? [cut(errorsList[0] ?? "")]
-								: [];
-					if (
-						h === 8 &&
+					const available = h - foot.length - 1;
+					const reserve = Math.max(maxRecord, Math.min(6, table.length));
+					const spare = bodyRoom - reserve;
+					const detailsStart = table.length,
+						detailsEnd = detailsStart + overflow.length;
+					const notices: string[] = [];
+					if (!errorsList.length || errorsList.length <= spare) {
+						for (const { text } of errorsList) notices.push(text);
+					} else {
+						const capacity = bodyRoom - maxRecord;
+						if (capacity > Number(!!issues.length))
+							notices.push(cut(diagnostics[0] ?? issues[0]?.[1] ?? ""));
+						const hiddenNotices =
+							issues.length - Number(!diagnostics.length && !!notices.length);
+						if (hiddenNotices > 0 && capacity > 0)
+							notices.push(`${t.hidden}: ${hiddenNotices}`);
+						if (errorsList.length > notices.length || hiddenNotices > 0) {
+							for (const row of errorsList) overflow.push(row);
+							maxExtra += errorsList.length;
+						}
+					}
+					// A single short notice can share the unused divider instead of
+					// pushing a complete record onto another page.
+					const inline =
 						wide &&
-						query &&
-						errorsList.length &&
-						table.length <= 7
-					) {
-						return footer(
-							[
-								searchLine,
-								`${errorsList[0]} · ${t.hiddenShort}: ${response.malformed.length + response.conflicts.length - 1}`,
-								heading,
-								...table.filter((x) => !x.startsWith(" ".repeat(col))),
-							],
-							[hint],
-						);
-					}
-					if (h < 9) {
-						const small = [
-							...(query ? [searchLine] : []),
-							...(errorsList.length ? errorsList : []),
-						];
-						const row = table[at] ?? "";
-						if (h <= 3) return [row, ...small, hint].slice(0, h);
-						if (
-							wide &&
-							query &&
-							errorsList.length &&
-							h >= 7 &&
-							table.length <= 7
-						) {
-							const compact = table.filter(
-								(x) => x.trim() && !x.startsWith(" ".repeat(col)),
-							);
-							return footer(
-								[searchLine, errorsList[0] ?? "", ...compact],
-								[hint],
-							);
-						}
-						if (wide) small.unshift(heading);
-						if (small.length >= h - 1 && file) {
-							hidden = true;
-							return footer(small, [hint]);
-						}
-						return footer(
-							[...small.slice(0, h - 2), row, ...table.slice(at + 1)],
-							[hint],
-						);
-					}
-					if (
-						spare >
-						notices.length +
-							Number(!!query) +
-							Number(wide) +
-							Number(errorsList.length > notices.length)
-					)
-						head.push(tabs);
-					head.push(...notices);
-					if (
-						errorsList.length > notices.length &&
-						response.malformed.length > 1
-					)
-						head.push(
-							`${w < 25 ? t.hiddenShort : t.hidden}: ${response.malformed.length + response.conflicts.length - 1}`,
-						);
-					if (query || spare > head.length + Number(wide))
-						head.push(searchLine);
-					if (spare > head.length + Number(wide)) head.push(bar);
-					if (wide) {
-						if (spare > head.length + 1) head.push(t.subtitle);
-						head.push(heading);
-					}
-					const room = Math.max(1, available - head.length);
-					const top = Math.max(
-						0,
-						Math.min(groupAt, table.length - room),
-						at - room + Math.min(room, 2),
+						notices.length === 1 &&
+						table.length + maxExtra === bodyRoom &&
+						measure(notices[0] ?? "") < w - 1
+							? notices.pop()
+							: undefined;
+					for (const notice of notices) head.push(line([part(notice, "warn")]));
+					const divider = head.length;
+					head.push(
+						inline
+							? line([
+									part(inline, "warn"),
+									part(" " + bar.slice(measure(inline) + 1), "edge"),
+								])
+							: line([part(bar, "edge")]),
 					);
-					const all = [
-						...errorsList,
-						...table,
-						...(focused ? lines(...labels(focused, active.group.name)) : []),
-					];
-					total = Math.ceil(all.length / Math.max(1, h - 1));
-					if (page) return viewport([], all, 0, t.back, true);
-					if (errorsList.length > notices.length || table.length > room) {
-						const i = head.indexOf(bar);
-						if (i >= 0)
-							head[i] = pair("─".repeat(Math.max(0, w - 10)), pager, w);
-						else if (foot.at(-2) === bar || foot.at(-2) === t.difference)
-							foot[foot.length - 2] = pair(
-								foot.at(-2) === bar
-									? "─".repeat(Math.max(0, w - 10))
-									: ellipsize(t.difference, w - 11),
-								pager,
-								w,
-							);
+					if (wide) {
+						head.push(line([part(t.subtitle, "sub")]));
+						head.push(line([part(heading, "sub")]));
 					}
-					const visible = table.slice(top, top + room);
-					if (top > groupAt && !onHeader && at > top && room > 2)
-						visible[0] = table[groupAt] ?? "";
-					hidden = !visible.some((s) => s.startsWith("›"));
-					return footer([...head, ...visible], foot);
+					const room = available - head.length;
+					// A short continuation can share a page with another agent; give it
+					// its own heading. On dedicated pages the divider names the owner.
+					const firstDetail = overflow[0];
+					if (
+						firstDetail &&
+						detailsEnd > detailsStart &&
+						overflow.length < room
+					)
+						overflow.unshift({
+							section: firstDetail.section,
+							offset: firstDetail.offset,
+							mark: "",
+							text: cut(detailOwner),
+						});
+					const length = Math.min(room, expandedHeight + maxExtra);
+					for (let i = 0; i < overflow.length; i += room) {
+						for (const { text, mark } of overflow.slice(i, i + room))
+							table.push(line(valueParts(text, "sub", mark)));
+						starts.push(table.length);
+					}
+					range = listWindow(starts, room, focusIndex, listStart, overflow);
+					const { offset, end, hidden: away } = range;
+					const count = table.length;
+					if (count > room || !wide) {
+						const range =
+							count > room && !busy
+								? `${pager} ${offset + 1}–${end}/${count}`
+								: "";
+						const label =
+							(!wide && away) || (offset >= detailsStart && offset < detailsEnd)
+								? detailOwner
+								: wide
+									? ""
+									: t.nextLaunch;
+						const context = ellipsize(label, w - measure(range) - 1);
+						head[divider] = line([
+							part(
+								pair(
+									context +
+										" " +
+										"─".repeat(Math.max(0, w - measure(context + range) - 2)),
+									range,
+									w,
+								),
+								"sub",
+							),
+						]);
+					}
+					const visible = table.slice(offset, end);
+					while (visible.length < length) visible.push(line([]));
+					const edit = onHeader && active.group.name && session?.open;
+					const action = edit
+						? t.editGroup
+						: onHeader
+							? active.folded
+								? t.expand
+								: t.collapse
+							: t.open;
+					const move = edit && !wide ? "" : wide ? `↑↓ ${t.move}  ` : "↑↓ ";
+					const hint = away
+						? `Enter ${t.focus}  ${closeHint}`
+						: `${move}Enter ${action}  ${closeHint}`;
+					const arrows = wide ? `←→ ${t.group}` : "←→";
+					const keys =
+						measure(hint + arrows) < w ? pair(hint, arrows, w) : cut(hint);
+					if (!busy) foot.push(listKeys(keys));
+					return [...head, ...visible, ...foot];
 				}
 				const view =
 					busy === "reopening"
@@ -2226,10 +2852,11 @@ export function bindMenu(operations: Operations) {
 								: listView();
 				if (busy) {
 					confirmed = false;
-					const message = retryingEditor() ? [t.busy, t.dismiss] : [t.busy];
-					return paint(footer(view, message), width, H, !!theme);
+					const progress = busy === "loading" ? t.loading : t.busy;
+					const message = retryingEditor() ? [progress, t.dismiss] : [progress];
+					return { view: footer(view, message), range };
 				}
-				return paint(view, width, H, !!theme);
+				return { view, range };
 			}
 			function retryingEditor() {
 				return (
@@ -2237,6 +2864,14 @@ export function bindMenu(operations: Operations) {
 				);
 			}
 			function navigate(key: string) {
+				if (!rows.length && !query) return;
+				if (key === "/" && !query) {
+					searching = true;
+					return;
+				}
+				searching = false;
+				if (rows.length && (direction(key) || key === home || key === end))
+					listStart = undefined;
 				const row = rows[cursor];
 				if (key === home || key === end) {
 					cursor = move(key, cursor, rows.length);
@@ -2245,6 +2880,7 @@ export function bindMenu(operations: Operations) {
 				}
 				if ((key === left || key === right) && row) {
 					if (row.folded === (key === left)) return;
+					listStart = undefined;
 					if (row.folded) folds().delete(row.group.name);
 					else folds().add(row.group.name);
 					rows = filtered();
@@ -2272,10 +2908,45 @@ export function bindMenu(operations: Operations) {
 				searchList(search(query, key));
 			}
 			function handleInput(data: string) {
+				if (paused(lastWidth, height?.() ?? 46)) return;
 				const key = decodeKey(data);
 				if (!key || disposed || signal?.aborted) return;
 				if (busy && !(key === esc && retryingEditor())) return;
 				const visible = confirmed && lastHeight === (height?.() ?? 46);
+				const listing =
+					!editor && !details && !settings && response.kind === "list";
+				// Multiple keys may arrive between Pi redraws. Resolve the same window
+				// render would show now, never the offset of a previous frame.
+				if (
+					listing &&
+					(key === pgUp ||
+						key === pgDown ||
+						(key === enter && listStart !== undefined))
+				) {
+					// Enter acts on the last rendered or queued page. A size change
+					// alone must not reinterpret Show focus as Open before redraw.
+					const displayHeight =
+						key === enter ? (listHeight ?? lastHeight) : (height?.() ?? 46);
+					const { range } = layout(lastWidth, displayHeight);
+					if (
+						key === pgUp ||
+						key === pgDown ||
+						(key === enter && range?.hidden)
+					) {
+						const next =
+							key === enter
+								? undefined
+								: key === pgUp
+									? range?.up
+									: range?.down;
+						if (key === enter || next) {
+							listStart = next;
+							listHeight = displayHeight;
+						}
+						redraw();
+						return;
+					}
+				}
 				if (key === pgUp || key === pgDown) {
 					page = Math.max(0, Math.min(total, page + (key === pgDown ? 1 : -1)));
 					confirmed = false;
@@ -2299,6 +2970,7 @@ export function bindMenu(operations: Operations) {
 				hidden = false;
 				confirmed = false;
 				let task: Promise<void> | undefined;
+				let progress: true | "loading" = true;
 				const prediction = dialog === "model" || dialog === "thinking";
 				if (settings) task = configure(key, visible);
 				else if (key === "\t" && !dialog && profile) {
@@ -2309,20 +2981,24 @@ export function bindMenu(operations: Operations) {
 				} else if (editor) task = change(editor, key, visible);
 				else if (key === esc) {
 					if (details) details = false;
-					else if (response.kind === "list" && query) searchList("");
-					else {
+					else if (response.kind === "list" && (query || searching)) {
+						searching = false;
+						searchList("");
+					} else {
 						dispose();
 						return close();
 					}
 				} else if (details) return;
 				else if (response.kind === "denied") {
 					if (response.reason === errors.invalid[0]) return;
-					if (key === enter) task = reload();
+					if (key === enter) {
+						if (!("role" in input)) progress = "loading";
+						task = reload();
+					}
 				} else if (response.kind === "preview") {
 					if (direction(key) && group && session?.open)
 						previewGroup = direction(key) > 0;
 					if (key === "g" && group && session?.open) {
-						if ((height?.() ?? 46) < 4) return;
 						previewGroup = true;
 						task = open({ group });
 					} else if (key === enter) {
@@ -2336,8 +3012,12 @@ export function bindMenu(operations: Operations) {
 					const row = rows[cursor];
 					if (key === enter) {
 						if (!row) {
+							listStart = undefined;
 							if (query) searchList("");
-							else task = reload();
+							else {
+								progress = "loading";
+								task = reload();
+							}
 						} else if (onHeader && (!row.group.name || !session?.open))
 							navigate(row.folded ? right : left);
 						else if (session?.open)
@@ -2350,7 +3030,7 @@ export function bindMenu(operations: Operations) {
 					} else navigate(key);
 				}
 				if (task) {
-					if (!prediction) busy = true;
+					if (!prediction) busy = progress;
 					redraw();
 					return task
 						.catch(() => {
@@ -2405,7 +3085,8 @@ export function registerMenu(
 						let panel:
 							| ReturnType<Awaited<ReturnType<typeof open>>["component"]>
 							| undefined;
-						let renderedColumns: number | undefined;
+						let renderedColumns: number | undefined,
+							renderedWidth = 38;
 						let closed = false,
 							failed = false;
 						const redraw = () => {
@@ -2445,12 +3126,17 @@ export function registerMenu(
 							dispose,
 							render(width) {
 								renderedColumns = tui.terminal?.columns;
+								renderedWidth = width;
 								if (panel) return panel.render(width);
 								const rows = height();
+								if (paused(width, rows))
+									return pauseFrame(width, rows, en.pause, !!theme);
 								const { room } = geometry(width, rows);
 								return paint(
 									[en, ru].flatMap((t) =>
-										wrap(failed ? t.readFailed : t.loading, room),
+										failed
+											? wrapNotice(t.readFailed, room)
+											: [t.loading, t.dismiss],
 									),
 									width,
 									rows,
@@ -2461,6 +3147,11 @@ export function registerMenu(
 							handleInput(data) {
 								if (renderedColumns !== tui.terminal?.columns)
 									panel?.invalidate();
+								if (
+									paused(tui.terminal?.columns ?? renderedWidth, height()) ||
+									paused(renderedWidth, height())
+								)
+									return;
 								if (panel) return panel.handleInput(data);
 								if (decodeKey(data) === "\x1b") close();
 							},

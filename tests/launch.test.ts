@@ -559,9 +559,12 @@ test("Bash rejects malformed, ambiguous or unsuccessful responses before executi
 	}
 }, 15000);
 
-test.each([38, 83])(
-	"%i-column Pi menu, keyboard, and live process isolation",
-	(width) => {
+test.each([
+	["regular", 38],
+	["fullscreen", 83],
+] as const)(
+	"%s Pi menu at five sizes, %i-column keyboard and live process isolation",
+	(mode, width) => {
 		const t = lab();
 		try {
 			const before = t.settings();
@@ -571,12 +574,13 @@ test.each([38, 83])(
 				[
 					"-B",
 					resolve("tests/terminal.py"),
+					mode,
 					String(width),
 					resolve("tests/extension.mjs"),
 					resolve("tests/launch.sh"),
 					...service,
 				],
-				{ cwd: t.cwd, env: t.env, encoding: "utf8", timeout: 65000 },
+				{ cwd: t.cwd, env: t.env, encoding: "utf8", timeout: 100000 },
 			);
 			expect(result.error).toBeUndefined();
 			expect(result.status, result.stderr).toBe(0);
@@ -591,7 +595,7 @@ test.each([38, 83])(
 			t.cleanup();
 		}
 	},
-	70000,
+	105000,
 );
 
 function buildPath(root: string, entry: string, file: string) {
@@ -692,16 +696,21 @@ async function measure(t: Lab, root: string) {
 		// The CI timing comparison also renders the previous revision's stacked layout.
 		if (root !== "." && lines.includes(`› ${role}`)) {
 			expect(lines[lines.indexOf(`› ${role}`) + 1]).toBe("Model: demo/alpha");
-		} else if (lines.some((line) => line.includes(`›   ${role}`))) {
-			const index = lines.findIndex((line) => line.includes(`›   ${role}`));
-			expect(lines[index + 1]).toMatch(/demo\/alpha +high ◆/);
-			expect(lines.join("")).toMatch(/Model +Project · Group: strong/);
-			expect(lines.join("")).toMatch(/Thinking +Project · Role/);
-		} else {
-			expect(lines).toContain(`  › ${role}`);
+		} else if (root !== "." && lines.includes(`  › ${role}`)) {
 			expect(lines[lines.indexOf(`  › ${role}`) + 1]).toBe(
 				"demo/alpha          Thinking: high ◆",
 			);
+		} else {
+			const index = lines.findIndex((line) => line.includes(`›   ${role}`));
+			expect(index).toBeGreaterThan(0);
+			expect(lines[index + 1]).toMatch(/demo\/alpha +high ◆/);
+			const text = lines.join("");
+			if (root !== "." && /Model +Project · Group: strong/.test(text)) {
+				expect(text).toMatch(/Thinking +Project · Role/);
+			} else {
+				expect(text).toMatch(/Model +Project · strong +│/);
+				expect(text).toMatch(/Thinking +Project +│/);
+			}
 		}
 		expect(decision).toMatchObject({
 			kind: "allowed",
@@ -928,9 +937,13 @@ test("linked task discovery: reverse duplicate order, no verification or child u
 				groups: [],
 				conflicts: ["architect"],
 			});
-			expect(view.component(vi.fn(), vi.fn()).render(38).join(" ")).toContain(
-				"Name conflict: architect",
-			);
+			const panel = view.component(vi.fn(), vi.fn(), () => 16);
+			const conflict = panel.render(38).join(" ");
+			expect(conflict).toContain("Name conflict: architect");
+			expect(conflict).not.toContain("No agents found");
+			expect(conflict).toContain("Enter Reload");
+			await panel.handleInput("\r");
+			expect(panel.render(38).join(" ")).toBe(conflict);
 			expect(t.bash(request, cwd).status).toBe(1);
 			expect(JSON.parse(t.read("reply"))).toEqual(answer);
 			expect(t.read("checks")).toBe("");
@@ -938,6 +951,16 @@ test("linked task discovery: reverse duplicate order, no verification or child u
 			expect(t.starts()).toEqual([]);
 			expect(t.read("attempts")).toBe("");
 			expect(status()).toEqual(beforeAttempt);
+			// Prove Reload reads the catalog rather than repainting the same refusal.
+			rmSync(join(roles, "other.md"));
+			await panel.handleInput("\r");
+			const reloaded = panel.render(38).join(" ");
+			expect(reloaded).not.toContain("Name conflict");
+			expect(reloaded).toContain("›   architect");
+			expect(facts).toHaveBeenCalled();
+			facts.mockClear();
+			panel.dispose();
+			write("other.md", b);
 		}
 		rmSync(join(roles, "other.md"));
 		write("helper.md", "strong");
@@ -1612,8 +1635,12 @@ async function editCard(t: Lab, input: Input | DiscoveryInput, group = false) {
 async function assignmentLaunch(
 	t: Lab,
 	input: Input | DiscoveryInput,
-	model: ReturnType<typeof expectedField>,
-	thinking: ReturnType<typeof expectedField>,
+	model:
+		| ReturnType<typeof expectedField>
+		| { value: string; scope: null; source: "unset"; preset: null },
+	thinking:
+		| ReturnType<typeof expectedField>
+		| { value: string; scope: null; source: "unset"; preset: null },
 	flags: string[],
 	{ api, menu } = wire(fixtureFacts(input.cwd, t.env)),
 ) {
@@ -2358,12 +2385,12 @@ test("language uses the profile and environment, never changes child arguments o
 		const app = wire(fixtureFacts(t.cwd, t.env), fixtureModels);
 		const panel = (await app.menu(list)).component(vi.fn(), vi.fn());
 		t.editor.dispose = panel.dispose;
-		expect(panel.render(38).join("")).toMatch(/Агенты +Tab Разделы/);
+		expect(panel.render(38).join("")).toMatch(/Агенты 1 +Tab Разделы/);
 		for (const key of ["\t", down, enter, down, enter]) {
 			await panel.handleInput(key);
 			panel.render(38);
 		}
-		expect(panel.render(38).join("")).toMatch(/Agents +Tab Sections/);
+		expect(panel.render(38).join("")).toMatch(/Agents 1 +Tab Sections/);
 		expect(JSON.parse(t.read("profile/agent-models/settings.json"))).toEqual({
 			version: 1,
 			language: "en",
@@ -2379,3 +2406,148 @@ test("language uses the profile and environment, never changes child arguments o
 		t.cleanup();
 	}
 }, 15000);
+
+test.each([".", "scripts"])(
+	"reopening the effective list in %s agrees with independent fields, CLI, argv and child Pi",
+	async (folder) => {
+		const t = lab();
+		try {
+			const cwd = join(t.cwd, folder);
+			mkdirSync(cwd, { recursive: true });
+			t.env.EXPECTED_PROJECT = digest(t.cwd);
+			t.write(
+				"project/.pi/agents/different.md",
+				"---\nname: architect\ndescription: test\ngroup: strong\n---",
+			);
+			const list = {
+				protocolVersion: 1 as const,
+				discovery: true as const,
+				user: "demo",
+				session: "sample",
+				cwd,
+				assignments: {},
+			};
+			const input = { ...list, role: "architect" };
+			const app = wire(fixtureFacts(cwd, t.env));
+			const path = settingsPath(t, t.env.EXPECTED_PROJECT);
+			mkdirSync(dirname(path), { recursive: true });
+			const empty = { version: 1, groups: {}, roles: {} };
+			const unset = <T extends string | null>(value: T) => ({
+				scope: null,
+				source: "unset" as const,
+				value,
+				preset: null,
+			});
+			const group = expectedField("high", "group", "project");
+			for (const [defaultModel, level, explicitPi] of [
+				["alpha", "low", ["demo/alpha", "low ◆"]],
+				["extended", "medium", ["demo/extended ◆", "medium ◆"]],
+			] as const) {
+				t.write(
+					"profile/settings.json",
+					JSON.stringify({
+						defaultProvider: "demo",
+						defaultModel,
+						defaultThinkingLevel: level,
+					}),
+				);
+				const inherited = `demo/${defaultModel}`;
+				for (const [role, shared, model, thinking, values, sources, flags] of [
+					[
+						{ model: beta },
+						true,
+						expectedField(beta, "role"),
+						group,
+						["demo/beta ◆", "high"],
+						["My settings", "Project · strong"],
+						["--model", beta, "--thinking", "high"],
+					],
+					[
+						{ thinking: "off" },
+						false,
+						unset(inherited),
+						expectedField("off", "role"),
+						[inherited, "off ◆"],
+						["Pi default", "My settings"],
+						["--thinking", "off"],
+					],
+					[
+						{ model: "pi", thinking: "pi" },
+						true,
+						expectedField(inherited, "role-pi"),
+						expectedField(level, "role-pi"),
+						explicitPi,
+						["Pi default · My settings", "Pi default · My settings"],
+						[],
+					],
+					[
+						{},
+						false,
+						unset(inherited),
+						unset(level),
+						[inherited, level],
+						["Pi default", "Pi default"],
+						[],
+					],
+				] as const) {
+					const bytes = JSON.stringify({
+						...empty,
+						roles: { architect: role },
+					});
+					writeFileSync(path, bytes);
+					t.write(
+						"project/.pi/agent-models.json",
+						JSON.stringify(
+							shared
+								? {
+										...empty,
+										groups: { strong: { model: alpha, thinking: "high" } },
+									}
+								: empty,
+						),
+					);
+					const view = await app.menu(list, "en");
+					expect(view.response).toMatchObject({
+						groups: [
+							{ roles: [{ role: "architect", current: { model, thinking } }] },
+						],
+					});
+					const frame = view.component(vi.fn(), vi.fn()).render(160);
+					const at = frame.findIndex((s) => s.includes("›   architect"));
+					expect(at).toBeGreaterThan(0);
+					const heading = frame.find((s) => s.includes("Groups and agents"));
+					if (!heading) throw Error("missing heading");
+					const left = heading.indexOf("Model"),
+						right = heading.indexOf("Thinking");
+					const columns = (line: string) => [
+						line.slice(left, right).trim(),
+						line.slice(right, line.lastIndexOf("│")).trim(),
+					];
+					expect(columns(frame[at] ?? "")).toEqual(values);
+					expect(columns(frame[at + 1] ?? "")).toEqual(sources);
+					view.dispose();
+					await assignmentLaunch(t, input, model, thinking, [...flags], app);
+					expect(readFileSync(path, "utf8")).toBe(bytes);
+				}
+				t.env.WRONG_FACT = "version";
+				const prior = counts(t);
+				const unknown = { model: unset(null), thinking: unset(null) };
+				const view = await app.menu(list, "en");
+				const frame = view.component(vi.fn(), vi.fn()).render(104);
+				const at = frame.findIndex((s) => s.includes("›   architect"));
+				expect(frame[at]).toMatch(/Unknown +Unknown/);
+				expect(frame[at + 1]).toMatch(/Pi default +Pi default/);
+				view.dispose();
+				await attempts(t, cwd)(input, [null, null], "Unverified");
+				expect(await app.api.preview(input)).toMatchObject({
+					current: unknown,
+				});
+				expect(counts(t)).toEqual(prior);
+				t.env.WRONG_FACT = "";
+			}
+		} finally {
+			t.cleanup();
+		}
+	},
+	45000,
+);

@@ -20,12 +20,12 @@ from pathlib import Path
 
 
 home = Path.home()
-width, extension, launcher, *flags = sys.argv[1:]
+mode, width, extension, launcher, *flags = sys.argv[1:]
 pi = ["node", os.environ["PI_BIN"]]
 request = json.loads((home / "request.json").read_text())
 rows, cols = 30, int(width)
 wide = cols == 83
-mode = "fullscreen" if wide else "regular"
+assert mode in ("regular", "fullscreen")
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
@@ -177,10 +177,13 @@ def redraws(fd, output, data, navigation=None, observed=None):
         if observed is not None and lines != observed[-1]:
             observed.append(lines)
         if menus[fd] == "opening":
-            if not any("╭" in line or "Loading…" in line or "Read failed" in line for line in lines):
+            if not any("╭" in line or "Enlarge window" in line or "Увеличьте панель" in line for line in lines):
                 continue
             menus[fd] = "open"
         assert all(cell in backgrounds for row in colors for cell in row), (cols, rows, "uncovered menu")
+        if cols < 38 or rows < 16:
+            assert "".join(lines).strip() in ("Enlarge window", "Увеличьте панель")
+            continue
         assert any("╭" in line and "╮" in line for line in lines)
         assert any("╰" in line and "╯" in line for line in lines)
         if navigation:
@@ -255,10 +258,11 @@ def visible(expected, indent=False):
     wait_for(contains, expected[0])
 
 
-def title_bar(ru):
-    title = ("Агенты" if ru else "Agents") + (
-        (" · Следующий запуск" if ru else " · Next launch") if wide else ""
-    )
+def title_bar(ru, count=2):
+    if wide:
+        title = "Модели агентов" if ru else "Agent models"
+    else:
+        title = ("Агенты" if ru else "Agents") + (" " + str(count) if count else "")
     button = "Tab Разделы" if ru else "Tab Sections"
     return title.ljust((73 if wide else 34) - len(button)) + button
 
@@ -455,7 +459,7 @@ def verify_catalog():
         title = title_bar(ru)
         label = "Модель" if ru else "Model"
         scope = "Проект" if ru else "Project"
-        group = scope + (" · Группа: strong" if ru else " · Group: strong")
+        group = scope + " · strong"
         warning = "Запуск не подтверждён" if ru else "Launch not verified"
         dismiss = "Esc Закрыть" if ru else "Esc Close"
         role = scope + " · " + ("Роль" if ru else "Role")
@@ -491,7 +495,7 @@ def verify_catalog():
                 shown[index]
                 == "›   architect".ljust(27) + "demo/alpha".ljust(24) + "high ◆"
             )
-            assert shown[index + 1] == " " * 27 + group.ljust(24) + role
+            assert shown[index + 1] == " " * 27 + group.ljust(24) + scope
             assert shown[index - 1] == warning and shown[index + 2] == warning
             assert any(
                 line.startswith(
@@ -506,11 +510,11 @@ def verify_catalog():
                 for line in shown
             )
         else:
-            visible([label.ljust(10) + group, "Thinking  " + role])
+            visible([label.ljust(10) + group, "Thinking  " + scope])
             key(down, "›   code-review")
-            visible([label.ljust(10) + role, "Thinking  " + role])
+            visible([label.ljust(10) + scope, "Thinking  " + scope])
             key(up, "›   architect")
-        key(b"zzz", "Нет совпадений" if ru else "No matches", "Esc")
+        key(b"zzz", "Совпадений нет" if ru else "No matches", "Esc")
         key(b"\x15", "›   architect")
         key(b"rev co", "⌕ rev co▏", "1 / 2", "›   code-review", title)
         assert "architect" not in text()
@@ -580,7 +584,7 @@ def verify_long_write_errors():
         mine = "Мои настройки" if ru else "My settings"
         save = "› Сохранить изменения" if ru else "› Save changes"
         command("agent-models")
-        key(None, title_bar(ru))
+        key(None, title_bar(ru, None))
         key(enter, mine)
         key(b"m", "› ✓")
         key(b"provider", "› " + model)
@@ -605,9 +609,17 @@ def verify_long_write_errors():
         key(esc, "Черновик" if ru else "Draft")
         key(esc, "› Остаться" if ru else "› Stay")
         key(down, "› Отменить" if ru else "› Discard")
-        key(enter, title_bar(ru))
+        key(enter, title_bar(ru, None))
         close()
     assert starts() == before
+
+
+def paused_input(seq, prompt):
+    acknowledgment = home / "paused-input"
+    acknowledgment.unlink(missing_ok=True)
+    os.write(master, seq)
+    wait_for(lambda: acknowledgment.exists() and acknowledgment.read_bytes() == seq, "paused input delivered")
+    assert text().strip() == prompt
 
 
 def verify_roster():
@@ -660,7 +672,10 @@ def verify_roster():
     assert {p: p.read_bytes() for p in folder.iterdir()} == previous
     resize(37, 20)
     key(None, "Enlarge")
-    key(enter, "Enlarge", unchanged=True)
+    paused_input(enter, "Enlarge window")
+    paused_input(esc, "Enlarge window")
+    resize(int(width), 30)
+    key(None, "23/23")
     key(esc, "Draft")
     assert not shared.exists()
     assert {p: p.read_bytes() for p in folder.iterdir()} == previous
@@ -669,8 +684,7 @@ def verify_roster():
     key(enter, "writer-00")
     assert not shared.exists()
     assert {p: p.read_bytes() for p in folder.iterdir()} == previous
-    resize(int(width), 30)
-    key(None, title_bar(False))
+    key(None, title_bar(False, 23))
     close()
     assert starts() == before
 
@@ -746,7 +760,7 @@ def verify_personal():
         assert text() == summary
         assert (path.read_bytes() if path.exists() else None) == previous
         key(enter, ("Сохранено" if ru else "Saved") + " · " + mine)
-        key(esc, title_bar(ru))
+        key(esc, title_bar(ru, None))
         close()
         expected = ["demo/alpha", "high"] if ru else ["demo/extended", "max"]
         previous_count = len(starts())
@@ -794,7 +808,7 @@ def verify_personal():
         "code-reviewer",
         "demo/alpha ◆",
         "high ◆",
-        "Personal · Role",
+        "My settings",
     )
     key(b"arch", "1 / 2")
     key(up, "› ▾ strong · 1 / 2")
@@ -871,7 +885,7 @@ def verify_shared():
         assert text() == summary
         assert (path.read_bytes() if path.exists() else None) == previous
         key(enter, ("Сохранено" if ru else "Saved") + " · " + shared)
-        key(esc, title_bar(ru))
+        key(esc, title_bar(ru, None))
         close()
         data = json.loads(path.read_text())
         assert data["roles"]["architect"] == {"thinking": "off"}
@@ -890,6 +904,118 @@ def external_change(ru):
 
 
 sizes = [(38, 16), (66, 20), (83, 27), (104, 36), (160, 49)]
+
+
+def verify_effective_list():
+    before = starts()
+    root = Path.cwd()
+    shared = root / ".pi" / "agent-models.json"
+    digest = hashlib.sha256(str(root.resolve()).encode()).hexdigest()
+    personal = language_file.parent / "projects" / (digest + ".json")
+    personal.parent.mkdir(exist_ok=True)
+    data = {**request, "catalog": {"architect": "strong", "code-reviewer": "strong", "solo": None}, "assignments": {}}
+    del data["role"]
+    shared.write_text(json.dumps({"version": 1, "groups": {"strong": {"model": "demo/alpha", "thinking": "high"}}, "roles": {}}))
+    personal.write_text(json.dumps({"version": 1, "groups": {}, "roles": {"architect": {"model": "demo/beta"}, "code-reviewer": {"thinking": "off"}}}))
+    set_language("en")
+    (home / "view.json").write_text(json.dumps({"holdRead": True}))
+    resize(37, 16)
+    command("agent-models")
+    key(None, "Enlarge window")
+    assert menus[master] == "open"
+    paused_input(esc, "Enlarge window")
+    resize(38, 16)
+    key(None, "Loading agents and settings…", "Загружаем агентов и настройки…")
+    assert all(copy in screen(terminal) for copy in (
+        "Loading agents and settings…", "Esc Close", "Загружаем агентов и настройки…", "Esc Закрыть",
+    ))
+    close()
+    (home / "view.json").write_text(json.dumps({"request": data, "edit": True}))
+    for ru in (True, False):
+        set_language("ru" if ru else "en")
+        files = {path: path.read_bytes() for path in [personal, shared, language_file]}
+        mine = "Мои настройки" if ru else "My settings"
+        group = "Проект · strong" if ru else "Project · strong"
+        model = "Модель" if ru else "Model"
+        for w, h in sizes:
+            resize(w, h)
+            command("agent-models")
+            key(None, "›   architect", "code-reviewer", "demo/beta ◆", "off ◆", mine, group)
+            check_palette()
+            first = screen(terminal, True)
+            i = next(i for i, row in enumerate(first) if "›   architect" in row)
+            if w >= 66:
+                title = "Модели агентов" if ru else "Agent models"
+                subtitle = "Следующий запуск · под значениями указаны источники" if ru else "Next launch · sources are shown below each value"
+                start = next(j for j, row in enumerate(first) if row.startswith(title))
+                header = first[start:start + 6]
+                assert header[0].endswith("Tab Разделы" if ru else "Tab Sections")
+                assert header[1] == ("[ Агенты 3 ]" if ru else "[ Agents 3 ]")
+                assert header[2].startswith("⌕ Найти агента" if ru else "⌕ Find an agent") and header[2].endswith("/")
+                assert set(header[3]) == {"─"} and header[4] == subtitle
+                assert header[5].lstrip().startswith("Группы и агенты" if ru else "Groups and agents")
+                head = next(row for row in first if "Thinking" in row)
+                left, right = head.index(model), head.index("Thinking")
+                assert first[i][left:right].strip() == "demo/beta ◆" and first[i][right:] == "high"
+                assert first[i+1][left:right].strip() == mine and first[i+1][right:] == group
+            else:
+                visible([model.ljust(10) + mine, "Thinking  " + group])
+            key(down, "›   code-reviewer")
+            if w < 66:
+                visible([model.ljust(10) + group, "Thinking  " + mine])
+            else:
+                assert screen(terminal, True)[i].strip().startswith("architect")
+            key(up, "›   architect")
+            key(up, "› ▾ strong")
+            key(b"\x1bOD", "› ▸ strong")
+            folded = text()
+            key(b"arch", "1 / 2", "›   architect", "demo/beta ◆", "high", mine, group)
+            found = text()
+            key(b"\t", "› Агенты" if ru else "› Agents")
+            key(down, "› Language / Язык")
+            key(enter, "Auto — English", "✓ Русский" if ru else "✓ English")
+            key(esc, "› Language / Язык")
+            key(esc, "›   architect", "⌕ arch▏")
+            assert text() == found
+            if (w, h) == (38, 16):
+                prompt = "Увеличьте панель" if ru else "Enlarge window"
+                for small in [(37, 16), (38, 15)]:
+                    resize(*small)
+                    key(None, prompt)
+                    for seq in [b"x", down, b"\x1bOC", b"\t", enter, esc]:
+                        paused_input(seq, prompt)
+                    resize(w, h)
+                    key(None, "›   architect", "⌕ arch▏")
+                    assert text() == found
+            key(up, "› ▾ strong · 1 / 2")
+            header = text()
+            key(enter, "Группа: strong" if ru else "Group: strong", "› " + model)
+            key(end, "› Назад" if ru else "› Back")
+            key(up, "Нет изменений" if ru else "No changes")
+            disabled = text()
+            key(enter, "Нет изменений" if ru else "No changes", unchanged=True)
+            assert text() == disabled
+            key(up, "code-reviewer")
+            key(up, "architect")
+            key(esc, "› ▾ strong · 1 / 2")
+            assert text() == header
+            key(esc, "› ▸ strong")
+            assert text() == folded
+            close()
+            command("agent-models")
+            key(None, "›   architect", "code-reviewer", mine, group)
+            assert screen(terminal, True) == first
+            close()
+            assert all(p.read_bytes() == old for p, old in files.items())
+    assert starts() == before
+    result = subprocess.run(["/bin/bash", launcher, *flags], input=json.dumps({**data, "role": "architect"}), capture_output=True, text=True, timeout=12, check=True)
+    state = next(json.loads(line)["data"] for line in result.stdout.splitlines() if json.loads(line).get("command") == "get_state")
+    assert state["model"]["id"] == "beta" and state["thinkingLevel"] == "high"
+    assert starts()[len(before):] == [flags + ["--model", "demo/beta", "--thinking", "high"]]
+    shared.unlink()
+    personal.unlink()
+    resize(int(width), 30)
+    unchanged()
 
 
 def verify_navigation():
@@ -1020,7 +1146,7 @@ def verify_external_changes():
             verify_refusal_frames(ru, scope, "demo/beta", "› Сохранение" if ru else "› Save disabled")
             key(esc, "Несохранённые" if ru else "Unsaved")
             key(down, "› Отменить" if ru else "› Discard")
-            key(enter, title_bar(ru))
+            key(enter, title_bar(ru, None))
             close()
             assert path.read_bytes() == current
             path.write_bytes(original)
@@ -1164,7 +1290,43 @@ def stop_pi(child, fd):
     assert child.returncode == 0
 
 
-def run_peer(directory, run):
+def verify_auto():
+    data = {**request, "catalog": {"architect": "strong", "code-reviewer": "strong"}}
+    del data["role"]
+    (home / "view.json").write_text(json.dumps({"request": data, "edit": True}))
+    for locale in ("ru_RU.UTF-8", "en_US.UTF-8", "de_DE.UTF-8", None):
+        profile = home / ("auto-" + (locale or "missing"))
+        profile.mkdir()
+        for name in ("settings.json", "models.json"):
+            (profile / name).write_bytes((home / "profile" / name).read_bytes())
+
+        def check(peer):
+            output = bytearray()
+            ru = locale == "ru_RU.UTF-8"
+            command("agent-models", peer)
+            for seq, expected in [
+                (None, title_bar(ru)),
+                (b"\t", "› Агенты" if ru else "› Agents"),
+                (down, "› Language / Язык"),
+                (enter, "› ✓ Auto — " + ("Русский" if ru else "English")),
+                (esc, "› Language / Язык"),
+                (esc, title_bar(ru)),
+            ]:
+                if seq:
+                    os.write(peer, seq)
+                wait_for(lambda: expected in text(output), expected, peer, output)
+            close(peer, output)
+            assert not (profile / "agent-models/settings.json").exists()
+
+        run_peer(Path.cwd(), check, locale, profile)
+
+
+def run_peer(directory, run, locale="ru_RU.UTF-8", profile=None):
+    env = dict(os.environ, TERM="xterm-256color", NO_COLOR="1")
+    if locale:
+        env["LC_ALL"] = locale
+    if profile:
+        env["PI_CODING_AGENT_DIR"] = str(profile)
     (home / "ready").unlink()
     peer, peer_slave = pty.openpty()
     try:
@@ -1179,12 +1341,7 @@ def run_peer(directory, run):
                 stdout=peer_slave,
                 stderr=peer_slave,
                 start_new_session=True,
-                env=dict(
-                    os.environ,
-                    TERM="xterm-256color",
-                    NO_COLOR="1",
-                    LC_ALL="ru_RU.UTF-8",
-                ),
+                env=env,
             )
         )
         wait_for(
@@ -1312,7 +1469,7 @@ def attempt(allowed):
 
 
 signal.signal(signal.SIGALRM, state_timeout)
-deadline = time.monotonic() + 55
+deadline = time.monotonic() + 90
 terminal = bytearray()
 children = []
 try:
@@ -1362,6 +1519,8 @@ try:
     assert (home / "requests").read_text() == ""
     assert json.loads((home / "request.json").read_text()) == request
     assert (home / "checks").read_text() == "verify\nverify\n"
+    verify_auto()
+    verify_effective_list()
     verify_personal()
     verify_navigation()
     verify_long_write_errors()
@@ -1377,7 +1536,7 @@ try:
     linked_copy()
     assert (home / "requests").read_text() == ""
     print(
-        f"{cols} columns: {mode}, RU/EN synchronized frames at five sizes, Back and two-step Save, nested cards, sources, catalog, keyboard, errors, long-ID write failures, personal saves, shared scope and confirmation, group cancellation, external changes, linked editors, cross-project language, alternate keys, reset, high/max repairs; main, agent and unrelated argv unchanged"
+        f"{cols} columns: {mode}, RU/EN synchronized frames at five sizes, effective list, pause, reopen and launch, Back and two-step Save, nested cards, sources, catalog, keyboard, errors, long-ID write failures, personal saves, shared scope and confirmation, group cancellation, external changes, linked editors, cross-project language, alternate keys, reset, high/max repairs; main, agent and unrelated argv unchanged"
     )
 finally:
     for child in children:

@@ -3,23 +3,28 @@
 [Русский](README.ru.md) · **In development — no installable release** · [Apache-2.0](LICENSE)
 
 Compare models and Thinking levels for **each agent’s next Pi launch**.
-The `/agent-models` list shows the source below each value. In this example,
-only Thinking differs from the group for `architect`, and only the model for
-`code-reviewer`. In narrow panes names move above the values.
+In `/agent-models`, only Thinking differs from the group for `architect`,
+and only the model for `code-reviewer`. ◆ compares values, not sources.
+At 66 columns or more each source appears below its value. At 38–65 columns
+both sources for the selected row stay at the bottom. PgUp/PgDn scroll
+details without moving the selection. Below **38×16** in either dimension
+the menu shows “Enlarge window” and ignores keys. Resize to resume.
 
 ```text
-Agents · Next launch                                               ⚙ Tab Settings ▾
-Search: …
+Agent models                                                Tab Sections
+[ Agents 2 ]
+⌕ Find an agent                                                        /
+────────────────────────────────────────────────────────────────────────
+Next launch · sources are shown below each value
+  Groups and agents        Model                   Thinking
+  ▾ strong · 2 agents      demo/alpha              low
+                           Project · strong        Project · strong
+›   architect              demo/alpha              high ◆
+                           Project · strong        Project
+    code-reviewer          demo/beta ◆             low
+                           My settings             Project · strong
 ◆ Differs from group
-Agent                Model                           Thinking
-▾ strong · 2         demo/alpha                      low
-                     Project · Group: strong         Project · Group: strong
-  › architect        demo/alpha                      high ◆
-                     Project · Group: strong         Project · Role
-    code-reviewer    demo/beta ◆                     low
-                     Personal · Role                 Project · Group: strong
-───────────────────────────────────────────────────────────────────────────────────
-↑↓ Select · ← Collapse · Enter Agent · Esc Close
+↑↓ Move  Enter Open  Esc Exit                                  ←→ Group
 ```
 
 This is a development example, not an installer or a real launcher integration.
@@ -45,7 +50,8 @@ The last command **must fail** with `denied` and exit 1. The ordinary build
 has no child verification source. Only the offline test supplies facts from
 synthetic profiles. It runs Pi 1.10.0, checks the entire argument list and reads
 `get_state` before any model request. The example sends `--model demo/alpha
---thinking high`. The Russian and English menu tests run at 38 and 83 columns.
+--thinking high`. The Russian and English menu tests run in regular and fullscreen
+Pi at 38×16, 66×20, 83×27, 104×36 and 160×49.
 Enter opens details, Esc returns and Esc again closes the menu. These versions describe the test
 setup, not a support matrix. For the full checks, including Git hooks, follow
 [Contributing](CONTRIBUTING.md). See [architecture and integration boundaries](CONTRIBUTING.md#architecture).
@@ -133,6 +139,9 @@ restore access, then retry. The core never writes rules or reuses a previous
 permission. No migration is required.
 
 A preview keeps known values and sources. Open details for the reason and fix.
+**Pi default** means the field follows Pi even if the value is unknown.
+If a settings read error hides the source, the list shows **Unknown** for
+that source and keeps the other field’s confirmed source.
 Unverified trust, missing evidence for the actual Pi version, profile, target or
 flags, and unknown or unavailable models stop the launch even without rules.
 Restore access and retry, or explicitly choose another model. Choose one of the
@@ -177,10 +186,14 @@ never saves the assignment draft. Tab leaves a model or Thinking picker alone.
 ## Personal settings
 
 In the offline editor (with model choices and child verification supplied),
-↑/↓ moves between agents and named group headings. Press Enter to edit
+↑/↓ moves between agents and group headings. Press Enter to edit
 only the focused agent or the entire focused group, even when collapsed.
-Use ← to collapse and → to expand. Search includes hidden agents and shows
-matches / total. Clearing the search restores the previous expansion state.
+Use ← to collapse and → to expand. Type a name or press `/` to search.
+Search includes hidden agents and shows matches / total. Enter on
+**Ungrouped** only toggles expansion. Esc clears
+search and restores the previous expansion state. Esc at the unfiltered list
+closes the menu. Use PgUp/PgDn to read clipped names, values and sources.
+If the selection is off screen, Enter brings it back without opening it.
 In a single-agent preview, ↓ then Enter opens its named group (`g`).
 
 The card opens on **Model**. Press ↑ for the destination or ↓ for **Thinking**.
