@@ -895,16 +895,24 @@ export function createOperations(
 			"list",
 			async (snapshot): Promise<List> => {
 				const { assignments, malformed, conflicts, members } = snapshot;
+				async function listEntry(role: string | null, group: string | null) {
+					const entry = await describe(snapshot, role, assignments, group);
+					// A field error may precede project verification in the launch
+					// diagnostic. In the list an unscoped field needs the read failure.
+					if (
+						"error" in snapshot.verification &&
+						(!entry.model.scope || !entry.thinking.scope)
+					)
+						return { ...entry, ...diagnostic(snapshot.verification.error) };
+					return entry;
+				}
 				const grouped = Map.groupBy(members, ([, group]) => group);
 				const groups: Group[] = [];
 				for (const [name, entries] of grouped) {
-					const header =
-						name === null
-							? null
-							: await describe(snapshot, null, assignments, name);
+					const header = name === null ? null : await listEntry(null, name);
 					const roles = await Promise.all(
 						entries.map(async ([role]) => {
-							const current = await describe(snapshot, role, assignments, name);
+							const current = await listEntry(role, name);
 							return {
 								role,
 								current,

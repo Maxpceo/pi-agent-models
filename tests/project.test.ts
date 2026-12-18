@@ -1510,3 +1510,115 @@ test("one application process shares ownership across worktrees but not independ
 		independent.dispose();
 	}
 });
+
+test("browsing declared launch names is profile and project local and only refreshes a private validated copy", async () => {
+	repo();
+	const { wire } = await import("../src/startup/wire.js");
+	const alternate = dir(join(home, "second"));
+	const original = root;
+	git(alternate, "init", "-q", "-b", "primary");
+	for (const project of [original, alternate]) {
+		const agents = dir(join(project, ".pi/agents"));
+		writeFileSync(
+			join(agents, "different-file.md"),
+			"---\nname: architect\ndescription: test\ngroup: strong\n---",
+		);
+		const model = project === original ? "demo/alpha" : "demo/beta";
+		const path = join(project, ".pi/agent-models.json");
+		const shared = JSON.stringify({
+			version: 1,
+			roles: {},
+			groups: { strong: { model, thinking: "high" } },
+		});
+		writeFileSync(path, shared);
+		const status = () =>
+			git(project, "status", "--porcelain", "--untracked-files=all");
+		const before = status();
+		for (const name of ["profile", "other"]) {
+			const settings = dir(join(home, name, "agent-models"));
+			vi.stubEnv("PI_CODING_AGENT_DIR", join(home, name));
+			const id = digest(join(project, ".git")) + ".json";
+			const personal = join(dir(join(settings, "projects")), id);
+			const language = join(settings, "settings.json");
+			const override = name === "profile" && project === original;
+			const thinking = override ? "off" : "high";
+			if (override) {
+				writeFileSync(
+					personal,
+					JSON.stringify({
+						version: 1,
+						roles: { architect: { thinking } },
+						groups: {},
+					}),
+				);
+				writeFileSync(language, '{"version":1,"language":"en"}\n');
+			}
+			const bytes = () =>
+				[path, personal, language].map((p) =>
+					existsSync(p) ? readFileSync(p) : null,
+				);
+			const snapshot = bytes();
+			const app = wire(
+				(actions, target) =>
+					mockFacts({
+						model:
+							actions.model.action === "send"
+								? actions.model.value
+								: "demo/default",
+						thinking:
+							actions.thinking.action === "send"
+								? actions.thinking.value
+								: "low",
+					})(actions, target),
+				async () => [model],
+			);
+			for (const cwd of [project, dir(join(project, "sub"))]) {
+				const view = await app.menu(
+					{
+						protocolVersion: 1,
+						discovery: true,
+						cwd,
+						user: "demo",
+						session: "sample",
+						assignments: {},
+					},
+					"en",
+				);
+				const panel = view.component(vi.fn(), vi.fn());
+				try {
+					const first = panel.render(104);
+					expect(first.join("")).toMatch(
+						new RegExp(`›   architect +${model} +${thinking}`),
+					);
+					const at = first.findIndex((line) => line.includes("›   architect"));
+					expect(at).toBeGreaterThan(0);
+					expect(first[at + 1]?.split("│")[1]?.trim().split(/ {2,}/)).toEqual([
+						"Project · strong",
+						override ? "My settings" : "Project · strong",
+					]);
+					expect(first.join("")).not.toContain("different-file");
+					for (const key of [
+						"\r",
+						"\x1b",
+						"\t",
+						"\x1b[B",
+						"\r",
+						"\x1b",
+						"\x1b",
+					]) {
+						await panel.handleInput(key);
+						panel.render(104);
+					}
+					expect(panel.render(104)).toEqual(first);
+				} finally {
+					panel.dispose();
+				}
+				expect(bytes()).toEqual(snapshot);
+				expect(status()).toBe(before);
+				const copy = join(settings, "shared", id);
+				expect(readFileSync(copy, "utf8")).toBe(shared);
+				expect(statSync(copy).mode & 0o777).toBe(0o600);
+			}
+		}
+	}
+}, 15000);
