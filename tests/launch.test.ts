@@ -2102,7 +2102,7 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 		expect(await press(enter, enter)).toContain("Enlarge");
 		expect(await press("\x1b[6~", enter)).not.toContain("› Save changes");
 		height = 50;
-		const confirmation = await press("s", "\r");
+		const confirmation = await press("s");
 		for (const part of [
 			path,
 			"Git shows",
@@ -2128,7 +2128,7 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 		expect(details).toContain("Project role override · Thinking: high");
 		await edit(enter);
 		expect(readFileSync(path, "utf8")).toBe(original);
-		expect(await edit("s", enter, enter)).toContain("Saved · Project settings");
+		expect(await edit(enter)).toContain("Saved · Project settings");
 		const group = expectedField(beta, "group", "project");
 		for (const [app, request] of [
 			[a, main],

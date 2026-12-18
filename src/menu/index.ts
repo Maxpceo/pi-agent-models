@@ -808,11 +808,11 @@ export function bindMenu(operations: Operations) {
 						resetView();
 						return card.save().then((result) => receive(card, result));
 					}
-					dialog = undefined;
 					if (key === esc) {
+						dialog = undefined;
 						resetView();
-						return;
 					}
+					return;
 				}
 				const previous = dialog;
 				if (previous === "member" && key === enter && !visible) return;
@@ -2282,15 +2282,7 @@ export function bindMenu(operations: Operations) {
 					redraw();
 					return;
 				}
-				if (
-					dialog === "save" &&
-					!settings &&
-					!direction(key) &&
-					![home, end, enter, esc, "s", "m", "t", "p", "r"].includes(key) &&
-					!(key === "u" && editor?.members.length) &&
-					!(key === "\t" && profile)
-				)
-					return;
+				if (dialog === "save" && key !== enter && key !== esc) return;
 				if (page && key === enter) {
 					page = 0;
 					hidden = confirmed = false;
@@ -2309,7 +2301,7 @@ export function bindMenu(operations: Operations) {
 				let task: Promise<void> | undefined;
 				const prediction = dialog === "model" || dialog === "thinking";
 				if (settings) task = configure(key, visible);
-				else if (key === "\t" && (!dialog || dialog === "save") && profile) {
+				else if (key === "\t" && !dialog && profile) {
 					resetView();
 					settings = "menu";
 					setting = 0;

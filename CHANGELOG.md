@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Ignore card shortcuts in the save summary and its details. Arrow keys no
+  longer dismiss the summary, and `r` no longer resets the draft there.
 - Use a centered, keyboard-driven assignment panel. Narrow lists pin both
   sources; wide lists align them under Model and Thinking. Tab opens sections
   or card settings. Home/End move focus and PgUp/PgDn scroll details.

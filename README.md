@@ -203,8 +203,10 @@ sources below the selected record; wide lists put sources under the values.
   in the selected scope; Enter applies it to the group draft. Repeat to undo.
 - Compare **Current** and **After saving**. The arrows and `s` only move focus:
   **Back** does not leave the card until you press Enter. On **Save changes**,
-  press Enter to review the summary without writing. Esc returns to the card
-  with your draft. Press Enter again on the complete, current summary to save.
+  press Enter to review the summary without writing. Only PgUp/PgDn, Esc and
+  Enter work here. PgUp/PgDn scroll the details. Esc returns to **Save changes**
+  on the card with your draft intact. In details, Enter just brings the summary
+  back. Press Enter on the complete, current summary to save.
   For example, change Thinking from inherited `high` to supported `max`, then
   press End, ↑, Enter, review the summary and press Enter again. My settings
   apply only to your profile in this project until reset. Esc on a draft card

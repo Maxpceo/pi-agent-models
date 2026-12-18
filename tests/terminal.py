@@ -164,7 +164,7 @@ menus = {}
 backgrounds = {(19, 23, 32), (11, 14, 20), (26, 59, 61), (32, 41, 56), (24, 32, 45)}
 
 
-def redraws(fd, output, data, navigation=None):
+def redraws(fd, output, data, navigation=None, observed=None):
     buffer = pending.setdefault(fd, bytearray())
     buffer.extend(data)
     while (end := buffer.find(finish)) >= 0:
@@ -174,6 +174,8 @@ def redraws(fd, output, data, navigation=None):
         if fd not in menus:
             continue
         lines, colors = frame(output)
+        if observed is not None and lines != observed[-1]:
+            observed.append(lines)
         if menus[fd] == "opening":
             if not any("╭" in line or "Loading…" in line or "Read failed" in line for line in lines):
                 continue
@@ -217,13 +219,13 @@ def check_missing_redraw():
 check_missing_redraw()
 
 
-def wait_for(predicate, label, fd=master, output=None, navigation=None):
+def wait_for(predicate, label, fd=master, output=None, navigation=None, observed=None):
     if output is None:
         output = terminal
     end = time.monotonic() + 10
     while time.monotonic() < end:
         if select.select([fd], [], [], 0.05)[0]:
-            redraws(fd, output, os.read(fd, 65536), navigation)
+            redraws(fd, output, os.read(fd, 65536), navigation, observed)
         if fd in menus:
             if begin in pending.get(fd, b""):
                 continue
@@ -281,7 +283,7 @@ def text(output=None):
     return "\n".join(screen(terminal if output is None else output))
 
 
-def key(seq, *expected, unchanged=False, navigation=None):
+def key(seq, *expected, unchanged=False, navigation=None, observed=None):
     previous = len(terminal)
     if seq:
         os.write(master, seq)
@@ -294,7 +296,18 @@ def key(seq, *expected, unchanged=False, navigation=None):
             word in view or word in text().replace("\n", " ") for word in expected
         )
 
-    wait_for(seen, " / ".join(expected), navigation=navigation)
+    wait_for(seen, " / ".join(expected), navigation=navigation, observed=observed)
+
+
+def ignored_keys(*sequences, then):
+    # A no-op need not repaint. Wait for the next command's visible transition
+    # and reject any other screen along the way, even in the same PTY read.
+    observed = [frame(terminal)[0]]
+    for seq in sequences:
+        key(seq, unchanged=True, observed=observed)
+        assert len(observed) == 1, seq
+    key(*then, observed=observed)
+    assert len(observed) == 2, sequences
 
 
 def close(fd=master, output=None):
@@ -727,6 +740,11 @@ def verify_personal():
         key(enter, "Черновик" if ru else "Draft")
         key(b"s", save)
         key(enter, "Enter Сохранить" if ru else "Enter Save")
+        summary = text()
+        ignored_keys(b"r", b"\x1b[13;1:2u", then=(pgdn, "PgUp/PgDn 1/"))
+        key(enter, save)
+        assert text() == summary
+        assert (path.read_bytes() if path.exists() else None) == previous
         key(enter, ("Сохранено" if ru else "Saved") + " · " + mine)
         key(esc, title_bar(ru))
         close()
@@ -841,8 +859,16 @@ def verify_shared():
         key(enter, "Черновик" if ru else "Draft")
         key(b"s", confirm)
         key(enter, confirm, shared, audience, git, publication, str(path))
+        summary = text()
+        ignored_keys(
+            up, down, b"\x1b[D", b"\x1b[C", b"\x1b[H", end, b"\t",
+            b"s", b"m", b"t", b"p", b"r", b"u", then=(pgdn, "PgUp/PgDn 1/"),
+        )
+        ignored_keys(b"u", b"r", then=(b"\x1b[5~", confirm))
+        assert text() == summary
         key(pgdn, "PgUp/PgDn 1/")
         key(enter, confirm)
+        assert text() == summary
         assert (path.read_bytes() if path.exists() else None) == previous
         key(enter, ("Сохранено" if ru else "Saved") + " · " + shared)
         key(esc, title_bar(ru))
@@ -921,6 +947,11 @@ def verify_navigation():
             key(b"m", "› ✓")
             key(b"beta", "› demo/beta")
             key(enter, draft)
+            key(b"t", "› ✓")
+            key(down)
+            key(down, "› off")
+            key(down, "› minimal")
+            key(enter, draft, "minimal")
             for w, h in sizes:
                 resize(w, h)
                 key(None, draft)
@@ -929,9 +960,11 @@ def verify_navigation():
                 move(up, reset, draft)
                 move(down, save, draft)
                 assert "Enter Save" not in text() and "Enter Сохранить" not in text()
-                key(enter, save, "Enter Сохранить" if ru else "Enter Save", "demo/beta")
+                card = text()
+                key(enter, save, "Enter Сохранить" if ru else "Enter Save", "demo/beta", "minimal")
+                ignored_keys(down, b"r", then=(esc, save, draft))
+                assert text() == card
                 assert personal.read_bytes() == empty
-                key(esc, save, draft)
             move(down, back, draft)
             key(enter, "› Остаться" if ru else "› Stay")
             key(esc, draft, "demo/beta")

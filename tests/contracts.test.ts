@@ -2472,16 +2472,14 @@ test.each([4, 7])(
 		height = 50;
 		width = 83;
 		expect(await press(up)).toContain("demo/beta");
-		const full = await press("s", enter);
+		const full = await press("s");
 		for (const text of [path, "Git shows", "after publication", "Enter Save"])
 			expect(full).toContain(text);
 		height = initialHeight;
 		await press(enter);
 		expect(existsSync(path)).toBe(false);
 		height = 50;
-		expect(await press(up, "s", enter, enter)).toContain(
-			"Saved · Project settings",
-		);
+		expect(await press(up, "s", enter)).toContain("Saved · Project settings");
 		expect(readFileSync(other, "utf8")).toBe("untouched");
 		expect(JSON.parse(readFileSync(path, "utf8")).roles.architect.model).toBe(
 			"demo/beta",
@@ -2685,7 +2683,7 @@ test("access refusal retains the draft and a lost reply rereads without rotating
 			throw Error("lost acknowledgement");
 		});
 	try {
-		expect(await one("s", enter, enter)).toContain("Saved · My settings");
+		expect(await one(enter)).toContain("Saved · My settings");
 		expect(await app.api.resolveLaunch(input)).toMatchObject({
 			model: { source: "role", value: "demo/beta" },
 		});
@@ -3227,7 +3225,7 @@ test("personal draft stays retryable when a required shared field becomes unread
 		expect(refused).toContain("Save changes");
 		expect(existsSync(file)).toBe(false);
 		writeFileSync(path, source);
-		expect(await edit("s", enter, enter)).toContain("Saved · My settings");
+		expect(await edit(enter)).toContain("Saved · My settings");
 		expect(JSON.parse(readFileSync(file, "utf8")).roles.architect).toEqual({
 			model: "demo/beta",
 		});
@@ -3422,11 +3420,9 @@ test.each([false, true])(
 			expect(review).toContain("Project file changes. Git shows the change.");
 			expect(review.replaceAll("\n", "")).toContain(path);
 			expect(review).toContain("after publication");
-			await edit(up);
+			expect(await edit(up, "s")).toEqual(review);
 			expect(existsSync(path)).toBe(false);
-			expect(await edit("s", enter, enter)).toContain(
-				"Saved · Project settings",
-			);
+			expect(await edit(enter)).toContain("Saved · Project settings");
 			expect(
 				JSON.parse(readFileSync(path, "utf8"))[group ? "groups" : "roles"][
 					group ? "strong" : "architect"
@@ -4238,12 +4234,21 @@ test("changing language re-renders a failed save without replacing its draft or 
 		const failed = await press(down, down, enter, "s", enter, enter);
 		expect(failed).toContain("No write access");
 		expect(failed).toContain("· off");
-		const changed = await press("\t", enter, nextOption, nextOption, enter);
+		expect(await press("\t")).toEqual(failed);
+		const changed = await press(
+			esc,
+			"\t",
+			enter,
+			nextOption,
+			nextOption,
+			enter,
+		);
 		expect(changed).toContain("Нет права записи");
 		expect(changed).not.toContain("No write access");
-		expect(changed).toContain("· off");
+		expect(changed).toContain("high → off");
+		expect(await press(enter)).toContain("· off");
 		expect(existsSync(file)).toBe(false);
-		const options = await press("t");
+		const options = await press(esc, "t");
 		for (const level of levels) expect(options).toContain(level);
 		expect(options).toContain("› ✓ off");
 		expect(options).toContain("Следовать Pi");
@@ -4679,7 +4684,8 @@ test("Save focus does not leave the card; an unrendered summary cannot write and
 	expect(existsSync(file)).toBe(false);
 	expect(frame()).toContain("Enter Save");
 	expect(await press(esc)).toEqual(card);
-	expect(await press(enter)).toContain("Enter Save");
+	expect(await press(enter, down, "r")).toContain("Enter Save");
+	expect(await press(esc)).toEqual(card);
 	expect(await press(down)).toContain("› Back");
 	expect(await press(enter)).toContain("› Stay");
 	expect(await press(enter)).toContain("› Model");
@@ -4690,6 +4696,78 @@ test("Save focus does not leave the card; an unrendered summary cannot write and
 	expect(existsSync(file)).toBe(false);
 	expect(await press(enter)).toContain("Saved · My settings");
 });
+test.each([
+	["en", "roles", "architect"],
+	["ru", "groups", "strong"],
+] as const)(
+	"%s save summary ignores card commands for %s: %s",
+	async (lang, section, name) => {
+		const { app, file, backup } = editing();
+		const { panel, press, frame } = terminal(
+			await app.menu(strong, lang),
+			104,
+			36,
+		);
+		const open = section === "roles" ? enter : "g";
+		const card = await press(open, ...selectBeta, "s");
+		expect(card).toContain(
+			lang === "ru" ? "› Сохранить изменения" : "› Save changes",
+		);
+		expect(card).toContain(lang === "ru" ? "Черновик" : "Draft");
+		expect(card).toContain("demo/beta");
+		const summary = await press(enter);
+		expect(summary).toContain(lang === "ru" ? "Enter Сохранить" : "Enter Save");
+		expect(summary).toContain("demo/beta");
+		const ignored = [
+			down,
+			up,
+			"\x1b[D",
+			"\x1b[C",
+			homeKey,
+			endKey,
+			"\t",
+			"s",
+			"m",
+			"t",
+			"p",
+			"r",
+			"u",
+			"\x1b[13;1:2u",
+		];
+		for (const key of ignored) expect(await press(key)).toEqual(summary);
+		expect(await press(esc)).toEqual(card);
+		expect(existsSync(file)).toBe(false);
+		expect(await press(enter)).toEqual(summary);
+		const details = await press(pgDown);
+		expect(details).not.toEqual(summary);
+		for (const key of ignored) expect(await press(key)).toEqual(details);
+		expect(await press(pgUp)).toEqual(summary);
+		expect(await press(pgDown)).toEqual(details);
+		expect(await press(esc)).toEqual(card);
+		expect(existsSync(file)).toBe(false);
+		expect(await press(enter)).toEqual(summary);
+		expect(await press(pgDown)).toEqual(details);
+		await panel.handleInput(enter);
+		await panel.handleInput(enter);
+		expect(existsSync(file)).toBe(false);
+		expect(frame()).toEqual(summary);
+		expect(await press(pgDown)).toEqual(details);
+		await panel.handleInput(enter);
+		await panel.handleInput("r");
+		await panel.handleInput(enter);
+		expect(existsSync(file)).toBe(false);
+		expect(frame()).toEqual(summary);
+		// Ignored keys must not invalidate the visible confirmation between paints.
+		for (const key of ignored) await panel.handleInput(key);
+		expect(existsSync(file)).toBe(false);
+		expect(existsSync(backup)).toBe(false);
+		await panel.handleInput(enter);
+		expect(JSON.parse(readFileSync(file, "utf8"))[section][name]).toEqual({
+			model: "demo/beta",
+		});
+		expect(existsSync(backup)).toBe(false);
+	},
+);
 test.each(["en", "ru"] as const)(
 	"%s assignment frames: focus, inheritance, equal high, compact discard and redraw",
 	async (lang) => {
@@ -6397,6 +6475,7 @@ test.each([true, false])(
 			const updated = await press(enter);
 			expect(updated).toContain("Settings changed. Review");
 			expect(updated).toContain("demo/beta · off");
+			expect(await press("r")).toEqual(updated);
 			expect(existsSync(file)).toBe(false);
 			if (confirm) {
 				await press(enter);
