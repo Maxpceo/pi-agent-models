@@ -2,17 +2,31 @@
 
 ## Unreleased
 
+- Ignore card shortcuts in the save summary and its details. Arrow keys no
+  longer dismiss the summary, and `r` no longer resets the draft there.
+- Use a centered, keyboard-driven assignment panel. Narrow lists pin both
+  sources; wide lists align them under Model and Thinking. Tab opens sections
+  or card settings. Home/End move focus and PgUp/PgDn scroll details.
+- Show the current and proposed launch, destination, group impact and exceptions.
+  Enter on ✓ preserves inheritance. Esc asks before discarding a draft.
+- Keep the menu opaque and the selection visible during loading and resizing.
+  Moving to **Back** or **Save changes** no longer replaces the card. Arrows
+  and `s` only move focus. Enter opens the summary, a separate Enter confirms,
+  and Esc returns to the draft.
+- Require a visible summary at 38×16 or larger, review of all required pages,
+  and fresh confirmation after a changed forecast. Keep
+  separate member saves and recheck pending group edits before writing.
+- Fix a false first-save conflict when a new profile has a symlinked parent.
 - Navigate and fold groups, search agents and provider/model IDs independently
   and return to each cursor with the keyboard. The group editor now opens with
   Enter on its heading (or `g` in a single-agent preview), not →. Choose Auto,
   English or Русский from Settings without restarting Pi. The menu language
   is shared across projects in one profile, with conflict checks and atomic saves.
 
-- Preserve independent personal and shared edits across linked worktrees.
-  Choose between saved and draft assignments per conflicting field, or
-  cancel without losing the draft. Saves wait briefly for another writer
-  and reread both settings files after each choice. Compatibility is
-  checked before writing.
+- Allow one editor per project across sessions and linked worktrees without
+  blocking launches. Refuse stale assignment and language saves instead of
+  merging or offering version choices. Keep drafts on failure and reread
+  published settings after a lost response.
 
 - Edit shared role and group assignments from any linked worktree. The menu
   previews the main checkout path and asks for confirmation. Both protocol 1

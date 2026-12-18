@@ -93,15 +93,6 @@ export function assess(
 }
 
 export type Layer = NonNullable<Assignments[Scope]>;
-export type FieldConflict = {
-	kind: keyof Layer;
-	name: string;
-	field: Field;
-	saved: string | undefined;
-	draft: string | undefined;
-};
-export type Resolution = FieldConflict & { keep: "saved" | "draft" };
-
 export function differences(
 	fields: Record<Field, Selection>,
 	header: Record<Field, Selection> | null,
@@ -114,57 +105,18 @@ export function differences(
 	});
 }
 
-// A decision applies to the saved value the user saw, even when a later
-// writer restores the original base while the question is open.
-export function reconcileValue(
-	before: string | undefined,
-	current: string | undefined,
-	next: string | undefined,
-	answer?: Pick<Resolution, "saved" | "keep">,
-) {
-	if (before === next || current === next) return "saved";
-	if ((answer ? answer.saved : before) !== current) return "conflict";
-	return answer?.keep ?? "draft";
-}
-
-// Absence is a value here: removing an override must survive a concurrent
-// change to its neighbour, but may not overwrite a change to the same field.
-export function reconcile(
-	base: Layer,
-	saved: Layer,
-	draft: Layer,
-	answers: readonly Resolution[] = [],
-): Required<Layer> | FieldConflict {
-	const merged: Required<Layer> = { roles: {}, groups: {} };
+export function changedAssignments(base: Layer, draft: Layer) {
 	for (const kind of ["roles", "groups"] as const) {
-		const names = new Set(
-			[base, saved, draft].flatMap((layer) => Object.keys(layer[kind] ?? {})),
-		);
+		const names = new Set([
+			...Object.keys(base[kind] ?? {}),
+			...Object.keys(draft[kind] ?? {}),
+		]);
 		for (const name of names) {
-			const pair: Pair<string> = {};
 			for (const field of ["model", "thinking"] as const) {
-				const before = base[kind]?.[name]?.[field];
-				const current = saved[kind]?.[name]?.[field];
-				const next = draft[kind]?.[name]?.[field];
-				const answer = answers.findLast(
-					(a) =>
-						a.kind === kind &&
-						a.name === name &&
-						a.field === field &&
-						a.draft === next,
-				);
-				const decision = reconcileValue(before, current, next, answer);
-				if (decision === "conflict")
-					return { kind, name, field, saved: current, draft: next };
-				const value = decision === "saved" ? current : next;
-				if (value !== undefined) pair[field] = value;
+				if (base[kind]?.[name]?.[field] !== draft[kind]?.[name]?.[field])
+					return true;
 			}
-			if (Object.keys(pair).length)
-				Object.defineProperty(merged[kind], name, {
-					value: pair,
-					enumerable: true,
-				});
 		}
 	}
-	return merged;
+	return false;
 }

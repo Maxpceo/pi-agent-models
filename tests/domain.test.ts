@@ -171,110 +171,33 @@ test("only an explicitly compatible pair passes; no implicit downgrade", () => {
 	expect(assess("demo/plain", "off", plain, unrestricted)).toBeNull();
 });
 
-test("personal reconciliation merges sparse pairs without restoring a removed field", async () => {
-	const { reconcile } = await import("../src/domain/index.js");
-	const group = { groups: { strong: { model: "demo/beta" } } };
+test("assignment changes compare fields independent of key order, without restoring a removal", async () => {
+	const { changedAssignments } = await import("../src/domain/index.js");
 	const base = { roles: { architect: { model: "pi", thinking: "high" } } };
-	const draft = { roles: { architect: { thinking: "high" } } };
-	const disk = {
-		roles: { architect: { model: "pi", thinking: "off" } },
-		...group,
-	};
-	expect(reconcile(base, disk, draft)).toEqual({
-		roles: { architect: { thinking: "off" } },
-		...group,
-	});
-	expect(reconcile(base, {}, {})).toEqual({ roles: {}, groups: {} });
 	expect(
-		reconcile(base, { roles: { architect: { model: "demo/alpha" } } }, draft),
-	).toStrictEqual({
-		kind: "roles",
-		name: "architect",
-		field: "model",
-		saved: "demo/alpha",
-		draft: undefined,
-	});
-	expect(reconcile(base, {}, disk)).toStrictEqual({
-		kind: "roles",
-		name: "architect",
-		field: "thinking",
-		saved: undefined,
-		draft: "off",
-	});
-	expect(reconcile({}, group, group)).toEqual({ roles: {}, ...group });
-	expect(
-		reconcile({}, {}, JSON.parse('{"roles":{"__proto__":{"model":"pi"}}}')),
-	).toEqual(JSON.parse('{"roles":{"__proto__":{"model":"pi"}},"groups":{}}'));
-});
-
-test("shared removal merges with an independent Thinking change while a personal group still wins", async () => {
-	const { reconcile } = await import("../src/domain/index.js");
-	const before = { roles: { architect: { model: "pi", thinking: "low" } } };
-	const merged = reconcile(
-		before,
-		{ roles: { architect: { model: "pi", thinking: "off" } } },
-		{ roles: { architect: { thinking: "low" } } },
-	);
-	expect(merged).toEqual({
-		roles: { architect: { thinking: "off" } },
-		groups: {},
-	});
-	if ("field" in merged) throw Error();
-	expect(
-		pick({
-			project: merged,
-			personal: { groups: { strong: { model: "demo/beta" } } },
+		changedAssignments(base, {
+			roles: { architect: { thinking: "high", model: "pi" } },
+			groups: {},
 		}),
-	).toEqual({
-		model: { ...group, scope: "personal", value: "demo/beta" },
-		thinking: { ...role, value: "off" },
-	});
+	).toBe(false);
+	expect(
+		changedAssignments(base, { roles: { architect: { thinking: "high" } } }),
+	).toBe(true);
+	expect(
+		changedAssignments({}, { groups: { strong: { thinking: "off" } } }),
+	).toBe(true);
+	expect(
+		changedAssignments(
+			{},
+			JSON.parse('{"roles":{"__proto__":{"model":"pi"}}}'),
+		),
+	).toBe(true);
+	expect(
+		changedAssignments({ roles: { constructor: { model: "pi" } } }, {}),
+	).toBe(true);
 });
-
-test.each(["saved", "draft"] as const)(
-	"reconcile binds %s to the shown field and persisted assignment, not the original base",
-	async (keep) => {
-		const { reconcile } = await import("../src/domain/index.js");
-		const base = { groups: { strong: { model: "demo/alpha" } } };
-		const draft = { groups: { strong: { model: "pi", thinking: "high" } } };
-		const conflict = {
-			kind: "groups",
-			name: "strong",
-			field: "model",
-			saved: undefined,
-			draft: "pi",
-		} as const;
-		expect(reconcile(base, {}, draft)).toStrictEqual(conflict);
-		const answers = [{ ...conflict, keep }];
-		expect(reconcile(base, {}, draft, answers)).toEqual({
-			roles: {},
-			groups: {
-				strong: keep === "saved" ? { thinking: "high" } : draft.groups.strong,
-			},
-		});
-		expect(reconcile(base, base, draft, answers)).toEqual({
-			...conflict,
-			saved: "demo/alpha",
-		});
-		expect(reconcile(base, draft, draft, answers)).toEqual({
-			roles: {},
-			...draft,
-		});
-		expect(
-			reconcile(
-				base,
-				{ groups: { strong: { thinking: "off" } } },
-				draft,
-				answers,
-			),
-		).toEqual({ ...conflict, field: "thinking", saved: "off", draft: "high" });
-	},
-);
-
-test("group differences compare only known values and reconcile modes, not display languages", async () => {
-	const { differences, reconcileValue } = await import(
-		"../src/domain/index.js"
-	);
+test("group differences compare only known values", async () => {
+	const { differences } = await import("../src/domain/index.js");
 	const header = select({ project }, null, "strong");
 	expect(differences(pick({ project }), header)).toEqual(["thinking"]);
 	expect(differences(pick({}), header)).toEqual([]);
@@ -290,16 +213,4 @@ test("group differences compare only known values and reconcile modes, not displ
 			header,
 		),
 	).toEqual(["model", "thinking"]);
-	expect(reconcileValue("auto", "ru", "en")).toBe("conflict");
-	expect(reconcileValue("auto", "ru", "ru")).toBe("saved");
-	expect(reconcileValue("auto", "ru", "auto")).toBe("saved");
-	expect(reconcileValue("auto", "auto", "en")).toBe("draft");
-	for (const keep of ["saved", "draft"] as const) {
-		expect(reconcileValue("auto", "ru", "en", { saved: "ru", keep })).toBe(
-			keep,
-		);
-		expect(reconcileValue("auto", "auto", "en", { saved: "ru", keep })).toBe(
-			"conflict",
-		);
-	}
 });

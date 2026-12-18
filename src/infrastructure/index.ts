@@ -69,6 +69,15 @@ function profilePath() {
 async function canonicalIfPresent(path: string) {
 	return (await metadata(path)) ? realpath(path) : path;
 }
+// Keep the same identity when a lock creates a missing profile below a link.
+async function canonicalProfile(root: string) {
+	const suffix: string[] = [];
+	while (!(await metadata(root))) {
+		suffix.unshift(basename(root));
+		root = dirname(root);
+	}
+	return join(await realpath(root), ...suffix);
+}
 async function nearest(cwd: string, personal: string[], stopBefore?: string) {
 	let marker: string | null = null;
 	for (let root = cwd; ; root = dirname(root)) {
@@ -152,6 +161,9 @@ async function gitRoots(cwd: string, output: string, read: typeof gitRead) {
 	}
 	return { identity, taskRoot, sharedRoot };
 }
+function personalFile(profile: string, project: string) {
+	return join(profile, "agent-models/projects", `${project}.json`);
+}
 export async function findProject(
 	request: ProjectRequest,
 	read = gitRead,
@@ -161,7 +173,7 @@ export async function findProject(
 		if (!isAbsolute(request.cwd)) return { error };
 		const cwd = await realpath(request.cwd);
 		const profile = profilePath();
-		const profileDir = await canonicalIfPresent(profile);
+		const profileDir = await canonicalProfile(profile);
 		if ((await metadata(profileDir))?.isDirectory() === false) return { error };
 		const personal = [profileDir];
 		error = "git";
@@ -225,11 +237,7 @@ export async function findProject(
 			taskRoot,
 			catalogDir,
 			profile,
-			personalFile: join(
-				profileDir,
-				"agent-models/projects",
-				`${project}.json`,
-			),
+			personalFile: personalFile(profileDir, project),
 		};
 	} catch {
 		return { error };
@@ -246,15 +254,14 @@ export const storage = createStorage(gitRead);
 export const languageStorage: LanguageStorage = {
 	...storage.language,
 	read: storage.read,
-	async file() {
-		// Resolve existing ancestors before the lock can create a missing profile.
-		let root = profilePath();
-		const suffix = ["agent-models/settings.json"];
-		while (!(await metadata(root))) {
-			suffix.unshift(basename(root));
-			root = dirname(root);
-		}
-		return join(await realpath(root), ...suffix);
+	async file(project) {
+		const profile = await canonicalProfile(profilePath());
+		if (
+			project &&
+			personalFile(profile, project.project) !== project.personalFile
+		)
+			throw Error("profile");
+		return join(profile, "agent-models/settings.json");
 	},
 	auto() {
 		const { LC_ALL, LC_MESSAGES, LANG } = process.env;

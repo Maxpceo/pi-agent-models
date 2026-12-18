@@ -189,7 +189,9 @@ const lab = (marked = true) => {
 		return { answer, child };
 	}
 	const data: Input = { ...sample, cwd, protocolVersion: 1 };
+	const editor: { dispose?: () => void } = {};
 	function cleanup() {
+		editor.dispose?.();
 		try {
 			expect(read("attempts")).toBe("");
 		} finally {
@@ -198,6 +200,7 @@ const lab = (marked = true) => {
 		}
 	}
 	return {
+		editor,
 		run,
 		read,
 		write,
@@ -414,7 +417,9 @@ test.each(cases)(
 					() => {},
 				)
 				.render(38);
-			expect(lines.slice(1, 6)).toEqual([
+			expect(
+				lines.slice(3, 8).map((line) => line.slice(2, -2).trimEnd()),
+			).toEqual([
 				"› architect",
 				`Model: ${model}`,
 				`  ${labels[source]}`,
@@ -554,33 +559,40 @@ test("Bash rejects malformed, ambiguous or unsuccessful responses before executi
 	}
 }, 15000);
 
-test("narrow Pi menu, keyboard, and live process isolation", () => {
-	const t = lab();
-	try {
-		const before = t.settings();
-		t.write("request.json", JSON.stringify(t.data));
-		const result = spawnSync(
-			"python3",
-			[
-				"-B",
-				resolve("tests/terminal.py"),
-				resolve("tests/extension.mjs"),
-				resolve("tests/launch.sh"),
-				...service,
-			],
-			{ cwd: t.cwd, env: t.env, encoding: "utf8", timeout: 65000 },
-		);
-		expect(result.error).toBeUndefined();
-		expect(result.status, result.stderr).toBe(0);
-		const trace = JSON.parse(t.read("menu-build"));
-		expect(trace.version).toBe(pkg.version);
-		expect(trace.path).toBe(buildPath(".", "dist/startup/wire.js", "wire.js"));
-		console.log(result.stdout.trim());
-		expect(t.settings()).toEqual(before);
-	} finally {
-		t.cleanup();
-	}
-}, 70000);
+test.each([38, 83])(
+	"%i-column Pi menu, keyboard, and live process isolation",
+	(width) => {
+		const t = lab();
+		try {
+			const before = t.settings();
+			t.write("request.json", JSON.stringify(t.data));
+			const result = spawnSync(
+				"python3",
+				[
+					"-B",
+					resolve("tests/terminal.py"),
+					String(width),
+					resolve("tests/extension.mjs"),
+					resolve("tests/launch.sh"),
+					...service,
+				],
+				{ cwd: t.cwd, env: t.env, encoding: "utf8", timeout: 65000 },
+			);
+			expect(result.error).toBeUndefined();
+			expect(result.status, result.stderr).toBe(0);
+			const trace = JSON.parse(t.read("menu-build"));
+			expect(trace.version).toBe(pkg.version);
+			expect(trace.path).toBe(
+				buildPath(".", "dist/startup/wire.js", "wire.js"),
+			);
+			console.log(result.stdout.trim());
+			expect(t.settings()).toEqual(before);
+		} finally {
+			t.cleanup();
+		}
+	},
+	70000,
+);
 
 function buildPath(root: string, entry: string, file: string) {
 	const path = realpathSync(resolve(root, entry));
@@ -677,8 +689,20 @@ async function measure(t: Lab, root: string) {
 			kind: "list",
 			groups: [{ name: "strong", roles: [{ role }] }],
 		});
-		expect(lines).toContain(`› ${role}`);
-		expect(lines).toContain("Model: demo/alpha");
+		// The CI timing comparison also renders the previous revision's stacked layout.
+		if (root !== "." && lines.includes(`› ${role}`)) {
+			expect(lines[lines.indexOf(`› ${role}`) + 1]).toBe("Model: demo/alpha");
+		} else if (lines.some((line) => line.includes(`›   ${role}`))) {
+			const index = lines.findIndex((line) => line.includes(`›   ${role}`));
+			expect(lines[index + 1]).toMatch(/demo\/alpha +high ◆/);
+			expect(lines.join("")).toMatch(/Model +Project · Group: strong/);
+			expect(lines.join("")).toMatch(/Thinking +Project · Role/);
+		} else {
+			expect(lines).toContain(`  › ${role}`);
+			expect(lines[lines.indexOf(`  › ${role}`) + 1]).toBe(
+				"demo/alpha          Thinking: high ◆",
+			);
+		}
 		expect(decision).toMatchObject({
 			kind: "allowed",
 			role,
@@ -904,7 +928,7 @@ test("linked task discovery: reverse duplicate order, no verification or child u
 				groups: [],
 				conflicts: ["architect"],
 			});
-			expect(view.component(vi.fn(), vi.fn()).render(38)).toContain(
+			expect(view.component(vi.fn(), vi.fn()).render(38).join(" ")).toContain(
 				"Name conflict: architect",
 			);
 			expect(t.bash(request, cwd).status).toBe(1);
@@ -1568,13 +1592,18 @@ async function editCard(t: Lab, input: Input | DiscoveryInput, group = false) {
 		fixtureFacts(input.cwd, { ...t.env, EXPECTED_SESSION: input.session }),
 		fixtureModels,
 	);
+	t.editor.dispose?.();
 	const panel = (await menu(input, "en")).component(vi.fn(), vi.fn());
+	t.editor.dispose = panel.dispose;
 	const press = async (...keys: string[]) => {
 		for (const key of keys) {
 			await panel.handleInput(key);
 			panel.render(100);
 		}
-		return panel.render(100).join("\n");
+		return panel
+			.render(100)
+			.map((line) => line.slice(5, -5).trimEnd())
+			.join("\n");
 	};
 	expect(await press(group ? groupKey : enter)).toContain("My settings");
 	return press;
@@ -1688,13 +1717,13 @@ test("personal group edits cross worktrees but not profiles, projects, clones or
 			current: { model: inheritedModel },
 		});
 		const cancel = await editCard(t, input, true);
-		await cancel("m", down, enter, cancelKey);
+		await cancel("m", "beta", enter, cancelKey, down, enter);
 		expect(existsSync(file)).toBe(false);
 		const edit = await editCard(t, input, true);
-		const forecast = await edit("m", down, enter);
+		const forecast = await edit("m", "beta", enter);
 		expect(forecast).toContain("code-reviewer");
 		expect(forecast).toContain("Model: demo/beta · Personal · Group: strong");
-		expect(await edit("s")).toContain("Saved · My settings");
+		expect(await edit("s", "\r", "\r")).toContain("Saved · My settings");
 		const disk = readFileSync(file, "utf8");
 		expect(JSON.parse(disk)).toEqual({
 			version: 1,
@@ -1751,14 +1780,14 @@ test("personal group edits cross worktrees but not profiles, projects, clones or
 		vi.stubEnv("PI_CODING_AGENT_DIR", original);
 		t.env.PI_CODING_AGENT_DIR = original;
 		const reset = await editCard(t, reviewer, true);
-		await reset("r", "s");
+		await reset("r", "s", "\r", "\r");
 		expect(await session.api.resolveLaunch(task)).toMatchObject({
 			kind: "allowed",
 			model: inheritedModel,
 		});
 		await baseline(t.cwd);
 		const again = await editCard(t, task, true);
-		await again("m", down, enter, "s");
+		await again("m", "beta", enter, "s", "\r", "\r");
 		main("worktree", "remove", "--force", linked);
 		const moved = join(t.home, "moved");
 		renameSync(t.cwd, moved);
@@ -1801,7 +1830,9 @@ test.each([true, false])(
 			};
 			t.env.EXPECTED_PROJECT = digest(t.cwd);
 			const edit = await editCard(t, input);
-			expect(await edit("t", enter, "s")).toContain("Saved");
+			expect(
+				await edit("t", "\x1b[H", down, down, enter, "s", "\r", "\r"),
+			).toContain("Saved");
 			expect(
 				JSON.parse(
 					readFileSync(settingsPath(t, t.env.EXPECTED_PROJECT), "utf8"),
@@ -1853,9 +1884,11 @@ test("personal Pi and removal diverge after initially equal model and Thinking; 
 		defaults("alpha", "high");
 		const edit = await editCard(t, input);
 		const file = settingsPath(t, digest(t.cwd));
-		const modelPi = ["m", down, down, down, enter];
-		const thinkingPi = ["t", ...Array(5).fill(down), enter];
-		expect(await edit(...modelPi, "s")).toContain("Personal · Role · Pi");
+		const modelPi = ["m", "\x1b[H", down, enter];
+		const thinkingPi = ["t", "\x1b[H", down, enter];
+		expect(await edit(...modelPi, "s", "\r", "\r")).toContain(
+			"Personal · Role · Pi",
+		);
 		const groupHigh = expectedField("high", "group");
 		await assignmentLaunch(
 			t,
@@ -1865,7 +1898,7 @@ test("personal Pi and removal diverge after initially equal model and Thinking; 
 			["--thinking", "high"],
 		);
 		const group = await editCard(t, input, true);
-		await group("m", down, enter, "s");
+		await group("m", "beta", enter, "s", "\r", "\r");
 		defaults("extended", "medium");
 		await assignmentLaunch(
 			t,
@@ -1876,9 +1909,9 @@ test("personal Pi and removal diverge after initially equal model and Thinking; 
 		);
 		const clear = await editCard(t, input);
 		expect(await clear("m")).toContain(
-			"Remove override · Model: demo/beta · Personal · Group: strong",
+			"Model: demo/beta · Personal · Group: strong",
 		);
-		await clear(...Array(4).fill(down), enter, "s");
+		await clear("\x1b[H", enter, "s", "\r", "\r");
 		const groupBeta = expectedField(beta, "group");
 		await assignmentLaunch(t, input, groupBeta, groupHigh, [
 			"--model",
@@ -1886,7 +1919,7 @@ test("personal Pi and removal diverge after initially equal model and Thinking; 
 			"--thinking",
 			"high",
 		]);
-		await clear(...thinkingPi, "s");
+		await clear(...thinkingPi, "s", "\r", "\r");
 		await assignmentLaunch(
 			t,
 			input,
@@ -1896,7 +1929,7 @@ test("personal Pi and removal diverge after initially equal model and Thinking; 
 		);
 		defaults("alpha", "high");
 		const changedGroup = await editCard(t, input, true);
-		await changedGroup("t", enter, "s");
+		await changedGroup("t", "\x1b[H", down, down, enter, "s", "\r", "\r");
 		await assignmentLaunch(
 			t,
 			input,
@@ -1906,9 +1939,9 @@ test("personal Pi and removal diverge after initially equal model and Thinking; 
 		);
 		const remove = await editCard(t, input);
 		expect(await remove("t")).toContain(
-			"Remove override · Thinking: off · Personal · Group: strong",
+			"Thinking: off · Personal · Group: strong",
 		);
-		await remove(...Array(6).fill(down), enter, "s");
+		await remove("\x1b[H", enter, "s", "\r", "\r");
 		await assignmentLaunch(t, input, groupBeta, expectedField("off", "group"), [
 			"--model",
 			beta,
@@ -1917,7 +1950,9 @@ test("personal Pi and removal diverge after initially equal model and Thinking; 
 		]);
 		chmodSync(file, 0o400);
 		try {
-			expect(await remove("m", enter, "s")).toContain("No write access");
+			expect(await remove("m", "alpha", enter, "s", "\r", "\r")).toContain(
+				"No write access",
+			);
 		} finally {
 			chmodSync(file, 0o600);
 		}
@@ -2036,19 +2071,64 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 			expect(await app.api.preview(request)).toMatchObject({
 				current: { model: inheritedModel, thinking: inheritedThinking },
 			});
-		const edit = await editCard(t, task, true);
-		const preview = await edit("p", down, enter, "m", down, enter, "s");
-		expect(preview.replaceAll("\n", "")).toContain(path);
-		expect(preview).toContain(
-			"After saving\nModel: demo/beta\n  Project · Group: strong\nThinking: low\n  Project · Group: strong",
+		const linkedMenu = wire(fixtureFacts(cwd, { ...t.env }), fixtureModels);
+		let height = 50;
+		const screen = (await linkedMenu.menu(task, "en")).component(
+			vi.fn(),
+			vi.fn(),
+			() => height,
 		);
-		expect(preview).toContain(
-			"architect\nModel: demo/beta · Project · Group: strong\nThinking: high ◆ · Project · Role\nRole overrides group",
+		t.editor.dispose = screen.dispose;
+		const press = async (...keys: string[]) => {
+			let frame = "";
+			for (const key of keys) {
+				await screen.handleInput(key);
+				frame = screen
+					.render(83)
+					.map((line) => (height < 10 ? line : line.slice(5, -5).trimEnd()))
+					.join("");
+			}
+			return frame;
+		};
+		const up = "\x1b[A";
+		expect(await press(down, enter, up, enter, down, enter)).toContain(
+			"› Where to save changes? Project settings",
 		);
-		expect(preview).toContain("Project role override · Thinking: high");
-		await edit(cancelKey);
+		expect(
+			await press(down, enter, down, enter, "\x1b[F", up, enter),
+		).toContain("› Save changes");
+		height = 4;
+		expect(screen.render(35).join("")).toContain("Enlarge");
+		expect(await press(enter, enter)).toContain("Enlarge");
+		expect(await press("\x1b[6~", enter)).not.toContain("› Save changes");
+		height = 50;
+		const confirmation = await press("s");
+		for (const part of [
+			path,
+			"Git shows",
+			"after publication",
+			"› Save changes",
+		])
+			expect(confirmation).toContain(part);
+		expect(confirmation).not.toContain(join(linked, filename));
+		height = 4;
+		await press(enter, cancelKey, "s", enter, enter);
 		expect(readFileSync(path, "utf8")).toBe(original);
-		expect(await edit("s", enter)).toContain("Saved · Project settings");
+		expect(readFileSync(join(linked, filename), "utf8")).toBe(foreign);
+		expect(index()).toEqual(before);
+		screen.dispose();
+		const edit = await editCard(t, task, true);
+		const preview = await edit("p", down, enter, "m", "beta", enter, "s", "\r");
+		expect(preview.replaceAll("\n", "")).toContain(path);
+		expect(preview).toContain("demo/beta · low · 1/1");
+		expect(preview).toContain("→ architect · Project");
+		const details = await edit("\x1b[6~");
+		expect(details).toContain("Model: demo/beta · Project · Group: strong");
+		expect(details).toContain("Thinking: high ◆ · Project · Role");
+		expect(details).toContain("Project role override · Thinking: high");
+		await edit(enter);
+		expect(readFileSync(path, "utf8")).toBe(original);
+		expect(await edit(enter)).toContain("Saved · Project settings");
 		const group = expectedField(beta, "group", "project");
 		for (const [app, request] of [
 			[a, main],
@@ -2075,7 +2155,19 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 		});
 		writeFileSync(rules, policy);
 		const role = await editCard(t, task);
-		await role("p", down, enter, "t", enter, "s", enter);
+		await role(
+			"p",
+			down,
+			enter,
+			"t",
+			"\x1b[H",
+			down,
+			down,
+			enter,
+			"s",
+			enter,
+			enter,
+		);
 		const off = expectedField("off", "role", "project");
 		await assignmentLaunch(
 			t,
@@ -2085,7 +2177,7 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 			["--model", beta, "--thinking", "off"],
 			a,
 		);
-		await role("m", down, down, down, enter, "s", enter);
+		await role("m", "\x1b[H", down, enter, "s", enter, enter);
 		await assignmentLaunch(
 			t,
 			task,
@@ -2094,7 +2186,7 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 			["--thinking", "off"],
 			b,
 		);
-		await role("m", down, down, down, down, enter, "s", enter);
+		await role("m", "\x1b[H", enter, "s", enter, enter);
 		await assignmentLaunch(
 			t,
 			task,
@@ -2103,7 +2195,7 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 			["--model", beta, "--thinking", "off"],
 			b,
 		);
-		await role("t", ...Array(6).fill(down), enter, "s", enter);
+		await role("t", "\x1b[H", enter, "s", enter, enter);
 		const low = expectedField("low", "group", "project");
 		await assignmentLaunch(
 			t,
@@ -2114,15 +2206,24 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 			a,
 		);
 		const mine = await editCard(t, main);
-		await mine("m", enter, "s");
+		await mine("m", "alpha", enter, "s", "\r", "\r");
 		const personal = settingsPath(t, digest(join(t.cwd, ".git")));
 		const saved = readFileSync(personal);
 		const override = await editCard(t, task);
-		const review = await override("p", down, enter, "m", down, enter, "s");
-		expect(review).toContain("Model: demo/beta\nThinking: Not set");
-		expect(review).toContain(
-			"After saving\nModel: demo/alpha\n  Personal · Role\nThinking: low\n  Project · Group: strong",
+		const review = await override(
+			"p",
+			down,
+			enter,
+			"m",
+			"beta",
+			enter,
+			"s",
+			"\r",
 		);
+		expect(review).toContain("Model: demo/beta");
+		expect(review).toContain("demo/alpha · low");
+		expect(review).toContain("Model · Personal · Role");
+		expect(review).toContain("Thinking · Project · Group: strong");
 		expect(review).toContain("Remove the override in My settings");
 		await override(enter);
 		await assignmentLaunch(
@@ -2188,7 +2289,7 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 }, 60000);
 
 test.each(["personal", "project"] as const)(
-	"both %s conflict decisions reach Pi from disk, including omitted flags and a fresh refusal",
+	"a %s draft never reaches Pi before save or after a stale refusal, including omitted flags and a fresh refusal",
 	async (scope) => {
 		const t = lab();
 		try {
@@ -2197,37 +2298,35 @@ test.each(["personal", "project"] as const)(
 				scope === "project"
 					? join(t.cwd, ".pi/agent-models.json")
 					: settingsPath(t, digest(t.cwd));
-			const switchScope = scope === "project" ? ["p", down, enter] : [];
-			const save = scope === "project" ? ["s", enter] : ["s"];
-			for (const mine of [false, true]) {
-				rmSync(path, { force: true });
-				const writer = await editCard(t, input),
-					other = await editCard(t, input);
-				await writer(...switchScope, "m", down, enter);
-				await other(...switchScope, "m", down, down, down, enter, "t", enter);
-				expect(await writer(...save)).toContain("Saved");
-				const before = readFileSync(path);
-				expect(await other(...save)).toContain("My draft: Follow Pi");
-				expect(readFileSync(path)).toEqual(before);
-				const third = await editCard(t, input, true);
-				expect(
-					await third(...switchScope, "m", down, down, enter, ...save),
-				).toContain("Saved");
-				expect(await other(...(mine ? [down] : []), enter)).toContain("Saved");
-				const disk = JSON.parse(readFileSync(path, "utf8"));
-				expect(disk.groups.strong.model).toBe("demo/extended");
-				expect(disk.roles.architect).toEqual({
-					model: mine ? "pi" : beta,
-					thinking: "off",
-				});
-				await assignmentLaunch(
-					t,
-					input,
-					expectedField(mine ? alpha : beta, mine ? "role-pi" : "role", scope),
-					expectedField("off", "role", scope),
-					mine ? ["--thinking", "off"] : ["--model", beta, "--thinking", "off"],
-				);
-			}
+			const edit = await editCard(t, input);
+			await edit(
+				...(scope === "project" ? ["p", down, enter] : []),
+				"m",
+				"beta",
+				enter,
+			);
+			await assignmentLaunch(t, input, inheritedModel, inheritedThinking, [
+				"--model",
+				alpha,
+				"--thinking",
+				"high",
+			]);
+			const bytes = JSON.stringify({
+				version: 1,
+				roles: { architect: { model: "pi", thinking: "off" } },
+				groups: {},
+			});
+			mkdirSync(dirname(path), { recursive: true });
+			writeFileSync(path, bytes);
+			expect(await edit("s", enter, enter)).toContain("The file has changed.");
+			expect(readFileSync(path, "utf8")).toBe(bytes);
+			await assignmentLaunch(
+				t,
+				input,
+				expectedField(alpha, "role-pi", scope),
+				expectedField("off", "role", scope),
+				["--thinking", "off"],
+			);
 			t.env.OFFLINE_MODEL = alpha;
 			const before = counts(t);
 			const { answer, child } = await t.launch(
@@ -2258,12 +2357,13 @@ test("language uses the profile and environment, never changes child arguments o
 		const { role: _, ...list } = t.data;
 		const app = wire(fixtureFacts(t.cwd, t.env), fixtureModels);
 		const panel = (await app.menu(list)).component(vi.fn(), vi.fn());
-		expect(panel.render(38)).toContain("Агенты · Следующий запуск");
-		for (const key of ["\t", "\r", "\r", "\x1b[B", "\r"]) {
+		t.editor.dispose = panel.dispose;
+		expect(panel.render(38).join("")).toMatch(/Агенты +Tab Разделы/);
+		for (const key of ["\t", down, enter, down, enter]) {
 			await panel.handleInput(key);
 			panel.render(38);
 		}
-		expect(panel.render(38)).toContain("Agents · Next launch");
+		expect(panel.render(38).join("")).toMatch(/Agents +Tab Sections/);
 		expect(JSON.parse(t.read("profile/agent-models/settings.json"))).toEqual({
 			version: 1,
 			language: "en",

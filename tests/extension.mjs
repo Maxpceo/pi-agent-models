@@ -4,7 +4,7 @@ export default async function probe(pi) {
 	const entry = new URL("../dist/startup/wire.js", import.meta.url);
 	const { registerMenu, wire } = await import(entry.href);
 	const home = process.env.HOME;
-	registerMenu(pi, async (cwd) => {
+	registerMenu(pi, async (cwd, signal) => {
 		const { request, edit, longModel } = JSON.parse(
 			readFileSync(`${home}/view.json`, "utf8"),
 		);
@@ -26,7 +26,7 @@ export default async function probe(pi) {
 			: edit
 				? wire(fixtureFacts(cwd, process.env), fixtureModels)
 				: wire();
-		const view = await app.menu({ ...request, cwd });
+		const view = await app.menu({ ...request, cwd }, undefined, signal);
 		writeFileSync(
 			`${home}/menu-build`,
 			JSON.stringify({
