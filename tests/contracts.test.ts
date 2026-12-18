@@ -1513,11 +1513,14 @@ test.each(["ru", "en"] as const)(
 				const source = lines.findIndex((x) =>
 					x.startsWith(lang === "ru" ? "Модель " : "Model "),
 				);
-				expect(lines.slice(source, source + 2).join("")).toContain(
-					lang === "ru"
-						? "По умолчанию в Pi · Проект · g"
-						: "Pi default · Project · g",
-				);
+				if (lang === "ru") {
+					expect(lines[source]).toBe("Модель    По умолчанию в Pi ·");
+					expect(lines[source + 1]).toMatch(/^Проект · g/);
+				} else {
+					expect(lines.slice(source, source + 2).join("")).toContain(
+						"Pi default · Project · g",
+					);
+				}
 				expect(lines[source + 1]).toMatch(/…$/);
 				expect(lines[source + 2]).toMatch(/^Thinking +/);
 
@@ -7238,7 +7241,7 @@ test.each(["personal", "shared"])(
 							? view
 							: content(view.split("\n"))
 									.map((row) => row.slice(27, 51).trimEnd())
-									.join(""),
+									.join(" "),
 					).toContain("Pi default · My settings");
 				expect(view).toMatch(
 					width === 38 ? /Thinking {2}Unknown/ : /Unknown +Unknown/,
@@ -7337,6 +7340,60 @@ test.each([
 	expect(await press(enter)).toContain("Agent: agent7");
 });
 
+test.each(["ru", "en"] as const)(
+	"%s: saved agent notice includes the effective pair from the list",
+	async (lang) => {
+		const { app } = editing();
+		const { role: _, ...list } = input;
+		const { press, frame, size } = terminal(
+			await app.menu(list, lang),
+			117,
+			36,
+		);
+		const saved = await press(enter, ...selectBeta, "s", enter, enter);
+		expect(saved).toContain(
+			lang === "ru"
+				? "Сохранено · Мои настройки · architect · Следующий запуск: demo/beta · high"
+				: "Saved · My settings · architect · Next launch: demo/beta · high",
+		);
+		Object.assign(size, { width: 38, height: 16 });
+		const pages = [frame()];
+		for (let i = 0; i < 5; i++) {
+			const page = await press(pgDown);
+			if (page === pages.at(-1)) break;
+			pages.push(page);
+		}
+		const notice = pages.flatMap((page) => content(page.split("\n"))).join(" ");
+		expect(notice).toContain(
+			lang === "ru"
+				? "Следующий запуск: demo/beta · high"
+				: "Next launch: demo/beta · high",
+		);
+	},
+);
+test("117 columns: Pi default source wraps at a word boundary under Thinking", async () => {
+	const { role: _, ...list } = input;
+	const { frame } = terminal(
+		await example.menu(
+			{
+				...list,
+				assignments: {
+					personal: { roles: { architect: { model: "pi", thinking: "pi" } } },
+				},
+			},
+			"ru",
+		),
+		117,
+		36,
+	);
+	const rows = content(frame().split("\n"));
+	const at = rows.findIndex((line) => line.includes("›   architect"));
+	expect(at).toBeGreaterThan(0);
+	expect(rows[at + 1]).toMatch(
+		/По умолчанию в Pi · Мои настройки +По умолчанию в Pi · Мои$/,
+	);
+	expect(rows[at + 2]?.trim()).toBe("настройки");
+});
 test("Saved notice keeps the previously visible agent on return from a paged card", async () => {
 	const { app, file } = editing();
 	const { role: _, ...list } = input;
@@ -8119,10 +8176,10 @@ test("two wrapped source labels at minimum size do not insert an empty warning",
 	const body = content(frame().split("\n"));
 	expect(body[2]).toContain("Next launch");
 	expect(body.slice(-6, -2)).toEqual([
-		"Model     Project · strong-long-gr",
-		"oup",
-		"Thinking  Project · strong-long-gr",
-		"oup",
+		"Model     Project ·",
+		group,
+		"Thinking  Project ·",
+		group,
 	]);
 });
 
@@ -8195,7 +8252,7 @@ test.each(["ru", "en"] as const)(
 				expect(cells[0]).toBe(value);
 				expect(cells[1]).not.toBe("");
 				expect(cells[2]).not.toBe("");
-				expect(cells.slice(1, 3).join("")).toBe(project);
+				expect(cells.slice(1, 3).join(" ")).toBe(project);
 				expect(cells.slice(3)).toEqual([value, mine]);
 			}
 		}

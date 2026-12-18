@@ -1003,8 +1003,9 @@ export function bindMenu(operations: Operations) {
 				retryRefresh = refresh;
 				reread = true;
 				if (result === "saved") {
-					const saved = (width?: number) => [
-						`${t.saved} · ${scopeName(card.scope)} · ${ellipsize(card.name, width)}`,
+					const saved = (width?: number, next?: string) => [
+						`${t.saved} · ${scopeName(card.scope)} · ${ellipsize(card.name, width)}` +
+							(next ? ` · ${t.savedLaunch}: ${next}` : ""),
 					];
 					if (parent) {
 						await leave();
@@ -1018,6 +1019,20 @@ export function bindMenu(operations: Operations) {
 					if (response.kind === "list") {
 						editor = undefined;
 						await reload();
+						// Only a single agent has one effective launch. Use the refreshed
+						// list, not the draft (a higher-priority assignment may still win).
+						if (!card.members.length && response.kind === "list") {
+							for (const group of response.groups) {
+								const entry = group.roles.find((r) => r.role === card.name);
+								if (!entry) continue;
+								const { model, thinking, reason } = entry.current;
+								if (!reason && model.value && thinking.value) {
+									const next = `${model.value} · ${thinking.value}`;
+									status = () => saved(undefined, next);
+								}
+								break;
+							}
+						}
 						return;
 					}
 					busy = "reopening";
@@ -2274,8 +2289,33 @@ export function bindMenu(operations: Operations) {
 						issues.push([`conflict:${role}`, `${t.conflict}: ${role}`]);
 					for (const path of response.malformed)
 						issues.push([`malformed:${path}`, `${t.malformed}: ${path}`]);
+					// Keep spaces in the fragments: continuation offsets and clipped
+					// previews count the original characters, including label padding.
+					function wrapWords(text: string, width: number) {
+						text = text.replace(/\p{Cc}/gu, "?");
+						if (measure(text) <= width) return [text];
+						const rows: string[] = [];
+						let row = "";
+						for (const [chunk] of text.matchAll(/[^ ]+| +/g)) {
+							if (measure(row + chunk) <= width) {
+								row += chunk;
+							} else if (chunk[0] !== " " && measure(chunk) <= width) {
+								rows.push(row);
+								row = chunk;
+							} else {
+								const parts = wrap(row + chunk, width);
+								row = parts.pop() ?? "";
+								appendLines(rows, parts);
+							}
+						}
+						return [...rows, row];
+					}
 					const errorsList = [...messages, ...issues].flatMap(
-						([section, text]) => continuationLines(section, lines(text)),
+						([section, text]) =>
+							continuationLines(
+								section,
+								section === "status" ? wrapWords(text, w) : lines(text),
+							),
 					);
 					const searchLine =
 						searching && !query ? "⌕ ▏" : queryBar(query, t.search);
@@ -2494,13 +2534,14 @@ export function bindMenu(operations: Operations) {
 								const [m, l] = labels;
 								reserve = 2;
 								if (wide && title !== fullTitle) {
-									const height = (left: string, right: string) =>
+									const height = (left: string, right: string, split = wrap) =>
 										Math.max(
-											wrap(left, levelWidth - 1).length,
-											wrap(right, w - col - levelWidth).length,
+											split(left, levelWidth - 1).length,
+											split(right, w - col - levelWidth).length,
 										);
 									reserve =
-										height(m.value, l.value) + height(m.source, l.source);
+										height(m.value, l.value) +
+										height(m.source, l.source, wrapWords);
 								} else if (gap > 0) reserve = 1;
 							}
 							if (names.length > recordRoom - reserve) {
@@ -2524,7 +2565,11 @@ export function bindMenu(operations: Operations) {
 									label: string,
 									suffix = "",
 								) => {
-									const parts = markedLines(text, width, suffix);
+									const split =
+										section === "modelSource" || section === "thinkingSource"
+											? wrapWords
+											: markedLines;
+									const parts = split(text, width, suffix);
 									if (
 										parts.length <= columnRoom &&
 										parts.join("") === text + suffix
@@ -2532,7 +2577,7 @@ export function bindMenu(operations: Operations) {
 										return parts;
 									more(
 										section,
-										markedLines(label + text, w, suffix),
+										split(label + text, w, suffix),
 										label.length,
 										suffix,
 									);
@@ -2621,7 +2666,7 @@ export function bindMenu(operations: Operations) {
 								const sources = [m, l].map(
 									(f) => pad(fieldName(f.key), 10) + f.source,
 								);
-								const wrapped = sources.map((text) => wrap(text, w));
+								const wrapped = sources.map((text) => wrapWords(text, w));
 								if (wrapped.some((parts) => parts.length > 2)) {
 									const full = wrapped.flat();
 									if (block.length + full.length <= recordRoom) {

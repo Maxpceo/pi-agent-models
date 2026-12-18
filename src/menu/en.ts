@@ -89,6 +89,7 @@ export default {
 	current: "Current",
 	forecast: "After saving",
 	saved: "Saved",
+	savedLaunch: "Next launch",
 	busy: "Working… Please wait.",
 	affected: "Affected agents",
 	review: "Settings changed. Review the draft.",

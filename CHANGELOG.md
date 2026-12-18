@@ -6,6 +6,8 @@
   separate differences and sources for the next launch. Filter folded groups
   without losing the previous list when returning from a card or language settings.
   Show unknown sources on settings read errors instead of assuming Pi defaults.
+  Wrap source labels at word boundaries and show the next model and Thinking
+  in the list after saving an agent.
   Below 38×16 the menu pauses and ignores all keys until resized.
 
 - Ignore card shortcuts in the save summary and its details. Arrow keys no
