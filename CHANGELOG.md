@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fix group save summaries to show where an override is removed, separately
+  from the source of the next launch value.
+
 - Pin both sources in a fixed-height block on narrow lists. Show group counts,
   separate differences and sources for the next launch. Filter folded groups
   without losing the previous list when returning from a card or language settings.

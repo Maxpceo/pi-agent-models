@@ -3208,7 +3208,9 @@ test("the shared group review shows a removed project exception even when both f
 	const initial = await edit("p", "\x1b[B", "\r");
 	expect(initial).toContain("Project role override · Thinking: high");
 	const summary = await edit("u", enter, "s", enter);
-	expect(summary).toContain("= architect · Personal · −Thinking");
+	expect(summary).toContain(
+		"= architect · Project · −Thinking: high · Thinking: high · Personal · Group: strong",
+	);
 	const review = await edit(pgDown);
 	expect(review).toContain("architect");
 	expect(review).toContain("Model: demo/alpha · Personal · Group: strong");

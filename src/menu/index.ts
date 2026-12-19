@@ -1741,7 +1741,8 @@ export function bindMenu(operations: Operations) {
 									!value
 								)
 									return [];
-								const area = d.scope ? t[d.scope] : t.unset;
+								const areaScope = removal ? card.scope : d.scope;
+								const area = areaScope ? t[areaScope] : t.unset;
 								const assigned = removal
 									? `−${fieldName(k)}: ${old}`
 									: value && d.scope !== card.scope
