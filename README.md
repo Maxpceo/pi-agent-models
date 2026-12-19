@@ -164,7 +164,8 @@ resumed sessions or atomicity between the check and Pi reading its settings.
 
 Press Tab in the list for **Sections · Settings**, then ↓ and Enter on
 **Language / Язык**. From a card use Tab, Enter. Choose a mode with ↑/↓
-and Enter to apply it immediately. Esc backs out one level. Changing language
+and review the current → future mode and profile scope. Enter applies it
+immediately, without another dialog. Esc backs out one level. Changing language
 never saves the assignment draft. Tab leaves a model or Thinking picker alone.
 
 - **Auto** (default) shows the detected language. The first nonempty value of
@@ -202,28 +203,33 @@ PgUp/PgDn scroll details without changing focus. The narrow list pins both
 sources below the selected record; wide lists put sources under the values.
 
 - Open **Model** (`m`) or **Thinking** (`t`). `›` marks focus. Enter on `✓`
-  keeps the current choice, even if it is missing from the catalog. Inheriting
+  keeps the current choice. If unavailable, it is focused without a check
+  mark; Enter there does nothing. Inheriting
   `high` differs from setting `high` explicitly. Type part of a provider/model
   ID to filter. Esc clears a search first, then backs out. Agent and model
   filters are independent. Prohibited choices show the reason and cannot
   replace the draft. Correct incompatible pairs explicitly; no automatic downgrade.
-- **Reset and Pi defaults** lets you remove overrides or **Follow Pi** (omit
+- **Reset and Pi defaults…** lets you remove overrides or **Follow Pi** (omit
   the flag). **Reset both** (`r`) removes both. In a group use ←/→ on a member
-  to choose the field to edit separately. A saved member change survives
-  cancellation of the group draft. If both changes are needed in the same
-  scope, save the group first. Saving the member first makes the unsaved
-  group draft stale. **Reset a member** (`u`) previews removal
+  to choose the field to edit separately. With a group draft, choose:
+  **Stay and keep editing** (default, also Esc), **Discard changes and switch**,
+  or **Save and switch**. The last option opens the group summary. Only a
+  confirmed, successful save opens the member. On failure the draft stays
+  in the group. Returning rereads the group and restores your filter and focus.
+  **Remove individual settings** resets the indicated member in the draft;
+  **Undo reset** restores it. **Reset a member** (`u`) previews removal
   in the selected scope; Enter applies it to the group draft. Repeat to undo.
-- Compare **Current** and **After saving**. The arrows and `s` only move focus:
+- Compare **Now** and **After saving**. The arrows and `s` only move focus:
   **Back** does not leave the card until you press Enter. On **Save changes**,
   press Enter to review the summary without writing. Only PgUp/PgDn, Esc and
-  Enter work here. PgUp/PgDn scroll the details. Esc returns to **Save changes**
-  on the card with your draft intact. In details, Enter just brings the summary
+  Enter work here. PgUp/PgDn scroll the details. Esc keeps the draft and
+  returns to **Save changes** on the card, or to the selected group member
+  if you used **Save and switch**. In details, Enter just brings the summary
   back. Press Enter on the complete, current summary to save.
   For example, change Thinking from inherited `high` to supported `max`, then
   press End, ↑, Enter, review the summary and press Enter again. My settings
   apply only to your profile in this project until reset. Esc on a draft card
-  offers **Stay** or **Discard changes and exit**. Discard requires the full
+  offers **Stay and keep editing** or **Discard and leave**. Discard requires the full
   warning and both choices to be visible. It does not write assignments.
   Reading a valid shared file refreshes its private copy (see below).
 
@@ -233,7 +239,7 @@ close it in the other session and press Enter to retry. Closing Pi also
 releases the editor. Other projects stay independent. Launches read saved
 settings, not the draft, and see a successful save without restarting Pi.
 
-For **My settings** and **Project settings**, a separate short write lock
+For **My settings** and **Shared project settings**, a separate short write lock
 covers validation and replacement. If the target file has changed since the
 card opened, saving stops and the draft stays in the selected scope. Even
 unrelated changes and identical choices are not merged. Note the draft,
@@ -269,7 +275,7 @@ the file aside instead; old input overrides will apply again.
 
 ## Shared project settings
 
-In a card, open the current scope with Enter (or `p`), select **Project settings** with ↑/↓
+In a card, open the current scope with Enter (or `p`), select **Shared project settings** with ↑/↓
 and press Enter. The check mark identifies the current scope. With unsaved
 edits, Enter or Esc keeps the draft; only **Discard changes and switch**
 drops it. Switching never transfers assignments. Edit or remove individual
@@ -286,19 +292,30 @@ Enter to review the path, audience and forecast. `→` marks a changed result
 reduce the group.
 
 Confirmation needs at least **38 columns × 16 rows** and a complete visible
-summary. Enlarge the window if necessary. For long values or rosters read all
-required pages with PgUp/PgDn. Enter in details only restores the summary;
-press Enter again after it appears. Resize or a changed forecast can require
-another review. Esc returns to the card. Esc there asks whether to discard
-a draft; choose **Stay** to edit. On failure check the reason, then retry.
-Reopen to verify the result.
+summary. If the result, full group coverage or consequences cannot fit,
+you cannot save. Enlarge the window or press Esc to revise the draft.
+The panel stops growing at 124 columns including the border and 44 rows
+of content. If the summary still omits any group members or exceptions
+at that size, you cannot confirm the change.
+PgUp/PgDn details are optional and cannot unlock saving. Enter there only
+restores the summary; press Enter again after it appears. After a resize,
+error or forecast change, wait for the updated summary. Esc returns to the
+card. Esc there asks whether to discard a draft; choose **Stay and keep
+editing** to edit. On failure check the reason, then retry. Reopen to verify
+the result.
 
 Only `.pi/agent-models.json` in the verified **main worktree** changes, even
 from a linked checkout or subdirectory. Outside Git it belongs to the project
-root described above. All worktrees read this same file on each new attempt.
-In a Git project, check the main checkout for changes. Commit and publish
-the file to share it. Saving never stages files, changes branches,
-writes rules or edits the copy in another checkout.
+root described above. The summary shows **File to change:** and the path,
+without a publication step. All worktrees read the same file on each new attempt.
+
+Shared assignments are saved locally. To share them through Git, include
+`.pi/agent-models.json` in a published commit. Teammates receive the settings
+when they pull those changes. If Git ignores the new file (for example, because
+of `/.pi/` in `.gitignore`), it stays local in a normal commit and push.
+`.gitignore` does not affect a file Git already tracks. The extension never
+publishes or stages files, changes branches, writes rules or edits the copy
+in another checkout.
 
 Both protocol 1 inputs use the same strict UTF-8 v1 format as personal settings.
 Only a missing file uses `assignments.project`; the first save imports that

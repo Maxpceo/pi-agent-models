@@ -21,9 +21,16 @@
   Moving to **Back** or **Save changes** no longer replaces the card. Arrows
   and `s` only move focus. Enter opens the summary, a separate Enter confirms,
   and Esc returns to the draft.
-- Require a visible summary at 38×16 or larger, review of all required pages,
-  and fresh confirmation after a changed forecast. Keep
-  separate member saves and recheck pending group edits before writing.
+- Require one visible summary for assignment and language writes. Details
+  are optional and never unlock an incomplete summary. Resize, errors and
+  changed forecasts require a fresh frame before confirmation.
+- Show the actual shared file path. Only Git projects get the Git and
+  publication notices.
+- Keep one draft. Before editing a member, stay, discard the group changes
+  or confirm a group save. Refresh the group on return. Preview member resets
+  and undo them in the draft. Focus unavailable choices without a check mark.
+  Show the scope explanation in narrow cards and pickers; put Pi defaults
+  before inheritance in the field lists.
 - Fix a false first-save conflict when a new profile has a symlinked parent.
 - Navigate and fold groups, search agents and provider/model IDs independently
   and return to each cursor with the keyboard. The group editor now opens with

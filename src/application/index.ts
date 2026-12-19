@@ -79,6 +79,7 @@ export type ProjectRequest = {
 	suppliedCatalog?: true;
 };
 export type Project = {
+	git: boolean;
 	project: string;
 	taskRoot: string;
 	sharedRoot: string;
@@ -260,6 +261,7 @@ type MenuReader = {
 	selected: (input: unknown) => Promise<Selected>;
 };
 export type EditorSession = MenuReader & {
+	git: boolean;
 	close: () => void;
 	language?: () => Promise<LanguageState>;
 	open: (
@@ -567,6 +569,7 @@ function projectRequest(data: ListInput): ProjectRequest {
 function sameProject(a: Project, b: Project) {
 	return (
 		a.project === b.project &&
+		a.git === b.git &&
 		a.personalFile === b.personalFile &&
 		a.sharedRoot === b.sharedRoot &&
 		a.taskRoot === b.taskRoot
@@ -1110,6 +1113,9 @@ export function createOperations(
 					const code = transient.find(
 						(code) => errors[code][0] === row.proposed.reason,
 					);
+					// The snapshot is valid even if the user needs to change its model.
+					if (cleanRefresh && (code === "offline" || code === "unavailable"))
+						continue;
 					if (!code) return checked;
 					retry ??= {
 						...refuse(code),
@@ -1315,6 +1321,7 @@ export function createOperations(
 						const owner = ownership(location, release, signal);
 						if (!owner.active()) return deny("locked");
 						return {
+							git: location.git,
 							close: owner.close,
 							list: (raw) => list(raw, owner),
 							selected: (raw) => selected(raw, owner),

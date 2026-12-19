@@ -208,6 +208,7 @@ const discovery = {
 const project = {
 	profile: "/profile",
 	project: "digest",
+	git: true,
 	taskRoot: "/task",
 	sharedRoot: "/main",
 	catalogDir: "/task/roles",
@@ -1321,41 +1322,50 @@ test("shared review does not recreate a removed file or accept a changed masked 
 	expect(await (await card.edit({})).save()).not.toBe("saved");
 	expect(replace).not.toHaveBeenCalled();
 });
-test("shared review keeps transient member failures retryable", async () => {
-	let fail = false;
-	const replace = vi.fn().mockResolvedValue("saved");
-	const api = createOperations(
-		"1",
-		async (a, target) => {
-			if (fail && target.role === "review") throw Error();
-			return verified(a, target);
-		},
-		ports(),
-		{
-			...sharedPorts,
-			lock: (_, run) => run(),
-			read: async () => null,
-			replace,
-		},
-		async () => ["demo/beta"],
-	);
-	const card = await (await session(api)).open(
-		discovery,
-		{ group: "strong" },
-		"project",
-	);
-	if (!card || "kind" in card) throw Error();
-	const draft = await card.edit({ field: "model", value: "demo/beta" });
+test.each(["failed", "offline", "unavailable"] as const)(
+	"shared review keeps transient member failures retryable: %s",
+	async (failure) => {
+		let fail = false;
+		const replace = vi.fn().mockResolvedValue("saved");
+		const api = createOperations(
+			"1",
+			async (a, target) => {
+				if (fail && target.role === "review") {
+					if (failure === "failed") throw Error();
+					const facts = await verified(a, target);
+					return facts && { ...facts, availability: failure };
+				}
+				return verified(a, target);
+			},
+			ports(),
+			{
+				...sharedPorts,
+				lock: (_, run) => run(),
+				read: async () => null,
+				replace,
+			},
+			async () => ["demo/beta"],
+		);
+		const card = await (await session(api)).open(
+			discovery,
+			{ group: "strong" },
+			"project",
+		);
+		if (!card || "kind" in card) throw Error();
+		const draft = await card.edit({ field: "model", value: "demo/beta" });
 
-	fail = true;
-	expect(await draft.save()).toMatchObject({
-		kind: "denied",
-		role: "review",
-	});
-	expect(replace).not.toHaveBeenCalled();
-	fail = false;
-	expect(await draft.save()).toBe("saved");
-});
+		expect(draft.canSave).toBe(true);
+		fail = true;
+		expect(await draft.save()).toMatchObject({
+			kind: "denied",
+			role: "review",
+		});
+		expect(replace).not.toHaveBeenCalled();
+		fail = false;
+		expect(await draft.save()).toBe("saved");
+		expect(replace).toHaveBeenCalledOnce();
+	},
+);
 
 test("stale group refresh retains both resets, undo never rebases either member", async () => {
 	const actors = ["constructor", "__proto__"];
@@ -1401,6 +1411,55 @@ test("stale group refresh retains both resets, undo never rebases either member"
 	expect(await undo.save()).toBe("changed");
 	expect(replace).not.toHaveBeenCalled();
 });
+test.each(["offline", "unavailable"] as const)(
+	"clean parent refresh keeps a verified %s model editable without authorizing the bad pair",
+	async (availability) => {
+		let failed = false;
+		const replace = vi.fn().mockResolvedValue("saved");
+		const api = createOperations(
+			"1",
+			async (actions, target) => {
+				if (failed && target.role === "review") throw Error();
+				const facts = await verified(actions, target);
+				return facts?.model === "demo/alpha"
+					? { ...facts, availability }
+					: facts;
+			},
+			ports(),
+			{
+				...sharedPorts,
+				lock: (_, run) => run(),
+				read: async () => null,
+				replace,
+			},
+			async () => ["demo/beta"],
+		);
+		const parent = await (await session(api)).open(discovery, {
+			group: "strong",
+		});
+		if ("kind" in parent) throw Error();
+		failed = true;
+		expect(await parent.save({ previewOnly: true })).toMatchObject({
+			kind: "denied",
+			role: "review",
+		});
+		expect(replace).not.toHaveBeenCalled();
+		failed = false;
+		const refreshed = await parent.save({ previewOnly: true });
+		expect(refreshed).toMatchObject({ changed: false, canSave: false });
+		if (typeof refreshed === "string" || !("edit" in refreshed)) throw Error();
+		const invalid = await refreshed.edit({ field: "thinking", value: "off" });
+		expect(invalid.canSave).toBe(false);
+		expect(await invalid.save()).toBe("changed");
+		expect(replace).not.toHaveBeenCalled();
+		const repaired = await refreshed.edit({
+			field: "model",
+			value: "demo/beta",
+		});
+		expect(await repaired.save()).toBe("saved");
+		expect(replace).toHaveBeenCalledOnce();
+	},
+);
 test("clean parent refresh retries temporary failures; dirty parent never rebases", async () => {
 	let model = "demo/alpha",
 		failed = false;
@@ -1451,6 +1510,17 @@ test("clean parent refresh retries temporary failures; dirty parent never rebase
 	const refreshed = await start.save(options);
 	if (typeof refreshed === "string" || !("edit" in refreshed)) throw Error();
 	expect(refreshed.assignment.model).toBe("pi");
+	expect(refreshed.changed).toBe(false);
+	expect(
+		refreshed.members.map(({ current, proposed }) => [
+			current.model.source,
+			proposed.model.source,
+		]),
+	).toEqual([
+		["group-pi", "group-pi"],
+		["group-pi", "group-pi"],
+	]);
+	expect(replace).not.toHaveBeenCalled();
 	const explicit = await refreshed.edit({
 		field: "model",
 		value: "demo/alpha",
@@ -1464,6 +1534,7 @@ async function session(
 ) {
 	const value = await api.begin?.(discovery, signal);
 	if (!value || "kind" in value) throw Error("No session");
+	expect(value.git).toBe(project.git);
 	return value;
 }
 test("no editing without an active application session, even after a late grant", async () => {

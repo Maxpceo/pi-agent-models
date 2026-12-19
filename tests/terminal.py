@@ -553,7 +553,7 @@ def verify_catalog():
     marker.unlink()
 
 
-def review_pages(ru=False):
+def review_pages(ru=False, blocked=False):
     pages = []
     for i in range(1, 80):
         key(pgdn, f"PgUp/PgDn {i}/")
@@ -566,7 +566,7 @@ def review_pages(ru=False):
         raise AssertionError("missing final page")
     key(
         enter,
-        "› Сохранить изменения" if ru else "› Save changes",
+        "Enlarge" if blocked else "› Сохранить изменения" if ru else "› Save changes",
     )
     return "".join(pages)
 
@@ -639,31 +639,31 @@ def verify_roster():
     shared = Path.cwd() / ".pi" / "agent-models.json"
     assert not shared.exists()
     if wide:
-        key(b"p", "› ✓ My settings")
-        key(down, "› Project settings")
-        key(enter, "All project participants")
+        key(b"p", "› My settings", "✓")
+        key(down, "› Shared project settings")
+        key(enter, "Shared project settings")
     key(b"m", "› ✓")
     key(b"long", "› demo/long")
     key(enter, "Draft")
     key(end, "› Back")
     key(up, "› Save changes", "Draft")
-    key(enter, "23/23", "Read all")
+    key(enter, "23 of 23", "Enlarge")
     key(pgdn, "PgUp/PgDn 1/")
-    key(enter, "Read all 1/")
-    key(enter, "Read all 1/", unchanged=True)
+    key(enter, "Enlarge")
+    key(enter, "Enlarge", unchanged=True)
     assert not shared.exists()
     key(pgdn, "PgUp/PgDn 1/")
     assert not shared.exists()
     assert {p: p.read_bytes() for p in folder.iterdir()} == previous
-    key(enter, "Read all 1/")
-    pages = review_pages()
+    key(enter, "Enlarge")
+    pages = review_pages(blocked=True)
+    key(enter, "Enlarge", unchanged=True)
     if wide:
         key(
             None,
-            "All project participants",
+            "Shared project settings",
             str(shared),
-            "Git shows",
-            "after publication",
+            "File to change:",
         )
     assert not shared.exists()
     assert all(name in pages for name in names[:-1]) and names[-1] in "".join(
@@ -675,12 +675,12 @@ def verify_roster():
     paused_input(enter, "Enlarge window")
     paused_input(esc, "Enlarge window")
     resize(int(width), 30)
-    key(None, "23/23")
+    key(None, "23 of 23", "Enlarge")
     key(esc, "Draft")
     assert not shared.exists()
     assert {p: p.read_bytes() for p in folder.iterdir()} == previous
-    key(esc, "› Stay", "Unsaved changes will be lost.")
-    key(down, "› Discard changes and exit")
+    key(esc, "› Stay", "Discard unsaved changes?")
+    key(down, "› Discard and leave")
     key(enter, "writer-00")
     assert not shared.exists()
     assert {p: p.read_bytes() for p in folder.iterdir()} == previous
@@ -689,13 +689,28 @@ def verify_roster():
     assert starts() == before
 
 
+def discovered(data, identity):
+    payload = {k: v for k, v in data.items() if k not in ("catalog", "project")}
+    payload["discovery"] = True
+    view = {"request": payload, "edit": True, "expectedProject": identity}
+    (home / "view.json").write_text(json.dumps(view))
+    return payload
+
+
+def write_agents(root):
+    for role in ("architect", "code-reviewer"):
+        (root / ".pi" / "agents" / (role + ".md")).write_text(
+            f"---\nname: {role}\ndescription: test\ngroup: strong\n---"
+        )
+
+
 def verify_personal():
     root = Path.cwd().resolve()
     digest = hashlib.sha256(str(root).encode("utf-8")).hexdigest()
     path = home / "profile" / "agent-models" / "projects" / (digest + ".json")
+    write_agents(root)
     data = {
         **request,
-        "catalog": {"architect": "strong", "code-reviewer": "strong"},
         "assignments": {
             "project": {
                 "groups": {"strong": {"model": "demo/extended", "thinking": "max"}},
@@ -710,8 +725,7 @@ def verify_personal():
         mine = "Мои настройки" if ru else "My settings"
         save = "› Сохранить изменения" if ru else "› Save changes"
         previous = path.read_bytes() if path.exists() else None
-        view = {"request": {**data, "role": role}, "edit": True}
-        (home / "view.json").write_text(json.dumps(view))
+        payload = discovered({**data, "role": role}, digest)
         command("agent-models")
         group_source = "Проект · Группа: strong" if ru else "Project · Group: strong"
         owner = "Проект · Роль" if ru else group_source
@@ -722,7 +736,7 @@ def verify_personal():
                 *field("Thinking: max", owner),
             ]
         )
-        key(b"\x1b[13u", mine, "› " + label, "Сейчас" if ru else "Current")
+        key(b"\x1b[13u", mine, "› " + label, "Сейчас" if ru else "Now")
         key(down, "› Thinking")
         key(enter, "› ✓")
         key(esc, "› Thinking")
@@ -739,7 +753,7 @@ def verify_personal():
             "demo/alpha",
             owner,
         )
-        key(b"s", "› Сохранение недоступно" if ru else "› Save disabled")
+        key(b"s", "› Сохранить изменения" if ru else "› Save changes")
         key(enter, mine, unchanged=True)
         assert (path.read_bytes() if path.exists() else None) == previous
         key(b"t" if ru else b"m", "› ✓" if ru else "› ✓ demo/alpha")
@@ -766,7 +780,8 @@ def verify_personal():
         previous_count = len(starts())
         result = subprocess.run(
             ["/bin/bash", launcher, *flags],
-            input=json.dumps(view["request"]),
+            input=json.dumps(payload),
+            env=dict(os.environ, EXPECTED_PROJECT=digest),
             text=True,
             capture_output=True,
             timeout=12,
@@ -800,7 +815,7 @@ def verify_personal():
     backup = Path(str(path) + ".bak")
     previous_copy = backup.read_bytes()
     del data["role"]
-    (home / "view.json").write_text(json.dumps({"request": data, "edit": True}))
+    discovered(data, digest)
     command("agent-models")
     key(
         None,
@@ -814,7 +829,7 @@ def verify_personal():
     key(up, "› ▾ strong · 1 / 2")
     key(enter, "Group: strong", "› Model", "code-reviewer")
     key(down, "› Thinking")
-    key(enter, "› ✓ Inherit")
+    key(enter, "› ✓ Use project Thinking")
     key(esc, "› Thinking")
     key(b"u", "› Remove override · architect")
     key(down, "› Remove override · code-reviewer")
@@ -823,7 +838,7 @@ def verify_personal():
     key(b"alpha", "› demo/alpha")
     key(enter, "Incompatible Thinking")
     key(esc, "› Stay")
-    key(down, "› Discard changes and exit")
+    key(down, "› Discard and leave")
     key(enter, "› ▾ strong · 1 / 2")
     key(esc, "›   architect")
     close()
@@ -831,7 +846,16 @@ def verify_personal():
     unchanged()
 
 
+def outside_git(ru):
+    return "Изменится общий файл настроек проекта." if ru else "The shared project settings file will change."
+
+
 def verify_shared():
+    def check_notices():
+        # Only the verified path may contain words such as Git or public.
+        notices = "".join(screen(terminal, indent=True)).replace(str(path), "")
+        assert not re.search("Git|publi|публикац", notices, re.I)
+
     root = Path.cwd().resolve()
     path = root / ".pi" / "agent-models.json"
     local = home / "profile" / "agent-models"
@@ -840,39 +864,44 @@ def verify_shared():
     for ru in (True, False):
         set_language("ru" if ru else "en")
         mine = "Мои настройки" if ru else "My settings"
-        shared = "Общие настройки проекта" if ru else "Project settings"
-        audience = "Все участники проекта" if ru else "All project participants"
-        git = "Git покажет" if ru else "Git shows"
-        publication = "после публикации" if ru else "after publication"
+        shared = "Общие настройки проекта" if ru else "Shared project settings"
+        audience = "Для всех пользователей этого проекта." if ru else "For everyone using this project."
+        address = "Изменится файл:" if ru else "File to change:"
         confirm = "› Сохранить изменения" if ru else "› Save changes"
         previous = path.read_bytes() if path.exists() else None
-        (home / "view.json").write_text(json.dumps({"request": request, "edit": True}))
+        discovered(request, hashlib.sha256(str(root).encode()).hexdigest())
         command("agent-models")
         key(None, "› architect")
         key(enter if ru else b"g", mine)
         key(b"m", "› ✓")
         key(b"beta", "› demo/beta")
         key(enter, "Черновик" if ru else "Draft")
-        key(b"p", "› ✓ " + mine)
-        key(down, "› " + shared)
+        key(b"p", "› " + mine, "✓")
+        key(down, "› " + shared, audience)
+        check_notices()
         key(
             enter,
             mine,
-            "→ " + shared,
-            "Несохранённые правки" if ru else "Unsaved changes will be lost.",
+            shared,
+            "потеряны." if ru else "will discard them.",
         )
         key(
             down,
             "› Отменить правки и перейти" if ru else "› Discard changes and switch",
         )
-        key(enter, shared, audience, git, publication)
-        key(b"t", "› ✓")
-        key(b"\x1b[H", "› " + ("Наследовать" if ru else "Inherit"))
-        key(down, "› Следовать Pi" if ru else "› Follow Pi")
+        key(enter, shared, outside_git(ru))
+        check_notices()
+        key(b"t", "› ✓", outside_git(ru))
+        check_notices()
+        key(b"\x1b[H", "› Использовать Thinking" if ru else "› Use Pi’s default Thinking")
+        key(down, "› Снять назначение" if ru else "› Remove Thinking override")
         key(down, "› off")
         key(enter, "Черновик" if ru else "Draft")
         key(b"s", confirm)
-        key(enter, confirm, shared, audience, git, publication, str(path))
+        key(enter, confirm, shared, address, str(path))
+        check_notices()
+        if not ru:
+            key(None, "architect", "code-reviewer", "of 2")
         summary = text()
         ignored_keys(
             up, down, b"\x1b[D", b"\x1b[C", b"\x1b[H", end, b"\t",
@@ -995,7 +1024,9 @@ def verify_effective_list():
             disabled = text()
             key(enter, "Нет изменений" if ru else "No changes", unchanged=True)
             assert text() == disabled
-            key(up, "code-reviewer")
+            key(up, "› Возврат и настройки Pi" if ru else "› Reset and Pi defaults")
+            key(up, "› Убрать отдельные настройки" if ru else "› Remove individual settings")
+            key(up, "› code-reviewer")
             key(up, "architect")
             key(esc, "› ▾ strong · 1 / 2")
             assert text() == header
@@ -1025,16 +1056,16 @@ def verify_navigation():
     previous = personal.read_bytes() if personal.exists() else None
     empty = json.dumps({"version": 1, "roles": {}, "groups": {}}).encode()
     personal.write_bytes(empty)
-    data = {**request, "catalog": {"architect": "strong", "code-reviewer": "strong"}}
+    data = dict(request)
     del data["role"]
-    (home / "view.json").write_text(json.dumps({"request": data, "edit": True}))
+    discovered(data, digest)
     try:
         for ru in (True, False):
             set_language("ru" if ru else "en")
             role = ("Агент" if ru else "Agent") + ": architect"
             group = ("Группа" if ru else "Group") + ": strong"
             back = "› Назад" if ru else "› Back"
-            disabled = "› Сохранение недоступно" if ru else "› Save disabled"
+            disabled = "› Сохранить изменения" if ru else "› Save changes"
             reason = "Нет изменений" if ru else "No changes"
             draft = "Черновик" if ru else "Draft"
             save = "› Сохранить изменения" if ru else "› Save changes"
@@ -1045,11 +1076,30 @@ def verify_navigation():
             settings = "Tab Настройки" if ru else "Tab Settings"
             key(end, back, navigation=(group, settings, back))
             key(up, disabled, navigation=(group, settings, disabled))
-            member = "› code-reviewer" if wide else ("› ←→ Модель" if ru else "› ←→ Model") + " · code-reviewer"
-            key(up, member)
+            member = "› code-reviewer"
+            key(up, "› Возврат и настройки Pi" if ru else "› Reset and Pi defaults")
+            key(up, member, "← →  [")
             key(enter, "Выбор модели" if ru else "Choose model", "› ✓")
             key(esc, "code-reviewer", "› Модель" if ru else "› Model")
             key(esc, group, member)
+            key(b"m", "› ✓")
+            key(b"beta", "› demo/beta")
+            key(enter, draft)
+            key(end, back)
+            key(up, save)
+            key(up, "› Возврат и настройки Pi" if ru else "› Reset and Pi defaults")
+            key(up, member, "← →  [")
+            key(enter, "Сохранить изменения перед переходом" if ru else "Save changes before editing", "code-reviewer?", "› Остаться" if ru else "› Stay")
+            key(down, "› Сохранить и перейти" if ru else "› Save and switch")
+            key(enter, save, "architect", "code-reviewer")
+            assert personal.read_bytes() == empty
+            key(esc, draft, member)
+            key(enter, "› Остаться" if ru else "› Stay")
+            key(end, "› Отменить правки и перейти" if ru else "› Discard changes and switch")
+            key(enter, "Выбор модели" if ru else "Choose model", "› ✓")
+            key(esc, "code-reviewer")
+            key(esc, group, member)
+            assert draft not in text() and personal.read_bytes() == empty
             key(esc, "› ▾ strong")
             key(down, "›   architect")
             key(enter, role)
@@ -1074,13 +1124,23 @@ def verify_navigation():
             key(b"beta", "› demo/beta")
             key(enter, draft)
             key(b"t", "› ✓")
-            key(down)
             key(down, "› off")
             key(down, "› minimal")
             key(enter, draft, "minimal")
             for w, h in sizes:
                 resize(w, h)
                 key(None, draft)
+                if (w, h) == (38, 16):
+                    prompt = "Увеличьте панель" if ru else "Enlarge window"
+                    snapshot = text()
+                    for small in [(37, 16), (38, 15)]:
+                        resize(*small)
+                        key(None, prompt)
+                        for seq in [b"x", down, enter, esc]:
+                            paused_input(seq, prompt)
+                        resize(w, h)
+                        key(None, draft)
+                        assert text() == snapshot and personal.read_bytes() == empty
                 move(end, back, draft)
                 move(up, save, draft)
                 move(up, reset, draft)
@@ -1130,10 +1190,10 @@ def verify_external_changes():
             key(None, "› architect")
             key(enter, scope)
             if path == shared:
-                key(b"p", "› ✓ " + scope)
-                scope = "Общие настройки проекта" if ru else "Project settings"
+                key(b"p", "› " + scope, "✓")
+                scope = "Общие настройки проекта" if ru else "Shared project settings"
                 key(down, "› " + scope)
-                key(enter, "Git покажет" if ru else "Git shows")
+                key(enter, outside_git(ru))
             key(b"m", "› ✓")
             key(b"beta", "› demo/beta")
             key(enter, "Черновик" if ru else "Draft")
@@ -1143,8 +1203,8 @@ def verify_external_changes():
             key(enter, "Enter Сохранить" if ru else "Enter Save")
             assert path.read_bytes() == current
             key(enter, external_change(ru), scope, "demo/beta")
-            verify_refusal_frames(ru, scope, "demo/beta", "› Сохранение" if ru else "› Save disabled")
-            key(esc, "Несохранённые" if ru else "Unsaved")
+            verify_refusal_frames(ru, scope, "demo/beta", "› Сохранить изменения" if ru else "› Save changes")
+            key(esc, "несохранённые" if ru else "unsaved")
             key(down, "› Отменить" if ru else "› Discard")
             key(enter, title_bar(ru, None))
             close()
@@ -1168,12 +1228,15 @@ def verify_language(peer):
     personal = {
         p: p.read_bytes() for p in (language_file.parent / "projects").iterdir()
     }
-    data = {**request, "catalog": {"architect": "strong", "code-reviewer": "strong"}}
-    del data["role"]
-    (home / "view.json").write_text(json.dumps({"request": data, "edit": True}))
+    def open_project(root, fd=master):
+        data = {k: v for k, v in request.items() if k != "role"}
+        discovered(data, hashlib.sha256(str(root.resolve()).encode()).hexdigest())
+        command("agent-models", fd)
+
+    other_root = home / "other"
     language_file.unlink()
-    command("agent-models")
-    key(None, title_bar(False))
+    open_project(Path.cwd())
+    key(None, title_bar(False), "architect", "code-reviewer")
     key(b"\x1bOD", "› ▸ strong · 2")
     key(b"rev", "›   code-reviewer")
     key(up, "› ▾ strong · 1 / 2")
@@ -1186,20 +1249,22 @@ def verify_language(peer):
     key(b"\x15", "› ✓ demo/extended")
     key(b"demo", "⌕ demo▏")
     key(up, "› demo/beta", "✓ demo/extended")
-    key(esc, "Search by provider")
-    key(esc, "Current")
-    key(b"p", "› ✓ My settings")
-    key(down, "› Project settings")
-    key(enter, "Git shows")
+    key(esc, "Find model or provider")
+    key(esc, "Now")
+    key(b"p", "› My settings", "✓")
+    key(down, "› Shared project settings")
+    key(enter, outside_git(False))
     key(b"\t", "› Language / Язык")
-    key(esc, "Git shows")
+    key(esc, outside_git(False))
     key(b"\t", "› Language / Язык")
     key(enter, "› ✓ Auto — English")
     key(down, "› English")
-    key(down, "› Русский")
+    key(down, "› Русский", "Auto — English → Русский", "Personal preference across projects.")
     assert not language_file.exists()
-    command("agent-models", peer)
+    open_project(other_root, peer)
     other(None, title_bar(True))
+    other(None, "›   architect")
+    other(None, "code-reviewer")
     other(b"\t", "› Агенты")
     other(end, "› Language / Язык")
     other(enter, "› ✓ Auto — Русский")
@@ -1210,11 +1275,11 @@ def verify_language(peer):
     verify_refusal_frames(False, "› Русский")
     assert json.loads(language_file.read_text())["language"] == "en"
     key(esc, "› Language / Язык")
-    key(esc, "Git shows")
+    key(esc, outside_git(False))
     key(esc, "›   code-reviewer", "⌕ rev▏")
     key(b"\x15", "› ▸ strong · 2")
     close()
-    command("agent-models")
+    open_project(Path.cwd())
     key(None, title_bar(False))
     key(b"\t", "› Agents")
     key(end, "› Language / Язык")
@@ -1222,7 +1287,7 @@ def verify_language(peer):
     key(down, "› Русский")
     key(enter, "Язык профиля сохранён")
     assert json.loads(language_file.read_text())["language"] == "ru"
-    command("agent-models", peer)
+    open_project(other_root, peer)
     other(None, title_bar(True))
     other(b"\t", "› Агенты")
     other(down, "› Language / Язык")
@@ -1242,7 +1307,7 @@ def verify_language(peer):
     key(esc, title_bar(True))
     close()
     assert json.loads(language_file.read_text())["language"] == "en"
-    command("agent-models")
+    open_project(Path.cwd())
     key(None, title_bar(False))
     key(b"\t", "› Agents")
     key(end, "› Language / Язык")
@@ -1363,6 +1428,30 @@ def verify_linked(peer):
         set_language("ru" if ru else "en")
         command("agent-models")
         key(None, title_bar(ru))
+        path = Path.cwd().resolve() / ".pi" / "agent-models.json"
+        original = path.read_bytes()
+
+        def check_shared(press, buffer):
+            press(up, "› ▾ strong")
+            press(enter, "› Модель" if ru else "› Model")
+            press(b"p", "› Мои настройки" if ru else "› My settings", "✓")
+            press(down, "› Общие настройки проекта" if ru else "› Shared project settings", "Git")
+            # Both the chooser and card mention Git. Wait for the new scope's card
+            # before sending m, since the editor ignores keys while it is opening.
+            press(enter, "Git покажет" if ru else "Git will show")
+            press(b"m", "Выбор модели" if ru else "Choose model", "› ✓", "Git покажет" if ru else "Git will show")
+            press(b"beta", "› demo/beta")
+            press(enter, "Черновик" if ru else "Draft")
+            press(b"s", "› Сохранить изменения" if ru else "› Save changes")
+            press(enter, "Git: правка" if ru else "Git: edit", "Вам сразу, всем после публикации" if ru else "You now, team when published")
+            assert str(path) in text(buffer).replace("\n", "")
+            press(esc, "Черновик" if ru else "Draft")
+            press(esc, "› Остаться" if ru else "› Stay")
+            press(down, "› Отменить" if ru else "› Discard")
+            press(enter, "› ▾ strong")
+            assert path.read_bytes() == original
+
+        check_shared(key, terminal)
         command("agent-models", peer)
         busy = ("Редактор уже открыт в другой сессии этого проекта. Закройте его там и повторите попытку." if ru else
                 "The editor is already open in another session of this project. Close it there and try again.")
@@ -1376,6 +1465,19 @@ def verify_linked(peer):
         close()
         os.write(peer, enter)
         wait_for(lambda: title_bar(ru) in text(output), "linked editor after close", peer, output)
+
+        def linked_key(seq, *expected):
+            previous = len(output)
+            os.write(peer, seq)
+
+            def seen():
+                return len(output) > previous and all(
+                    token in text(output).replace("\n", " ") for token in expected
+                )
+
+            wait_for(seen, " / ".join(expected), peer, output)
+
+        check_shared(linked_key, output)
         close(peer, output)
 
 
@@ -1388,10 +1490,11 @@ def linked_copy():
     rules = root / ".pi/agent-models.rules.json"
     rules.write_text(json.dumps({"version": 1, "deniedProviders": ["blocked"], "deniedModels": []}))
     rules_before = rules.read_bytes()
-    git("add", ".pi/agent-models.json", ".pi/agent-models.rules.json")
+    git("add", ".pi/agent-models.json", ".pi/agent-models.rules.json", ".pi/agents")
     git("-c", "user.name=Synthetic", "-c", "user.email=test@example.invalid", "commit", "-qm", "Initial")
     git("worktree", "add", "-q", "--detach", str(linked))
     (linked / "sub").mkdir()
+    discovered({k:v for k,v in request.items() if k != "role"}, hashlib.sha256(str(root / ".git").encode()).hexdigest())
     run_peer(linked / "sub", verify_linked)
     stop_pi(main, master)
     path = root / ".pi/agent-models.json"
@@ -1529,6 +1632,7 @@ try:
     verify_external_changes()
     other = home / "other"
     (other / ".pi" / "agents").mkdir(parents=True)
+    write_agents(other)
     (other / "sub").mkdir()
     run_peer(other / "sub",verify_language)
     assert not (other / ".pi" / "agent-models.json").exists()
