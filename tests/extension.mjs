@@ -5,7 +5,7 @@ export default async function probe(pi) {
 	const { registerMenu, wire } = await import(entry.href);
 	const home = process.env.HOME;
 	registerMenu(pi, async (cwd, signal) => {
-		const { request, edit, longModel, holdRead } = JSON.parse(
+		const { request, edit, longModel, holdRead, expectedProject } = JSON.parse(
 			readFileSync(`${home}/view.json`, "utf8"),
 		);
 		// Hold the initial read until Esc so even a fast disk cannot skip its frame.
@@ -31,7 +31,15 @@ export default async function probe(pi) {
 					async () => [longModel],
 				)
 			: edit
-				? wire(fixtureFacts(cwd, process.env), fixtureModels)
+				? wire(
+						fixtureFacts(
+							cwd,
+							expectedProject
+								? { ...process.env, EXPECTED_PROJECT: expectedProject }
+								: process.env,
+						),
+						fixtureModels,
+					)
 				: wire();
 		const view = await app.menu({ ...request, cwd }, undefined, signal);
 		writeFileSync(

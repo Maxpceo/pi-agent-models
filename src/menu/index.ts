@@ -66,7 +66,9 @@ function listCells(segment: string) {
 // Keep the editor's conservative wrapping: a lossy review must still refuse Save.
 const editorText = typography((segment) => {
 	if (
-		/^[ -~\u00a0-\u04ff›↑↓←→◆…▾▸▴✓⚙─—–−╭╮╰╯│▏⌕][\u0300-\u036f]*$/u.test(segment)
+		/^[ -~\u00a0-\u04ff’“”›↑↓←→◆…▾▸▴✓⚙─—–−╭╮╰╯│▏⌕][\u0300-\u036f]*$/u.test(
+			segment,
+		)
 	)
 		return 1;
 	return /^\p{RGI_Emoji}$/v.test(segment) ? 2 : 2 * [...segment].length;
@@ -89,16 +91,18 @@ function typography(cells: (segment: string) => number) {
 			used += cells(segment);
 		return used;
 	}
-	function wrap(line: string, width: number) {
+	function wrap(line: string, width: number, preserveSpaces = false) {
 		const lines: string[] = [];
 		let text = "",
 			used = 0;
 		function append(segment: string, split = false) {
 			let size = cells(segment);
 			if (used + size > width && text) {
-				lines.push(text);
-				text = "";
-				used = 0;
+				// A trailing space is indistinguishable from the frame's right padding.
+				const row = preserveSpaces ? text.trimEnd() || text : text;
+				lines.push(row);
+				text = text.slice(row.length);
+				used = text ? measure(text) : 0;
 			}
 			if (!text && inset) size = measure(segment);
 			// Only split a cluster if it cannot fit even on its own list row.
@@ -381,7 +385,9 @@ function paint(
 	textStyle = editorText,
 ) {
 	if (width <= 0 || height <= 0) return [];
-	const { pad, ellipsize } = textStyle;
+	// Keep conservative editor wrapping, but pad the frame using Pi’s actual cell widths.
+	const { ellipsize } = textStyle;
+	const { pad } = listText;
 	const { room, inset, box, framed, limit } = geometry(width, height);
 	const space = " ".repeat(inset),
 		outer = " ".repeat(Math.floor((width - box) / 2));
@@ -539,8 +545,11 @@ const removed = (item: Editor["members"][number]) =>
 	fields.some(
 		(k) => item.before[k] !== undefined && item.assignment[k] === undefined,
 	);
-type Action = "p" | "m" | "t" | "defaults" | "s" | "back" | number;
-type Section = { label: string; value: string };
+const hasOverride = (member: Editor["members"][number]) =>
+	fields.some((key) => member.before[key] !== undefined);
+type Action =
+	`reset:${number}` | "p" | "m" | "t" | "defaults" | "s" | "back" | number;
+type Section = { label: string; value: string; diagnostic?: true };
 export function bindMenu(operations: Operations) {
 	return async (
 		input: Input | DiscoveryInput | ListInput,
@@ -663,7 +672,13 @@ export function bindMenu(operations: Operations) {
 			const scopeName = (scope: EditScope) =>
 				scope === "project" ? t.shared : t.mine;
 			const audience = (scope: EditScope) =>
-				scope === "project" ? t.sharedAudience : t.audience;
+				scope === "personal"
+					? t.audience
+					: session?.git
+						? t.sharedAudience
+						: t.projectAudience;
+			const sharedFile = (card: Editor) =>
+				`${session?.git ? t.git : t.projectFile} ${card.destination}`;
 
 			function fieldLabels(
 				fields: Description,
@@ -749,25 +764,21 @@ export function bindMenu(operations: Operations) {
 				filteredCollapsed.clear();
 				restore(next ? { role: "", header: false, group: null } : prior);
 			}
+			type MemberFocus = { member: string; field: Field };
 			let affected: string[] = [];
 			let editor: Editor | undefined,
 				focus: Action = "m",
 				lastEdit: Action = "m",
 				memberField: Field = "model",
-				parent:
-					| {
-							card: Editor;
-							member: string;
-							query: string;
-							status: typeof status;
-							retryRefresh: boolean;
-							stale: typeof stale;
-					  }
-					| undefined;
+				// A nested editor can return only to a clean snapshot, never to a second draft.
+				groupBase: Editor | undefined,
+				parent: (MemberFocus & { query: string }) | undefined,
+				switchTo: string | undefined;
 			let dialog:
 				| "save"
 				| "scope"
 				| "switch"
+				| "navigate"
 				| "exit"
 				| "defaults"
 				| "member"
@@ -784,9 +795,10 @@ export function bindMenu(operations: Operations) {
 				stale: "changed" | "collision" | undefined,
 				languageNotice = "";
 			let status: ((width: number) => string[]) | undefined,
-				busy: boolean | "reopening" | "loading" = false,
+				busy: boolean | { receipt: string[] } | "loading" = false,
 				reread = false,
-				retryRefresh = false;
+				retryRefresh: MemberFocus | undefined;
+			let shownStatus: typeof status;
 			let lastWidth = 38,
 				size = "",
 				lastHeight = 0,
@@ -794,12 +806,11 @@ export function bindMenu(operations: Operations) {
 				hidden = false,
 				page = 0,
 				total = 0;
-			const reviewed = new Set<number>();
+
 			function resetView() {
 				page = total = 0;
 				confirmed = false;
 				hidden = false;
-				reviewed.clear();
 			}
 			const agentsLabel = () =>
 				response.kind === "list"
@@ -897,22 +908,21 @@ export function bindMenu(operations: Operations) {
 					response = card;
 					return;
 				}
-				if (nested && editor && "role" in target)
+				if (nested && "role" in target)
 					parent = {
-						card: editor,
 						member: target.role,
 						query: modelQuery,
-						status,
-						retryRefresh,
-						stale,
+						field: memberField,
 					};
+				if ("group" in target) groupBase = card;
+				forecast = undefined;
 				focus = editor && !nested ? "p" : "m";
 				lastEdit = focus;
 				modelQuery = "";
 				editor = card;
 				stale = undefined;
 				status = undefined;
-				retryRefresh = false;
+				retryRefresh = undefined;
 				if (nested) await pick(card, memberField);
 			}
 			function actions(card: Editor): Action[] {
@@ -920,25 +930,39 @@ export function bindMenu(operations: Operations) {
 					"p",
 					"m",
 					"t",
+					...card.members.flatMap<Action>((m, i) =>
+						hasOverride(m) ? [i, `reset:${i}`] : [i],
+					),
 					"defaults",
-					...card.members.map((_, i) => i),
 					"s",
 					"back",
 				];
 			}
+			function unavailable(card: Editor, field: Field, value?: string) {
+				return (
+					!!value &&
+					value !== "pi" &&
+					!(field === "model" ? card.models : card.levels).includes(value)
+				);
+			}
 			function options(card: Editor, field: Field) {
 				const assigned = card.assignment[field],
 					values = [...new Set(field === "model" ? card.models : card.levels)];
-				if (assigned && assigned !== "pi" && !values.includes(assigned))
-					values.unshift(assigned);
+
 				return field === "model" && modelQuery
 					? values.filter(matches(modelQuery))
-					: [undefined, "pi", ...values];
+					: [
+							...(unavailable(card, field, assigned) ? [assigned] : []),
+							"pi",
+							undefined,
+							...values,
+						];
 			}
 			async function predict(card: Editor) {
 				const id = ++generation;
 				forecast = undefined;
 				if (dialog === "member") {
+					if (retryRefresh) return;
 					const member = card.members[choice];
 					if (!member) return;
 					const next = await card.edit({
@@ -980,24 +1004,33 @@ export function bindMenu(operations: Operations) {
 				await pending;
 			}
 			async function leave() {
-				if (parent) {
-					editor = parent.card;
-					focus = lastEdit = editor.members.findIndex(
-						(m) => m.role === parent?.member,
-					);
-					modelQuery = parent.query;
-					({ status, retryRefresh, stale } = parent);
+				if (parent && groupBase) {
+					const { member, query, field } = parent;
 					parent = undefined;
+					// The discarded member's conflict does not belong to the clean group.
+					stale = undefined;
+					memberField = field;
+					modelQuery = query;
+					editor = groupBase;
+					focus = lastEdit = groupBase.members.findIndex(
+						(m) => m.role === member,
+					);
+					await refreshParent(groupBase, { member, field });
 					return;
 				}
+				groupBase = undefined;
 				editor = undefined;
 				stale = undefined;
-				retryRefresh = false;
+				retryRefresh = undefined;
 				status = undefined;
 				if (reread) await reload();
 			}
 			type Result = Awaited<ReturnType<Editor["save"]>>;
-			async function receive(card: Editor, result: Result, refresh = false) {
+			async function receive(
+				card: Editor,
+				result: Result,
+				refresh?: MemberFocus,
+			) {
 				resetView();
 				if (result === "saved" || refresh) dialog = undefined;
 				retryRefresh = refresh;
@@ -1007,10 +1040,27 @@ export function bindMenu(operations: Operations) {
 						`${t.saved} · ${scopeName(card.scope)} · ${ellipsize(card.name, width)}` +
 							(next ? ` · ${t.savedLaunch}: ${next}` : ""),
 					];
+					if (switchTo && groupBase) {
+						const role = switchTo;
+						switchTo = undefined;
+						busy = { receipt: saved() };
+						redraw();
+						editor = groupBase;
+						await open({ role }, card.scope, true);
+						if (!parent) {
+							const failure = status;
+							await refreshParent(groupBase, {
+								member: role,
+								field: memberField,
+							});
+							if (!retryRefresh) status = failure;
+						}
+						const notice = status;
+						status = (width) => [...saved(width), ...(notice?.(width) ?? [])];
+						return;
+					}
 					if (parent) {
 						await leave();
-						const outer = editor;
-						if (outer) await refreshParent(outer);
 						const message = status;
 						status = (width) => [...saved(width), ...(message?.(width) ?? [])];
 						return;
@@ -1035,7 +1085,7 @@ export function bindMenu(operations: Operations) {
 						}
 						return;
 					}
-					busy = "reopening";
+					busy = { receipt: saved() };
 					const reopened = await session?.open(
 						request,
 						subject(card),
@@ -1050,6 +1100,7 @@ export function bindMenu(operations: Operations) {
 					}
 					modelQuery = "";
 					editor = reopened;
+					if (reopened?.members.length) groupBase = reopened;
 					focus = lastEdit = "m";
 					return;
 				}
@@ -1058,7 +1109,6 @@ export function bindMenu(operations: Operations) {
 					if (code === "changed" || code === "collision") {
 						dialog = undefined;
 						stale = code;
-						retryRefresh = false;
 					}
 					if (refresh) focus = "s";
 					status = () =>
@@ -1067,22 +1117,39 @@ export function bindMenu(operations: Operations) {
 				}
 				if ("edit" in result) {
 					editor = result;
+					if (refresh) {
+						groupBase = result;
+						memberField = refresh.field;
+						focus = lastEdit = result.members.findIndex(
+							(m) => m.role === refresh.member,
+						);
+					}
 					if (!result.canSave) dialog = undefined;
 					stale = undefined;
-					retryRefresh = false;
+					retryRefresh = undefined;
 					status = refresh ? undefined : () => [t.review];
 					return;
 				}
 				if (refresh) focus = "s";
-				status = () =>
-					[result.role, ...warning(result, true)].filter(
-						(line): line is string => !!line,
-					);
+				status = () => {
+					const details = warning(result, true);
+					if (!result.role) return details;
+					// On a failed refresh, the role itself can span the whole viewport.
+					return refresh
+						? [...details, result.role]
+						: [result.role, ...details];
+				};
 			}
-			async function refreshParent(card: Editor) {
-				await receive(card, await card.save({ previewOnly: true }), true);
+			async function refreshParent(card: Editor, target: MemberFocus) {
+				retryRefresh = target;
+				await receive(card, await card.save({ previewOnly: true }), target);
 			}
 			const prohibited = () => forecast?.assignmentIssue;
+			function startSave() {
+				// Keep the refusal on the card until the user asks for a fresh summary.
+				if (status === shownStatus) status = undefined;
+				dialog = "save";
+			}
 			function change(card: Editor, key: string, visible: boolean) {
 				const moving = direction(key) || key === home || key === end;
 				if (dialog === "save") {
@@ -1092,11 +1159,13 @@ export function bindMenu(operations: Operations) {
 						return card.save().then((result) => receive(card, result));
 					}
 					if (key === esc) {
+						switchTo = undefined;
 						dialog = undefined;
 						resetView();
 					}
 					return;
 				}
+				switchTo = undefined;
 				const previous = dialog;
 				if (previous === "member" && key === enter && !visible) return;
 				resetView();
@@ -1108,11 +1177,9 @@ export function bindMenu(operations: Operations) {
 					return false;
 				}
 				if (previous) {
-					if (key === esc && previous === "model" && modelQuery) {
-						modelQuery = "";
-						return pick(card, previous);
-					}
-					if (key === esc) {
+					// Clearing a filter changes the cursor, not the picker’s inherited result.
+					const clearSearch = key === esc && previous === "model" && modelQuery;
+					if (key === esc && !clearSearch) {
 						generation++;
 						dialog = undefined;
 						if (previous === "exit" || previous === "switch") focus = lastEdit;
@@ -1122,7 +1189,9 @@ export function bindMenu(operations: Operations) {
 						const values = options(card, previous);
 						if (previous === "model") {
 							const next =
-								key === enter && !values.length ? "" : search(modelQuery, key);
+								clearSearch || (key === enter && !values.length)
+									? ""
+									: search(modelQuery, key);
 							if (next !== modelQuery) {
 								modelQuery = next;
 								choice = Math.max(
@@ -1135,6 +1204,12 @@ export function bindMenu(operations: Operations) {
 						if (moving) {
 							choice = move(key, choice, values.length);
 							return predict(card);
+						}
+						if (key === enter && unavailable(card, previous, values[choice]))
+							return;
+						if (key === enter && forecast === card && !prohibited()) {
+							dialog = undefined;
+							return;
 						}
 						if (key === enter && forecast && !prohibited() && canEdit()) {
 							editor = forecast;
@@ -1157,14 +1232,13 @@ export function bindMenu(operations: Operations) {
 					}
 					if (previous === "defaults") {
 						choice = move(key, choice, 5 + Number(!!card.members.length));
-						if (key !== enter) return;
+						if (key !== enter || (retryRefresh && choice !== 5)) return;
 						dialog = undefined;
 						if (choice === 5) {
 							dialog = "member";
 							choice = 0;
 							return predict(card);
 						}
-						if (!canEdit()) return;
 						const field = choice === 0 || choice === 3 ? "model" : "thinking";
 						return card
 							.edit(
@@ -1178,6 +1252,20 @@ export function bindMenu(operations: Operations) {
 								editor = next;
 								status = undefined;
 							});
+					}
+					if (previous === "navigate" && typeof focus === "number") {
+						choice = move(key, choice, 3);
+						if (key !== enter || !visible) return;
+						const member = card.members[focus];
+						if (!member || (choice === 1 && (!card.canSave || stale))) return;
+						dialog = undefined;
+						if (choice === 1) {
+							switchTo = member.role;
+							startSave();
+						}
+						if (choice === 2)
+							return open({ role: member.role }, card.scope, true);
+						return;
 					}
 					choice = move(key, choice, 2);
 					if (key !== enter) return;
@@ -1242,7 +1330,9 @@ export function bindMenu(operations: Operations) {
 					});
 				} else if (key !== enter) return;
 				if (focus === "m" || focus === "t")
-					return pick(card, focus === "m" ? "model" : "thinking");
+					return retryRefresh
+						? undefined
+						: pick(card, focus === "m" ? "model" : "thinking");
 				if (focus === "p") {
 					dialog = "scope";
 					choice = Number(card.scope === "project");
@@ -1254,25 +1344,46 @@ export function bindMenu(operations: Operations) {
 					return;
 				}
 				if (typeof focus === "number") {
+					if (stale === "collision") return;
 					const row = card.members[focus];
+					if (row && card.changed) {
+						dialog = "navigate";
+						choice = 0;
+						return;
+					}
 					if (row) return open({ role: row.role }, card.scope, true);
 					return;
 				}
+				if (focus.startsWith("reset:")) {
+					const member = card.members[Number(focus.slice(6))];
+					if (!member || retryRefresh) return;
+					return card
+						.edit({ member: member.role, undo: removed(member) })
+						.then((next) => {
+							editor = next;
+							status = undefined;
+						});
+				}
 				if (focus === "s") {
-					if (retryRefresh) return visible ? refreshParent(card) : undefined;
-					if (!stale && card.canSave) dialog = "save";
+					if (retryRefresh)
+						return visible && !stale
+							? refreshParent(card, retryRefresh)
+							: undefined;
+					if (!stale && card.canSave) startSave();
 				}
 			}
 			function render(width: number) {
 				const H = height?.() ?? 46;
 				lastWidth = width;
+				lastHeight = H;
+				confirmed = false;
+				// A pause is not a new layout. Keep the browsed page and focus until resume.
+				if (paused(width, H)) return pauseFrame(width, H, t.pause, !!theme);
 				if (size !== `${width}/${H}`) {
 					size = `${width}/${H}`;
 					resetView();
 				}
-				lastHeight = H;
-				confirmed = hidden = false;
-				if (paused(width, H)) return pauseFrame(width, H, t.pause, !!theme);
+				hidden = false;
 				listHeight = H;
 				const { view, range } = layout(width, H);
 				if (range && !busy && listStart && "record" in listStart)
@@ -1296,6 +1407,13 @@ export function bindMenu(operations: Operations) {
 				let range: ReturnType<typeof listWindow> | undefined;
 				const { cells, measure, wrap, wrapNotice, ellipsize, pad, pair } =
 					layoutText();
+				function exactRows(...texts: string[]) {
+					const rows = texts.flatMap((text) => wrap(text, w, true));
+					const visible = rows
+						.map((row) => pad(ellipsize(row, w), w).trimEnd())
+						.join("");
+					return visible === texts.join("") ? rows : undefined;
+				}
 				const lines = (...texts: string[]) =>
 					texts.flatMap((text) =>
 						text === t.changed || text === t.editorBusy
@@ -1310,9 +1428,11 @@ export function bindMenu(operations: Operations) {
 				// saved assignment or an already browsed file diagnostic.
 				type Message = [Continuation["section"], string];
 				const messages: Message[] = [];
-				if (languageNotice) messages.push(["languageNotice", languageNotice]);
-				if (profile && !profile.save)
-					messages.push(["languageRead", t.languageRead]);
+				if (dialog !== "save") {
+					if (languageNotice) messages.push(["languageNotice", languageNotice]);
+					if (profile && !profile.save)
+						messages.push(["languageRead", t.languageRead]);
+				}
 				for (const text of status?.(w) ?? (stale ? [t[stale]] : []))
 					messages.push(["status", text]);
 				const info = messages.map(([, text]) => text);
@@ -1325,6 +1445,8 @@ export function bindMenu(operations: Operations) {
 				const diagnostics = messages.map(([, text]) => text);
 				const labels = (d: Description, name: string | null) =>
 					fieldLabels(d, name).map((f) => `${f.label} · ${f.source}`);
+				const impact = (card: Editor) =>
+					`${card.members.filter(differs).length} ${t.of} ${card.members.length}`;
 				const marker = (item: Editor["members"][number]) =>
 					differs(item) ? "→" : "=";
 				const tabs = pair(
@@ -1374,15 +1496,18 @@ export function bindMenu(operations: Operations) {
 					index: number,
 					hint: string,
 					force = false,
+					memberKeys?: string,
+					focusEnd = index + 1,
 				) {
-					const room = Math.max(1, h - head.length - 1);
-					const cursor =
+					const room = Math.max(1, h - head.length - 1 - Number(!!memberKeys));
+					let cursor =
 						index < room - 2
 							? 0
 							: Math.min(
 									Math.max(0, index - Math.floor(room / 2)),
 									Math.max(0, body.length - room),
 								);
+					cursor = Math.max(cursor, Math.min(index, focusEnd - room));
 					const top = page
 						? Math.min((page - 1) * room, Math.max(0, body.length - room))
 						: cursor;
@@ -1406,33 +1531,39 @@ export function bindMenu(operations: Operations) {
 						index < top ||
 						index >= top + room ||
 						head.length >= h - 1;
-					return footer([...head, ...body.slice(top, top + room)], [hint]);
+					return footer(
+						[...head, ...body.slice(top, top + room)],
+						memberKeys ? [memberKeys, hint] : [hint],
+					);
 				}
-				// Review pages are made from complete labelled blocks. Every continuation
-				// repeats the object and field, and earns credit only when actually rendered.
-				function review(
-					summary: string[],
-					sections: Section[],
-					required: boolean,
-					allowed = true,
-				) {
+				// Only a single complete frame can authorize its action. Detail pages are optional.
+				function decision(summary: string[], hint: string) {
+					if (
+						summary.length >= h ||
+						summary.some((text) => measure(text) > w) ||
+						measure(hint) > w
+					)
+						return enlarge();
+					confirmed = true;
+					return footer(summary, [hint]);
+				}
+				function review(summary: string[], sections: Section[], fits = true) {
 					const pages: string[][] = [];
 					const capacity = h - 1;
-					if (h < 4) return enlarge();
+
 					let valid = true,
 						separate = false;
-					for (const { label, value } of sections) {
-						const title = label.split("\n").flatMap((x) => lines(x)),
-							text = lines(value),
-							step = capacity - title.length;
-						if (
-							step < 1 ||
-							title.join("") !== label.replaceAll("\n", "") ||
-							text.join("") !== value
-						) {
+					for (const { label, value, diagnostic } of sections) {
+						const title = exactRows(...label.split("\n")),
+							// An unreadable diagnostic path must not suppress the cause on a blocked frame.
+							text =
+								exactRows(value) ??
+								(diagnostic && !fits ? lines(value) : undefined);
+						if (!title || !text || title.length >= capacity) {
 							valid = false;
 							break;
 						}
+						const step = capacity - title.length;
 						if (text.length > step) {
 							separate = true;
 							for (let i = 0; i < text.length; i += step)
@@ -1455,39 +1586,25 @@ export function bindMenu(operations: Operations) {
 					if (!valid || !total) return enlarge();
 					if (page) {
 						page = Math.min(page, total);
-						if (allowed) reviewed.add(page);
 						hidden = true;
 						return footer(pages[page - 1] ?? [], [
-							(!allowed
-								? `Esc  ${pager} ${page}/${total}`
-								: `Enter ${t.summary}  ${t.back}  ${pager} ${page}/${total}`
-							).replace(`  ${t.back}  `, w < 40 ? "  " : `  ${t.back}  `),
+							`Enter ${t.summary}  ${t.back}  ${pager} ${page}/${total}`.replace(
+								`  ${t.back}  `,
+								w < 40 ? "  " : `  ${t.back}  `,
+							),
 						]);
 					}
-					const done = !required || reviewed.size === total;
-					const intent =
-						dialog === "member" || retryRefresh
-							? t.select
-							: t.save.split(" ")[0];
-					const progress = !allowed
-						? `${t.enlarge.split(" ")[0]} Esc`
-						: required && !done
-							? `${t.read} ${reviewed.size}/${total}`
-							: `Enter ${intent}`;
-					const hint = pair(
-						ellipsize(
-							measure(`${progress}  ${t.back}`) > w - 10
-								? `${progress} Esc`
-								: `${progress}  ${t.back}`,
-							w - 10,
-						),
-						pager,
-						w,
-					);
-					if (summary.length >= h || summary.some((line) => measure(line) > w))
-						return enlarge();
-					confirmed = allowed && done;
-					return footer(summary, [hint]);
+					const intent = dialog === "member" ? t.select : t.save.split(" ")[0];
+					if (!fits) {
+						if (dialog === "save") shownStatus = status;
+						return footer([...enlarge(), ...summary], [pager]);
+					}
+					const action = `Enter ${intent}`;
+					const hint =
+						measure(`${action}  ${t.back} ${pager}`) <= w
+							? `${action}  ${t.back}`
+							: `${action} Esc`;
+					return decision(summary, pair(hint, pager, w));
 				}
 				function memberData(card: Editor, m: Editor["members"][number]) {
 					const overrides = fields.flatMap((k) => {
@@ -1529,9 +1646,7 @@ export function bindMenu(operations: Operations) {
 					const shared = card.scope === "project";
 					const name = identity(card),
 						scope = scopeName(card.scope),
-						count = card.members.length
-							? `${card.members.filter(differs).length}/${card.members.length}`
-							: "";
+						count = card.members.length ? impact(card) : "";
 					const selected = fieldLabels(card.proposed, card.group);
 					const [model, level] = selected;
 					const result = `${model.value} · ${level.value}`;
@@ -1564,17 +1679,26 @@ export function bindMenu(operations: Operations) {
 						...new Set(overrides),
 						...(card.importsProject ? [t.importsProject] : []),
 					];
-					const header = lines(
-						...info,
-						name,
-						scope,
-						audience(card.scope),
-						...(shared ? [card.destination, t.git, t.publish] : []),
-						...effects,
-					);
+					const address = shared ? exactRows(sharedFile(card)) : [];
+					if (!address) return enlarge();
+					const consequences = shared
+						? [scope, ...address, ...(session?.git ? [t.publish] : [])]
+						: [`${scope} · ${t.allSessions}`];
+					const heading = exactRows(name);
+					if (!heading) return enlarge();
+					const header = [
+						...lines(...info),
+						...heading,
+						...lines(...consequences, ...effects),
+					];
 					const sections: Section[] = [
 						{ label: card.members.length ? t.group : t.card, value: card.name },
 					];
+					if (status && lines(...info).length > h - 2) {
+						// The first rows explain the failure. Keep the whole address pageable.
+						for (const value of info)
+							sections.push({ label: t.save, value, diagnostic: true });
+					}
 					for (const change of changes)
 						sections.push({
 							label: `${ellipsize(name, 20)} · ${change.label}`,
@@ -1658,26 +1782,24 @@ export function bindMenu(operations: Operations) {
 							: summary;
 						return { summary, compact };
 					});
+					const members = exactRows(...roster.map((m) => m.summary));
+					if (!members) return enlarge();
 					const command = `› ${t.save}`;
-					const address = lines(card.destination);
-					if (shared && address.join("") !== card.destination) return enlarge();
-					const full = [
-						...header,
-						...lines(
-							count ? `${result} · ${count}` : result,
-							...selected.map((f) => `${fieldName(f.key)} · ${f.source}`),
-							...changes.map((c) => `${c.label}: ${c.value}`),
-
-							...roster.map((m) => m.summary),
-						),
-						command,
-					];
-					if (full.length < h) return review(full, sections, false);
-					const compactHeading = `${scope} ${card.name}${count ? " " + count : ""}`;
-					const compactEffects = shared
-						? [...address, t.compactGit, t.publication]
-						: [t.audience];
-					const core = lines(...info, ...compactEffects, ...effects);
+					const resultRows = exactRows(
+						...(count ? [`${t.willChange} ${count}`] : []),
+						`${t.savedLaunch}: ${result}`,
+						...selected.map((f) => `${fieldName(f.key)} · ${f.source}`),
+						...changes.map((c) => `${c.label}: ${c.value}`),
+					);
+					if (!resultRows) return enlarge();
+					const full = [...header, ...resultRows, ...members, command];
+					if (full.length < h) return review(full, sections);
+					const compactHeading = exactRows(
+						`${card.name}${count ? ` · ${count}` : ""}`,
+					);
+					const compactMembers = exactRows(...roster.map((m) => m.compact));
+					if (!compactHeading || !compactMembers) return enlarge();
+					const core = lines(...info, ...consequences, ...effects);
 					const extras = changes
 						.filter(
 							(c) =>
@@ -1686,8 +1808,7 @@ export function bindMenu(operations: Operations) {
 								masked.length,
 						)
 						.map((c) => `${c.label}: ${c.value}`);
-					const summary = lines(
-						compactHeading,
+					const summary = exactRows(
 						selected
 							.map((f) => {
 								const assigned = card.assignment[f.key];
@@ -1699,33 +1820,35 @@ export function bindMenu(operations: Operations) {
 							})
 							.join(" · "),
 						...extras,
-						...(!card.members.length
-							? selected.map((f) => `${fieldName(f.key)} · ${f.source}`)
-							: []),
+						...selected.flatMap(({ key, source }) => {
+							const before = card.current[key],
+								next = card.proposed[key];
+							const changedOwner =
+								before.value === next.value &&
+								(before.scope !== next.scope || before.source !== next.source);
+							const covered =
+								next.scope === "session" ||
+								(shared && next.scope === "personal");
+							return !card.members.length || changedOwner || covered
+								? [`${fieldName(key)} · ${source}`]
+								: [];
+						}),
 					);
+					if (!summary) return enlarge();
 					const brief = [
+						...compactHeading,
 						...summary,
 						...core,
-						...lines(...roster.map((m) => m.compact)),
+						...compactMembers,
 						command,
 					];
-					if (brief.length < h) return review(brief, sections, false);
-					const fixed = lines(
-						...info,
-						scope,
-						...(shared
-							? [t.sharedAudience, ...address, t.git, t.publish]
-							: [t.audience]),
-						...effects,
-					);
-					const head = fixed.length + 3 < h ? fixed : [scope, ...core];
+					if (brief.length < h) return review(brief, sections);
 					const short = [
-						...head,
-						pair(ellipsize(name, w - count.length - 1), count, w),
+						...core,
+						pair(ellipsize(name, w - measure(count) - 1), count, w),
 						cut(result),
-						command,
 					];
-					return review(short, sections, true);
+					return review(short, sections, false);
 				}
 				function memberView(card: Editor) {
 					const m = card.members[choice],
@@ -1733,6 +1856,8 @@ export function bindMenu(operations: Operations) {
 					if (!m) return [];
 					const label = removed(m) ? t.undo : t.resetField;
 					const title = `› ${label} · ${m.role}`;
+					if (retryRefresh)
+						return viewport([cut(title)], lines(...diagnostics), 0, t.back);
 					if (!next)
 						return [
 							cut(identity(card)),
@@ -1759,12 +1884,13 @@ export function bindMenu(operations: Operations) {
 							)
 							.map((value) => ({ label: id, value })),
 					];
-					const full = lines(
+					const full = exactRows(
 						title,
 						scopeName(card.scope),
 						...labels(after, card.name),
 						...warning(after, true),
 					);
+					if (!full) return enlarge();
 					const long = full.length >= h;
 					return review(
 						long
@@ -1775,7 +1901,7 @@ export function bindMenu(operations: Operations) {
 								]
 							: full,
 						sections,
-						long,
+						!long,
 					);
 				}
 				function choices(
@@ -1787,23 +1913,27 @@ export function bindMenu(operations: Operations) {
 				) {
 					const body = items.map((s, i) => option(s, i === at));
 					if (guard) {
-						const all = lines(...head, ...body);
-						if (all.length >= h) return enlarge();
-						confirmed = true;
-						return footer(all, [hint]);
+						return decision(lines(...head, ...body), hint);
 					}
 					return viewport(head.slice(0, Math.max(0, h - 2)), body, at, hint);
 				}
+				const selectHint = wide
+					? `↑↓ ${t.move}  Enter ${t.select}  ${t.back}`
+					: t.pick;
 				function configureView() {
 					const settingsTitle = t.settings.slice(4);
-					const hint = `↑↓ ${wide ? t.move + "  " : ""}Enter ${t.select}  ${t.back}`;
+					const hint = selectHint;
 					if (settings === "menu") {
 						if (editor)
-							return choices(
-								[`${t.sections} · ${settingsTitle}`],
-								["Language / Язык", t.where],
+							return viewport(
+								[settingsTitle, bar],
+								[
+									option("Language / Язык", setting === 0),
+									option(t.whereTitle, setting === 1),
+									`  ${scopeName(editor.scope)}`,
+								],
 								setting,
-								`Enter ${t.open}  ${t.back}`,
+								hint,
 							);
 						const action = (name: string, i: number) =>
 							line(
@@ -1835,7 +1965,7 @@ export function bindMenu(operations: Operations) {
 						settingsTitle,
 						bar,
 						"Language / Язык",
-						...(profile && next && next !== profile.mode
+						...(profile && next
 							? [`${modeName(profile.mode)} → ${modeName(next)}`]
 							: []),
 						...wrapNotice(t.profile, w),
@@ -1853,29 +1983,99 @@ export function bindMenu(operations: Operations) {
 					const values = options(card, field);
 					const model = field === "model";
 					const issue = prohibited();
+					const title = model ? t.chooseModelTitle : "Thinking";
+					const receipt = parent ? lines(...info) : [];
 					const head = [
-						model
-							? `${wide ? card.name + " · " : ""}${t.chooseModelTitle}`
-							: "Thinking",
+						`${ellipsize(card.name, w - measure(title) - 3)} · ${title}`,
 						...(model ? [queryBar(modelQuery, t.searchModel)] : []),
 						scopeName(card.scope),
-						audience(card.scope),
+						...(!model
+							? [cut(`${t.levels} ${card.proposed.model.value ?? t.unknown}`)]
+							: []),
+						...wrapNotice(audience(card.scope), w),
+						...receipt,
 					];
-					const foot = `${!forecast && values.length ? t.busy : issue ? "↑↓" : `Enter ${values.length ? t.select : t.clear}`}  ${model && modelQuery ? `Esc ${t.clear}` : t.back}`;
+					const disabled = issue || unavailable(card, field, values[choice]);
+					const foot = `${!forecast && values.length ? t.busy : disabled ? "↑↓" : `↑↓ ${wide ? `${t.move}  ` : ""}Enter ${values.length ? t.select : t.clear}`}  ${model && modelQuery ? `Esc ${t.clear}` : t.back}`;
+					const source = inherited?.[field];
+					const inherit =
+						source?.source.startsWith("group") && !card.members.length
+							? model
+								? t.groupModel
+								: t.groupThinking
+							: source?.scope === "project" && card.members.length
+								? model
+									? t.projectModel
+									: t.projectThinking
+								: model
+									? t.removeModel
+									: t.removeThinking;
 					const body: string[] = [];
 					let index = 0;
+					let focusEnd: number | undefined;
 					values.forEach((v, i) => {
 						if (i === choice) index = body.length;
-						body.push(
-							...lines(
-								option(
-									v === undefined ? t.inherit : display(v),
-									choice === i,
-									card.assignment[field] === v,
-								),
-							),
+						// Only the leading placeholder can be absent from the catalog.
+						if (i === 0 && unavailable(card, field, v)) {
+							body.push(
+								...lines(option(t.choiceUnavailable, i === choice), `  ${v}`),
+							);
+							return;
+						}
+						const label = option(
+							v === undefined
+								? inherit
+								: v === "pi"
+									? model
+										? t.piModel
+										: t.piThinking
+									: v,
+							choice === i,
+							card.assignment[field] === v,
 						);
-						if (v === undefined && inherited && h >= 12) {
+						if (v === "pi" || v === undefined)
+							body.push(
+								...wrapNotice(label.slice(2), w - 2).map(
+									(text, row) => prefix(row === 0 && choice === i) + text,
+								),
+							);
+						else body.push(...lines(label));
+						if (v === "pi" || v === "off")
+							body.push(
+								...wrapNotice(v === "pi" ? t.piHint : t.offHint, w - 2).map(
+									(text) => `  ${text}`,
+								),
+							);
+						if (
+							(v === "pi" || v === "off") &&
+							choice === i &&
+							forecast &&
+							forecast.proposed[field].scope !== card.scope
+						) {
+							const f = fieldLabels(forecast.proposed, card.group)[
+								model ? 0 : 1
+							];
+							const result = wrapNotice(`${f.label} · ${f.source}`, w - 2);
+							// Only the selected option, not preceding options or a receipt,
+							// competes with the outcome for space above the keyboard hint.
+							const room =
+								h - (head.length - receipt.length) - (body.length - index) - 2;
+							if (result.length > room) {
+								const suffix = forecast.proposed[field].source.endsWith("-pi")
+									? " · Pi"
+									: "";
+								const owner = f.source.slice(
+									0,
+									f.source.length - suffix.length,
+								);
+								if (v === "off") body.push(`  ${f.label}`);
+								body.push(`  ${ellipsize(owner, w - 2, suffix)}`);
+								focusEnd = body.length;
+							}
+							body.push(...result.map((text) => `  ${text}`));
+							focusEnd ??= body.length;
+						}
+						if (v === undefined && inherited) {
 							const f = fieldLabels(inherited, card.group)[model ? 0 : 1];
 							body.push(...lines(`  ${f.label} · ${f.source}`));
 						}
@@ -1884,51 +2084,140 @@ export function bindMenu(operations: Operations) {
 					const warnings = issue
 						? lines(`🔒 ${warning(issue, true).join(" · ")}`)
 						: [];
+					// Receipts can scroll, but not the selected method and its source.
+					if (
+						receipt.length &&
+						focusEnd &&
+						head.length + focusEnd - index + 2 > h
+					) {
+						head.splice(head.length - receipt.length);
+						body.unshift(...receipt);
+						index += receipt.length;
+						focusEnd += receipt.length;
+					}
 					const header = head.slice(0, Math.max(1, h - warnings.length - 3));
-					return viewport([...header, ...warnings, bar], body, index, foot);
+					return viewport(
+						[...header, ...warnings, bar],
+						body,
+						index,
+						foot,
+						false,
+						undefined,
+						focusEnd,
+					);
 				}
 				function cardView(card: Editor) {
 					const title = identity(card),
 						scope = scopeName(card.scope);
-					const hint = `↑↓ Enter ${t.open}  ${t.back}`;
-					if (dialog === "scope")
+					const hint = `↑↓ ${wide ? `${t.move}  ` : ""}Enter ${focus === "m" || focus === "t" ? t.edit : t.select}  ${t.back}`;
+					if (dialog === "scope") {
+						const body: string[] = [];
+						let index = 0;
+						for (const [i, name] of [t.mine, t.shared].entries()) {
+							if (choice === i) index = body.length;
+							body.push(
+								pair(option(name, i === choice), name === scope ? "✓" : "", w),
+								...wrapNotice(
+									i
+										? session?.git
+											? t.sharedHint
+											: t.projectHint
+										: t.personalHint,
+									w - 2,
+								).map((text) => `  ${text}`),
+							);
+						}
+						return viewport(
+							[t.whereTitle, bar, t.summaryScope],
+							body,
+							index,
+							selectHint,
+						);
+					}
+					if (dialog === "navigate") {
+						const role = card.members[Number(focus)]?.role ?? "";
+						const question = t.beforeMember.replace("{agent}", () => role);
+						// Word wrapping can consume spaces inside a launch ID. Check the visible text, not just its width.
+						const prompt = /\s/u.test(role)
+							? exactRows(question)
+							: wrapNotice(question, w);
+						if (!prompt?.join("").endsWith(`${role}?`)) return enlarge();
+						const disabled = !card.canSave || !!stale;
+						const blocked = card.members.find((m) => m.proposed.reason);
+						const reason =
+							blocked?.proposed ?? card.assignmentIssue ?? card.proposed;
+						const items = [t.stay, t.saveSwitch, t.discard];
+						let explanation = stale
+							? lines(t[stale])
+							: lines(...warning(reason, true));
+						if (blocked && !stale) {
+							const pair = `${blocked.role} · ${blocked.proposed.model.value ?? t.unknown} · ${blocked.proposed.thinking.value ?? t.unknown}`;
+							explanation = [...wrap(pair, w, true), ...explanation];
+						}
+						const blockedChoice = choice === 1 && disabled;
+						let hint = blockedChoice ? t.back : selectHint;
+						if (
+							disabled &&
+							lines(scope, ...prompt, ...items.map((s) => `  ${s}`)).length +
+								explanation.length >=
+								h
+						) {
+							const capacity = h - 1;
+							total = Math.ceil(explanation.length / capacity);
+							if (page) {
+								hidden = true;
+								const start = (page - 1) * capacity;
+								return footer(explanation.slice(start, start + capacity), [
+									`Enter ${t.focus}  ${pager} ${page}/${total}`,
+								]);
+							}
+							explanation = blockedChoice
+								? lines(stale ? t[stale] : (warning(reason, false)[0] ?? ""))
+								: [];
+							hint = pair(ellipsize(hint, w - measure(pager) - 1), pager, w);
+						}
 						return choices(
-							[
-								t.where,
-								...(!wide && h >= 8
-									? lines(audience(choice ? "project" : "personal"))
-									: []),
-							],
-							[t.mine, t.shared].map(
-								(s, i) =>
-									(scope === s ? "✓ " : "") +
-									s +
-									(wide ? " · " + audience(i ? "project" : "personal") : ""),
-							),
+							[scope, ...prompt, ...explanation],
+							items,
 							choice,
-							t.pick,
+							hint,
+							true,
 						);
+					}
 					if (dialog === "exit" || dialog === "switch") {
-						const warning = lines(
-							scope,
-							...(dialog === "switch"
+						const warning =
+							dialog === "switch"
 								? [
-										`→ ${scopeName(card.scope === "project" ? "personal" : "project")}`,
+										t.whereTitle,
+										bar,
+										...wrapNotice(
+											t.lost
+												.replace("{from}", scope)
+												.replace(
+													"{to}",
+													scopeName(
+														card.scope === "project" ? "personal" : "project",
+													),
+												),
+											w,
+										),
 									]
-								: []),
-							t.lost,
-						);
+								: [t.exitQuestion, bar, ...wrapNotice(t.exitHint, w)];
 						return choices(
-							[cut(title), ...warning],
+							warning,
 							[t.stay, dialog === "switch" ? t.discard : t.exit],
 							choice,
-							t.pick,
+							selectHint,
 							true,
 						);
 					}
 					if (dialog === "defaults")
 						return choices(
-							[cut(title), t.defaults],
+							[
+								cut(title),
+								t.defaults,
+								...(retryRefresh ? lines(...diagnostics) : []),
+							],
 							[
 								`${t.resetField} · ${t.model}`,
 								`${t.resetField} · Thinking`,
@@ -1938,7 +2227,7 @@ export function bindMenu(operations: Operations) {
 								...(card.members.length ? [t.member] : []),
 							],
 							choice,
-							t.pick,
+							retryRefresh && choice !== 5 ? t.back : selectHint,
 						);
 					if (dialog === "member") return memberView(card);
 					if (dialog === "save") return saveView(card);
@@ -1946,70 +2235,84 @@ export function bindMenu(operations: Operations) {
 					if (dialog) return pickerView(card, dialog);
 					let body: string[] = [];
 					let at = 0;
+					let focusEnd: number | undefined;
 					const add = (action: Action, text: string) => {
 						if (focus === action) at = body.length;
 						body.push(...lines(option(text, focus === action)));
 					};
-					const notices = lines(...diagnostics);
-					const badge = card.changed ? t.draft : t.settings;
+					const resetBlocked =
+						retryRefresh &&
+						typeof focus === "string" &&
+						focus.startsWith("reset:");
+					const notices = resetBlocked ? [] : lines(...diagnostics);
+					const badge = card.changed
+						? wide
+							? `${t.draft}   ${t.settings}`
+							: t.draft
+						: t.settings;
 					const head = [
 						pair(ellipsize(title, w - measure(badge) - 1), badge, w),
 						bar,
 					];
-					add("p", wide ? `${t.where} ${scope}` : pair(t.to, scope, w - 2));
-					body.push(
-						...lines(
-							audience(card.scope),
-							...(card.scope === "project"
-								? [t.git, t.publish, card.destination]
-								: []),
-						),
+					add(
+						"p",
+						measure(t.to + scope) + 3 <= w
+							? pair(t.to, scope, w - 2)
+							: `${t.to} ${scope}`,
 					);
-					const cell = Math.floor((w - 14) / 2);
-					const row = (name: string, a: string, b: string) =>
-						pad(name, 14) + pad(a, cell) + b;
-					body.push(
-						wide
-							? row("", t.current, t.forecast)
-							: cut(`${t.current} → ${t.forecast}`),
-					);
-					const before = fieldLabels(card.current, card.group);
-					fieldLabels(card.proposed, card.group).forEach((f, i) => {
-						const key = i ? "t" : "m",
-							a = before[i] ?? before[0];
-						const field = fieldName(f.key);
-						if (wide && measure(a.value) < cell && measure(f.value) <= cell) {
-							if (focus === key) at = body.length;
-							body.push(row(option(field, focus === key), a.value, f.value));
-							const l = wrap(a.source, cell - 1),
-								r = wrap(f.source, cell);
-							for (let j = 0; j < Math.max(l.length, r.length); j++)
-								body.push(row("", l[j] ?? "", r[j] ?? ""));
-						} else {
-							const delta = (x: string, y: string) =>
-								x === y ? y : `${x} → ${y}`;
-							const value = delta(a.value, f.value);
-							add(
-								key,
-								measure(field + value) + 3 <= w
-									? pair(field, value, w - 2)
-									: field,
-							);
-							if (measure(field + value) + 3 > w) body.push(...lines(value));
-							body.push(...lines(`  ${delta(a.source, f.source)}`));
-						}
-						if (
-							card.assignment[f.key] !== card.before[f.key] &&
-							(card.assignment[f.key] === undefined ||
-								card.proposed[f.key].scope !== card.scope ||
-								card.assignment[f.key] === "pi")
-						)
-							body.push(
-								...lines(
-									`${t.inScope}: ${display(card.assignment[f.key])}${card.assignment[f.key] === undefined ? " · " + display(card.before[f.key]) : ""}`,
-								),
-							);
-					});
+					body.push(...wrapNotice(audience(card.scope), w));
+					// A failed refresh leaves only navigation context, not a verified launch.
+					if (retryRefresh) {
+						add("m", t.model);
+						add("t", "Thinking");
+					} else {
+						const after = card.changed ? t.forecast : t.selection;
+						const cell = Math.floor((w - 14) / 2);
+						const row = (name: string, a: string, b: string) =>
+							pad(name, 14) + pad(a, cell) + b;
+						body.push(
+							wide
+								? row("", t.current, after)
+								: cut(`  ${t.current} → ${after}`),
+						);
+						const before = fieldLabels(card.current, card.group);
+						fieldLabels(card.proposed, card.group).forEach((f, i) => {
+							const key = i ? "t" : "m",
+								a = before[i] ?? before[0];
+							const field = fieldName(f.key);
+							if (wide && measure(a.value) < cell && measure(f.value) <= cell) {
+								if (focus === key) at = body.length;
+								body.push(row(option(field, focus === key), a.value, f.value));
+								const l = wrap(a.source, cell - 1),
+									r = wrap(f.source, cell);
+								for (let j = 0; j < Math.max(l.length, r.length); j++)
+									body.push(row("", l[j] ?? "", r[j] ?? ""));
+							} else {
+								const delta = (x: string, y: string) =>
+									x === y ? y : `${x} → ${y}`;
+								const value = delta(a.value, f.value);
+								add(
+									key,
+									measure(field + value) + 3 <= w
+										? pair(field, value, w - 2)
+										: field,
+								);
+								if (measure(field + value) + 3 > w) body.push(...lines(value));
+								body.push(...lines(`  ${delta(a.source, f.source)}`));
+							}
+							if (
+								card.assignment[f.key] !== card.before[f.key] &&
+								(card.assignment[f.key] === undefined ||
+									card.proposed[f.key].scope !== card.scope ||
+									card.assignment[f.key] === "pi")
+							)
+								body.push(
+									...lines(
+										`${t.inScope}: ${display(card.assignment[f.key])}${card.assignment[f.key] === undefined ? " · " + display(card.before[f.key]) : ""}`,
+									),
+								);
+						});
+					}
 					const problem = card.assignmentIssue ?? card.proposed;
 					const blocked = card.members.find((m) => m.proposed.reason);
 					const reason = blocked?.proposed ?? problem;
@@ -2028,71 +2331,54 @@ export function bindMenu(operations: Operations) {
 							for (const i of message.keys()) inlineRows.add(body.length + i);
 						body.push(...message);
 					};
-					addIssue(problem);
-					add("defaults", t.defaults);
-					card.members.forEach((m, i) => {
-						const data = memberData(card, m);
-						add(
-							i,
-							`${m.role} · ←→ ${fieldName(memberField)} · ${marker(m)}${differs(m) ? "" : " " + t.unchanged}`,
-						);
+					if (!retryRefresh) addIssue(problem);
+					if (card.changed)
 						body.push(
-							...lines(...data.changes, ...data.overrides.map((x) => x.value)),
+							...lines(
+								card.members.length
+									? `${t.groupImpact} ${impact(card)}`
+									: `${t.savedLaunch}: ${card.proposed.model.value ?? t.unknown} · ${card.proposed.thinking.value ?? t.unknown}`,
+							),
 						);
-						addIssue(m.proposed);
+					card.members.forEach((m, i) => {
+						if (retryRefresh) add(i, m.role);
+						else {
+							const data = memberData(card, m);
+							add(
+								i,
+								`${m.role} · ${marker(m)}${differs(m) ? "" : " " + t.unchanged}`,
+							);
+							body.push(
+								...lines(
+									...data.changes,
+									...data.overrides.map((x) => x.value),
+								),
+							);
+							addIssue(m.proposed);
+						}
+						if (hasOverride(m)) {
+							const label = `${removed(m) ? t.undo : t.removeIndividual} · ${m.role}`;
+							add(`reset:${i}`, retryRefresh ? ellipsize(label, w - 2) : label);
+						}
+						if (resetBlocked && focus === `reset:${i}`) {
+							body.push(...lines(...diagnostics));
+							focusEnd = body.length;
+						}
 					});
+					add("defaults", t.defaults);
 					if (retryRefresh && busy) {
 						if (focus === "s") at = body.length;
-					} else
-						add(
-							"s",
-							retryRefresh
-								? t.retryRead
-								: card.canSave && !stale
-									? t.save
-									: t.disabled,
-						);
-					if (!card.changed) body.push(t.noChanges);
+					} else add("s", retryRefresh && !stale ? t.retryRead : t.save);
+					if (!card.changed && !retryRefresh) body.push(t.noChanges);
 					add("back", t.return);
-					if (typeof focus === "number" && !page && h <= 10) {
-						hidden = h < 3;
-						const member = card.members[focus];
-						if (member) {
-							const { changes } = memberData(card, member);
-							const description = fieldLabels(member.proposed, card.name);
-							const info = member.proposed.reason
-								? warning(member.proposed, true).flatMap((x) =>
-										x.startsWith(t.supported)
-											? [x.slice(t.supported.length + 2)]
-											: [x],
-									)
-								: [
-										...(differs(member) ? [] : [t.unchanged]),
-										...new Set(
-											[
-												...fieldLabels(member.current, card.name),
-												...description,
-											].map((f) => f.source),
-										),
-									];
-							total = Math.ceil(body.length / Math.max(1, h - 3));
-							return footer(
-								[
-									cut(`${member.role} · ${scope}`),
-									`› ←→ ${fieldName(memberField)} · ${marker(member)}`,
-									...info,
-									...changes.map((x) => cut(x)),
-								],
-								[`${pager}  ${t.back}`],
-							);
-						}
-					}
+					if (card.scope === "project") body.push(...lines(sharedFile(card)));
 					// Keep a refusal next to the actions even when the affected member
 					// is far above the viewport. Full details remain pageable.
 					const disabled = retryRefresh || !card.canSave || stale;
 					const pinned: string[] = [];
 					if (
 						disabled &&
+						!retryRefresh &&
 						(focus === "s" || focus === "back") &&
 						!page &&
 						body.length + head.length + notices.length >= h
@@ -2132,23 +2418,35 @@ export function bindMenu(operations: Operations) {
 						body.unshift(...notices.slice(count));
 						at += notices.length - count;
 					}
-					if (typeof focus === "number" && !page && card.members[focus]) {
-						const member = card.members[focus];
-						const active = `› ←→ ${fieldName(memberField)} · ${member?.role}`;
-						if (measure(body[at] ?? "") >= w) body[at] = cut(active);
-					}
+					const memberKeys =
+						typeof focus === "number" && !page
+							? `← →  ${memberField === "model" ? `[${t.model}]  Thinking` : `${t.model}  [Thinking]`}`
+							: undefined;
 					const view = viewport(
 						intro,
 						body,
 						at,
-						focus === "s" && disabled ? t.back : hint,
+						(focus === "s" && disabled) ||
+							resetBlocked ||
+							(stale === "collision" && typeof focus === "number") ||
+							(retryRefresh && (focus === "m" || focus === "t"))
+							? t.back
+							: hint,
 						pinned.length > 0,
+						memberKeys,
+						focusEnd,
 					);
-					if (retryRefresh && focus === "s" && !busy)
-						confirmed =
-							!hidden &&
-							lines(...info).length <= count &&
-							measure(`› ${t.retryRead}`) <= w;
+					if (retryRefresh && !stale && focus === "s" && !busy)
+						confirmed = !hidden && view.includes(option(t.retryRead, true));
+					if (disabled && (!retryRefresh || stale)) {
+						const active = focus === "s";
+						const index = view.indexOf(option(t.save, active));
+						if (index >= 0)
+							view[index] = line(
+								[part(prefix(active), "accent", active), part(t.save, "sub")],
+								active ? "focus" : "bg",
+							);
+					}
 					return view;
 				}
 				function detailsView(
@@ -2363,7 +2661,7 @@ export function bindMenu(operations: Operations) {
 									...(busy ? [] : [action(t.retryRead)]),
 								];
 						const hint = query
-							? `↑↓ ${wide ? t.move + "  " : ""}Enter ${t.select}  ${closeHint}`
+							? `↑↓ ${wide ? `${t.move}  ` : ""}Enter ${t.select}  ${closeHint}`
 							: t.dismiss;
 						// Only diagnostics scroll. The sole command stays visible and active.
 						const room = h - head.length - before.length - after.length - 2;
@@ -2888,8 +3186,8 @@ export function bindMenu(operations: Operations) {
 					return [...head, ...visible, ...foot];
 				}
 				const view =
-					busy === "reopening"
-						? lines(...info)
+					typeof busy === "object"
+						? lines(...busy.receipt)
 						: settings
 							? configureView()
 							: editor
@@ -2953,11 +3251,13 @@ export function bindMenu(operations: Operations) {
 				searchList(search(query, key));
 			}
 			function handleInput(data: string) {
-				if (paused(lastWidth, height?.() ?? 46)) return;
+				const rowsNow = height?.() ?? 46;
+				if (lastHeight !== rowsNow) confirmed = false;
+				if (paused(lastWidth, rowsNow)) return;
 				const key = decodeKey(data);
 				if (!key || disposed || signal?.aborted) return;
 				if (busy && !(key === esc && retryingEditor())) return;
-				const visible = confirmed && lastHeight === (height?.() ?? 46);
+				const visible = confirmed;
 				const listing =
 					!editor && !details && !settings && response.kind === "list";
 				// Multiple keys may arrive between Pi redraws. Resolve the same window
@@ -3093,7 +3393,7 @@ export function bindMenu(operations: Operations) {
 				dispose,
 				handleInput,
 				invalidate() {
-					resetView();
+					confirmed = false;
 				},
 			};
 		}
@@ -3190,13 +3490,12 @@ export function registerMenu(
 								);
 							},
 							handleInput(data) {
-								if (renderedColumns !== tui.terminal?.columns)
-									panel?.invalidate();
-								if (
+								const suspended =
 									paused(tui.terminal?.columns ?? renderedWidth, height()) ||
-									paused(renderedWidth, height())
-								)
-									return;
+									paused(renderedWidth, height());
+								if (suspended || renderedColumns !== tui.terminal?.columns)
+									panel?.invalidate();
+								if (suspended) return;
 								if (panel) return panel.handleInput(data);
 								if (decodeKey(data) === "\x1b") close();
 							},

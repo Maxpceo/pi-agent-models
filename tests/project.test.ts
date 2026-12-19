@@ -19,7 +19,15 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import {
+	afterEach,
+	beforeEach,
+	expect,
+	onTestFinished,
+	test,
+	vi,
+} from "vitest";
 import {
 	findProject,
 	gitRead,
@@ -98,6 +106,7 @@ test("Git identity is independent of task root and cwd but local to a clone", as
 	] as const) {
 		expect(await findProject({ cwd })).toEqual({
 			project: id,
+			git: true,
 			profile: join(home, "profile"),
 			sharedRoot: root,
 			taskRoot,
@@ -429,6 +438,7 @@ test("nearest eligible marker, excluding personal Pi, and explicit paths without
 		await findProject({ ...request, projectRoot: root, catalogDir }),
 	).toMatchObject({
 		project: digest(root),
+		git: false,
 		catalogDir,
 		taskRoot: root,
 		sharedRoot: root,
@@ -1151,7 +1161,7 @@ test("lost main checkout after review keeps the linked file and draft intact; va
 	renameSync(root, moved);
 	const refusal = await edit("\r");
 	expect(refusal).toMatch(/Git discovery failed|Main worktree not verified/);
-	expect(refusal).toContain("Project settings");
+	expect(refusal).toContain("Shared project settings");
 	expect(refusal).toContain("demo/beta");
 	expect(readFileSync(shadow, "utf8")).toBe(foreign);
 	card.dispose();
@@ -1250,6 +1260,500 @@ test.each([true, false])(
 	15000,
 );
 
+function compactProjectBase() {
+	// A caller's TMPDIR may already be longer than the entire compact frame.
+	for (const name of ["TMPDIR", "TMP", "TEMP"]) vi.stubEnv(name, undefined);
+	const base = realpathSync(mkdtempSync(join(tmpdir(), "名-")));
+	onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+	vi.stubEnv("HOME", base);
+	return base;
+}
+test.each(["ru", "en"] as const)(
+	"%s compact and full summaries distinguish a path space before a wide glyph from frame padding",
+	async (lang) => {
+		const { wire } = await import("../src/startup/wire.js");
+		const pair = { model: "demo/alpha", thinking: "high" };
+		const app = wire(mockFacts(pair), async () => [pair.model]);
+		const prefix = lang === "ru" ? "Изменится файл: " : "File to change: ";
+		const base = compactProjectBase();
+		for (const [width, height, room, inset] of [
+			[38, 16, 34, 2],
+			[104, 36, 94, 5],
+		] as const) {
+			// Leave exactly one cell before 名, forcing the compact layout at 38 columns.
+			const offset = visibleWidth(`${prefix}${base}/`) + 1;
+			const n = (width === 38 ? 6 : 1) * room - offset;
+			const stem = join(base, "x".repeat(n));
+			expect(visibleWidth(prefix + stem) % room).toBe(room - 1);
+			const frames: string[] = [];
+			for (const space of ["", " ", " ".repeat(room)]) {
+				const cwd = dir(`${stem}${space}名`);
+				const file = join(cwd, ".pi/agent-models.json");
+				writeFileSync(
+					join(dir(join(cwd, ".pi/agents")), "architect.md"),
+					"---\nname: architect\ndescription: test\n---",
+				);
+				const panel = (
+					await app.menu(
+						{
+							protocolVersion: 1,
+							discovery: true,
+							cwd,
+							user: "demo",
+							session: "sample",
+							assignments: {},
+						},
+						lang,
+					)
+				).component(vi.fn(), vi.fn(), () => height);
+				try {
+					for (const key of [
+						"\r",
+						"p",
+						"\x1b[B",
+						"\r",
+						"m",
+						"alpha",
+						"\r",
+						"s",
+						"\r",
+					]) {
+						await panel.handleInput(key);
+						panel.render(width);
+					}
+					const rows = panel.render(width);
+					frames.push(rows.join("\n"));
+					const visible = rows
+						.slice(1, -1)
+						.map((l) => l.slice(inset, -inset).trimEnd())
+						.join("");
+					if (space.length === room) {
+						expect(visible).toContain(lang === "ru" ? "Увеличьте" : "Enlarge");
+						await panel.handleInput("\r");
+						expect(existsSync(file)).toBe(false);
+						continue;
+					}
+					expect(visible).toContain(prefix + file);
+					expect(visible.includes("→demo/alpha")).toBe(width === 38);
+					expect(visible).toContain(
+						lang === "ru" ? "› Сохранить изменения" : "› Save changes",
+					);
+					expect(existsSync(file)).toBe(false);
+					await panel.handleInput("\r");
+					expect(
+						JSON.parse(readFileSync(file, "utf8")).roles.architect,
+					).toEqual({ model: pair.model });
+				} finally {
+					panel.dispose();
+				}
+			}
+			expect(frames[0]).not.toBe(frames[1]);
+		}
+	},
+);
+test("a long project read failure keeps its path pageable and allows only a visible Reload at minimum size", async () => {
+	const { wire } = await import("../src/startup/wire.js");
+	const pair = { model: "demo/alpha", thinking: "high" };
+	const app = wire(mockFacts(pair), async () => [pair.model]);
+	const cwd = dir(join(home, "a".repeat(200), "b".repeat(200)));
+	const file = join(cwd, ".pi/agent-models.json");
+	writeFileSync(
+		join(dir(join(cwd, ".pi/agents")), "architect.md"),
+		"---\nname: architect\ndescription: test\ngroup: strong\n---",
+	);
+	const panel = (
+		await app.menu(
+			{
+				protocolVersion: 1,
+				discovery: true,
+				cwd,
+				user: "demo",
+				session: "sample",
+				assignments: {},
+			},
+			"en",
+		)
+	).component(vi.fn(), vi.fn(), () => 16);
+	const press = async (...keys: string[]) => {
+		for (const key of keys) {
+			await panel.handleInput(key);
+			panel.render(38);
+		}
+		return panel
+			.render(38)
+			.slice(1, -1)
+			.map((row) => row.slice(2, -2).trimEnd());
+	};
+	const down = "\x1b[B",
+		enter = "\r";
+	try {
+		await press(
+			"\x1b[A",
+			enter,
+			"p",
+			down,
+			enter,
+			"\x1b[H",
+			down,
+			down,
+			down,
+			enter,
+		);
+		writeFileSync(file, "{");
+		const failed = await press("\x1b", "\x1b");
+		expect(failed.join("")).toContain("Invalid project settings JSON");
+		expect(failed.join("")).toContain("› Enter Reload");
+		const pages = failed.slice(2, 10);
+		for (let i = 0; i < 3; i++)
+			pages.push(...(await press("\x1b[6~")).slice(10, -1));
+		expect(pages.join("")).toContain(file);
+		rmSync(file);
+		expect(await press(enter)).toEqual(failed);
+		const refreshed = await press(enter);
+		expect(refreshed.join("")).toContain("› architect");
+		expect(refreshed.join("")).not.toContain("Enter Reload");
+		expect(existsSync(file)).toBe(false);
+	} finally {
+		panel.dispose();
+	}
+});
+test("38×16 RU Git: Save and switch receipt does not hide the selected Pi method or winning personal source", async () => {
+	repo();
+	const { wire } = await import("../src/startup/wire.js");
+	const pair = { model: "demo/alpha", thinking: "high" };
+	const app = wire(mockFacts(pair), async () => [pair.model]);
+	writeFileSync(
+		join(dir(join(root, ".pi/agents")), "architect.md"),
+		"---\nname: architect\ndescription: test\ngroup: strong\n---",
+	);
+	let height = 36;
+	const panel = (
+		await app.menu(
+			{
+				protocolVersion: 1,
+				discovery: true,
+				cwd: sub,
+				user: "demo",
+				session: "sample",
+				assignments: {
+					personal: { groups: { strong: pair } },
+					project: { roles: { architect: { model: "demo/old" } } },
+				},
+			},
+			"ru",
+		)
+	).component(vi.fn(), vi.fn(), () => height);
+	const down = "\x1b[B",
+		enter = "\r";
+	try {
+		for (const key of [
+			"\x1b[A",
+			enter,
+			"p",
+			down,
+			enter,
+			"m",
+			"alpha",
+			enter,
+			"\x1b[H",
+			down,
+			down,
+			down,
+			enter,
+			down,
+			enter,
+			enter,
+		]) {
+			await panel.handleInput(key);
+			panel.render(104);
+		}
+		expect(panel.render(104).join("")).toContain("Сохранено");
+		height = 16;
+		expect(panel.render(38).join("")).toContain("› Текущий выбор недоступен");
+		await panel.handleInput(down);
+		const pi = panel
+			.render(38)
+			.slice(1, -1)
+			.map((l) => l.slice(2, -2).trim())
+			.join(" ")
+			.replace(/ +/g, " ");
+		expect(pi).toContain("Git покажет изменение файла проекта.");
+		expect(pi).toContain("› Использовать модель по умолчанию в Pi");
+		expect(pi).toContain("Следовать изменениям Pi, независимо от группы");
+		expect(pi).toContain("Мои настройки · Группа: strong");
+	} finally {
+		panel.dispose();
+	}
+});
+test.each([
+	["demo/alpha", `strong-${"a".repeat(48)}`],
+	["pi", `strong-${"a".repeat(48)}`],
+	["pi", "strong"],
+] as const)(
+	"38×16 RU Git: winning group source stays meaningful at Pi and complete in details (%s, %s)",
+	async (model, group) => {
+		repo();
+		writeFileSync(
+			join(dir(join(root, ".pi/agents")), "architect.md"),
+			`---\nname: architect\ndescription: test\ngroup: ${group}\n---`,
+		);
+		const { wire } = await import("../src/startup/wire.js");
+		const app = wire(
+			mockFacts({ model: "demo/alpha", thinking: "high" }),
+			async () => ["demo/alpha"],
+		);
+		const panel = (
+			await app.menu(
+				{
+					protocolVersion: 1,
+					discovery: true,
+					cwd: sub,
+					user: "demo",
+					session: "sample",
+					assignments: { personal: { groups: { [group]: { model } } } },
+				},
+				"ru",
+			)
+		).component(vi.fn(), vi.fn(), () => 16);
+		const press = async (...keys: string[]) => {
+			for (const key of keys) {
+				await panel.handleInput(key);
+				panel.render(38);
+			}
+			return panel
+				.render(38)
+				.slice(1, -1)
+				.map((row) => row.slice(2, -2).trim());
+		};
+		try {
+			const pi = await press("\r", "p", "\x1b[B", "\r", "m", "\x1b[H");
+			const selected = pi.join(" ").replace(/ +/g, " ");
+			expect(selected).toContain("› Использовать модель по умолчанию в Pi");
+			expect(selected).toContain(
+				"Следовать изменениям Pi, независимо от группы",
+			);
+			const source = pi.find((row) => row.includes("Мои настройки · Группа:"));
+			expect(source).toMatch(/Группа: st.*…/);
+			expect(source?.endsWith(" · Pi")).toBe(model === "pi");
+			const pages: string[] = [];
+			for (let i = 0; i < 4; i++)
+				pages.push(...(await press("\x1b[6~")).slice(-6, -1));
+			expect(pages.join("")).toContain(group);
+			expect(existsSync(join(root, ".pi/agent-models.json"))).toBe(false);
+		} finally {
+			panel.dispose();
+		}
+	},
+);
+test("38×16 Git: choosing Pi after an unavailable project model keeps the winning personal group visible in Russian", async () => {
+	repo();
+	writeFileSync(
+		join(dir(join(root, ".pi/agents")), "architect.md"),
+		"---\nname: architect\ndescription: test\ngroup: strong\n---",
+	);
+	const { wire } = await import("../src/startup/wire.js");
+	const app = wire(
+		mockFacts({ model: "demo/alpha", thinking: "high" }),
+		async () => ["demo/alpha"],
+	);
+	const view = await app.menu(
+		{
+			protocolVersion: 1,
+			discovery: true,
+			cwd: sub,
+			user: "demo",
+			session: "sample",
+			assignments: {
+				personal: { groups: { strong: { model: "demo/alpha" } } },
+				project: { roles: { architect: { model: "demo/old" } } },
+			},
+		},
+		"ru",
+	);
+	const panel = view.component(vi.fn(), vi.fn(), () => 16);
+	const press = async (...keys: string[]) => {
+		for (const key of keys) {
+			await panel.handleInput(key);
+			panel.render(38);
+		}
+		return panel
+			.render(38)
+			.slice(1, -1)
+			.map((row) => row.slice(2, -2).trim())
+			.join(" ")
+			.replace(/ +/g, " ");
+	};
+	try {
+		const missing = await press("\r", "p", "\x1b[B", "\r", "m");
+		expect(missing).toContain("› Текущий выбор недоступен");
+		const pi = await press("\x1b[B");
+		expect(pi).toContain("Git покажет изменение файла проекта.");
+		expect(pi).toContain("› Использовать модель по умолчанию в Pi");
+		expect(pi).toContain("Мои настройки · Группа: strong");
+		expect(existsSync(join(root, ".pi/agent-models.json"))).toBe(false);
+	} finally {
+		panel.dispose();
+	}
+});
+
+test.each(["ru", "en"] as const)(
+	"%s outside Git, shared changes from root and subdirectory show only the actual project file",
+	async (lang) => {
+		const { wire } = await import("../src/startup/wire.js");
+		const app = wire(
+			async (actions, target) =>
+				mockFacts({
+					model:
+						actions.model.action === "send"
+							? actions.model.value
+							: "demo/alpha",
+					thinking: "high",
+				})(actions, target),
+			async () => ["demo/beta"],
+		);
+		const ru = lang === "ru";
+		root = dir(join(compactProjectBase(), "Git-public repo"));
+		sub = dir(join(root, "sub"));
+		const file = join(root, ".pi/agent-models.json");
+		writeFileSync(
+			join(dir(join(root, ".pi/agents")), "architect.md"),
+			"---\nname: architect\ndescription: test\n---",
+		);
+		for (const cwd of [root, sub]) {
+			const view = await app.menu(
+				{
+					protocolVersion: 1,
+					discovery: true,
+					user: "demo",
+					session: "sample",
+					cwd,
+					assignments: {},
+				},
+				lang,
+			);
+			const panel = view.component(vi.fn(), vi.fn(), () => 16);
+			const press = async (...keys: string[]) => {
+				for (const key of keys) {
+					await panel.handleInput(key);
+					panel.render(38);
+				}
+				const rows = panel
+					.render(38)
+					.slice(1, -1)
+					.map((l) => l.slice(2, -2).trimEnd());
+				expect(rows.join("").replaceAll(file, "")).not.toMatch(
+					/Git|publi|публикац/i,
+				);
+				return rows;
+			};
+			const enter = "\r",
+				down = "\x1b[B";
+			try {
+				const hint = ru
+					? "Изменится общий файл настроек проекта."
+					: "The shared project settings file will change.";
+				const prose = (rows: string[]) => rows.join(" ").replace(/ +/g, " ");
+				expect(prose(await press(enter, "p", down))).toContain(
+					ru
+						? "Для всех пользователей этого проекта."
+						: "For everyone using this project.",
+				);
+				expect(prose(await press(enter))).toContain(hint);
+				expect(prose(await press("m"))).toContain(hint);
+				const summary = await press("beta", enter, "s", enter);
+				expect(summary.join("")).toContain(
+					(ru ? "Изменится файл: " : "File to change: ") + file,
+				);
+				expect(summary.join("")).toContain(
+					ru ? "› Сохранить изменения" : "› Save changes",
+				);
+				await press("\x1b[6~");
+				await panel.handleInput(enter);
+				await panel.handleInput(enter);
+				expect(existsSync(file)).toBe(false);
+				expect(await press()).toEqual(summary);
+				await press(enter);
+				expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+					version: 1,
+					groups: {},
+					roles: { architect: { model: "demo/beta" } },
+				});
+				expect(existsSync(join(sub, ".pi/agent-models.json"))).toBe(false);
+			} finally {
+				panel.dispose();
+				rmSync(file, { force: true });
+			}
+		}
+	},
+);
+
+test.each(["ru", "en"] as const)(
+	"%s Git project: narrow Pi picker names the overriding personal group for either field",
+	async (lang) => {
+		const linked = repo();
+		const { wire } = await import("../src/startup/wire.js");
+		const pair = { model: "demo/alpha", thinking: "high" };
+		const app = wire(mockFacts(pair), async () => [pair.model]);
+		for (const cwd of [root, linked]) {
+			const panel = (
+				await app.menu(
+					{
+						protocolVersion: 1,
+						discovery: true,
+						user: "demo",
+						session: "sample",
+						cwd,
+						role: "architect",
+						catalog: { architect: "strong" },
+						assignments: { personal: { groups: { strong: pair } } },
+					},
+					lang,
+				)
+			).component(vi.fn(), vi.fn(), () => 16);
+			try {
+				for (const key of [
+					"\r",
+					"p",
+					"\x1b[B",
+					"\r",
+					"m",
+					"\x1b[H",
+					"\x1b",
+					"t",
+					"\x1b[H",
+				]) {
+					await panel.handleInput(key);
+					const frame = panel
+						.render(38)
+						.slice(1, -1)
+						.map((l) => l.slice(2, -2).trim())
+						.join(" ");
+					if (key === "\x1b[H") {
+						expect(frame).toContain(
+							lang === "ru"
+								? "При сохранении Git покажет изменение файла проекта."
+								: "Git will show a project file change when you save.",
+						);
+						expect(frame).toContain(
+							lang === "ru"
+								? "Следовать изменениям Pi, независимо от группы"
+								: "Follow Pi even if the group changes",
+						);
+						expect(frame).toContain(
+							lang === "ru"
+								? "Мои настройки · Группа: strong"
+								: "Personal · Group: strong",
+						);
+					}
+				}
+			} finally {
+				panel.dispose();
+			}
+			expect(existsSync(join(cwd, ".pi/agent-models.json"))).toBe(false);
+		}
+	},
+);
+
 test("shared assignment frames in a linked subdirectory bind the path, affected role and exception before commit", async () => {
 	const linked = repo();
 	const path = join(dir(join(root, ".pi")), "agent-models.json");
@@ -1271,13 +1775,18 @@ test("shared assignment frames in a linked subdirectory bind the path, affected 
 			})(actions, target),
 		async () => ["demo/sonnet"],
 	);
+	const agents = dir(join(linked, ".pi/agents"));
+	for (const name of ["architect", "code-reviewer"])
+		writeFileSync(
+			join(agents, `${name}.md`),
+			`---\nname: ${name}\ndescription: test\ngroup: strong\n---`,
+		);
 	const data = {
 		protocolVersion: 1 as const,
 		discovery: true as const,
 		user: "demo",
 		session: "sample",
 		cwd: dir(join(linked, "sub")),
-		catalog: { architect: "strong", "code-reviewer": "strong" },
 		assignments: {
 			personal: { roles: { "code-reviewer": { model: "demo/beta" } } },
 		},
@@ -1298,15 +1807,17 @@ test("shared assignment frames in a linked subdirectory bind the path, affected 
 	const indexes = () =>
 		[root, linked].map((cwd) => git(cwd, "ls-files", "--stage"));
 	const before = indexes();
-	expect(await press(up, enter, "p", down, enter, "m")).toContain(
-		"› ✓ demo/opus",
+	expect(await press("arch", up, enter, "p", down, enter, "m")).toContain(
+		"› Current choice unavailable",
 	);
-	const summary = await press(enter, "m", "sonnet", enter, "\x1b[F", up, enter);
-	expect(summary).toContain("1/2");
+	const summary = await press(enter, "sonnet", enter, "\x1b[F", up, enter);
+	expect(summary).toContain("Git: edit ");
+	expect(summary).toContain("You now, team when published");
+	expect(summary).toContain("1 of 2");
 	expect(summary).toMatch(/→ architect/);
 	expect(summary).toMatch(/= code-reviewer .*Personal/);
 	expect(summary).toContain("Git");
-	expect(summary).toContain("publication");
+	expect(summary).toContain("published");
 	expect(summary.replaceAll(/\s*│\s*\n\s*│\s*/g, "")).toContain(path);
 	await press("\x1b[6~");
 	await panel.handleInput(enter);
@@ -1336,6 +1847,7 @@ test.each([
 	async (lang, both) => {
 		const { storage } = await import("../src/infrastructure/index.js");
 		const { wire } = await import("../src/startup/wire.js");
+		repo();
 		const model = "anthropic/claude-sonnet-4-6";
 		const app = wire(
 			async (actions, target) =>
@@ -1423,7 +1935,7 @@ test.each([
 					.join("");
 				if (path === short) {
 					expect(frame).toContain(short);
-					expect(frame).toContain("3/4");
+					expect(frame).toContain(lang === "ru" ? "3 из 4" : "3 of 4");
 					if (both) {
 						expect(frame).toContain(lang === "ru" ? "Модель" : "Model");
 						expect(frame).toContain("Thinking");
@@ -1435,7 +1947,7 @@ test.each([
 					expect(frame).toContain(lang === "ru" ? "Мои настройки" : "Personal");
 					expect(frame).toContain("Git");
 					expect(frame).toContain(
-						lang === "ru" ? "после публикации" : "after publication",
+						lang === "ru" ? "после публикации" : "when published",
 					);
 				} else expect(frame).toContain(lang === "ru" ? "Увеличьте" : "Enlarge");
 				await ui.handleInput("\r");

@@ -233,6 +233,7 @@ export async function findProject(
 		const project = createHash("sha256").update(identity, "utf8").digest("hex");
 		return {
 			project,
+			git: typeof output === "string",
 			sharedRoot,
 			taskRoot,
 			catalogDir,
