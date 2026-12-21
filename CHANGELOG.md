@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Isolate confirmed session assignments per launch in the offline Pi/Bash
+  integration. Recheck the project, settings and child pair on retries and
+  reject invalid snapshots before launch. The standalone CLI stays unchanged.
+
 - Show the scroll range and PgUp/PgDn in light gray on the editor separator
   only. Highlight the warning about losing unsaved changes when switching
   scopes in amber.

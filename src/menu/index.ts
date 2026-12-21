@@ -3616,4 +3616,5 @@ export function registerMenu(
 			}
 		},
 	});
+	return () => live;
 }

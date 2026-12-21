@@ -285,7 +285,20 @@ Confirm **Save changes** to apply a model or Thinking to new launches in this
 live Pi session, project and profile. Closing the menu keeps confirmed choices,
 not drafts. They are never saved in files or chat history. Reloading Pi,
 switching sessions, quitting or reopening a chat clears them. No migration is
-needed. A standalone CLI process does not share the menu's memory.
+needed. The standalone CLI ignores `PI_AGENT_MODELS_SESSION_OVERLAY` and
+does not share the menu's memory.
+
+The [offline launcher test](tests/launch.sh) passes only confirmed assignments
+for the target agent and its group to the connected CLI. Each attempt replaces
+any inherited snapshot or omits it when there is no selection. A retry rereads
+current settings and checks the actual child pair, even for omitted flags.
+The child does not inherit these choices as its own session settings. If the
+previous start is uncertain, rule out a duplicate before retrying.
+
+Optional: after `npm run build`, run `python3 tests/session-cmux.py` from a
+local cmux terminal with room for a split (tested on macOS, cmux 0.65.2).
+It opens and closes temporary test panels in that workspace using a synthetic
+profile, without provider calls. This tests transport, not a consumer integration.
 
 A session group beats even a personal agent assignment. Within the session,
 the agent's own field wins. To return to permanent settings, reopen the same

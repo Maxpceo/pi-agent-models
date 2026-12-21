@@ -10609,3 +10609,69 @@ test("registered live session shutdown closes a pending confirmation, not the ne
 	});
 	expect(existsSync(file)).toBe(false);
 });
+
+test("connected CLI validates its own project and replaces inherited session input; standalone CLI ignores the environment", async () => {
+	const request: DiscoveryInput = {
+		protocolVersion: 1,
+		discovery: true,
+		cwd,
+		user: "demo",
+		session: "sample",
+		role: "architect",
+		catalog: input.catalog,
+		assignments: { session: { roles: { architect: pair } } },
+	};
+	const project = createHash("sha256").update(cwd).digest("hex");
+	const overlay = JSON.stringify({
+		protocolVersion: 1,
+		project,
+		assignments: { groups: { strong: { model: "pi", thinking: "high" } } },
+	});
+	vi.stubEnv("PI_AGENT_MODELS_SESSION_OVERLAY", overlay);
+	const run = async (raw: string | undefined, data: unknown = request) => {
+		let out = "";
+		const status = await example.connectedCli(raw)(
+			["resolve-launch"],
+			Readable.from([JSON.stringify(data)]),
+			(s) => {
+				out += s;
+			},
+			() => {},
+		);
+		return { status, answer: JSON.parse(out) };
+	};
+	expect(await run(overlay)).toMatchObject({
+		status: 0,
+		answer: {
+			kind: "allowed",
+			model: { scope: "session", source: "group-pi" },
+			actions: {
+				model: { action: "omit" },
+				thinking: { action: "send", value: "high" },
+			},
+		},
+	});
+	expect(await run(undefined)).toMatchObject({
+		status: 0,
+		answer: {
+			kind: "allowed",
+			model: { scope: null },
+			thinking: { scope: null },
+		},
+	});
+	for (const [raw, data] of [
+		["", request],
+		[overlay, { ...request, cwd: join(sandbox, "absent") }],
+		[overlay, input],
+	] as const)
+		expect(await run(raw, data)).toMatchObject({
+			status: 1,
+			answer: { kind: "denied" },
+		});
+	expect(
+		(await cli(["resolve-launch"], JSON.stringify(request))).response,
+	).toMatchObject({
+		kind: "allowed",
+		model: { scope: "session", source: "role" },
+	});
+});

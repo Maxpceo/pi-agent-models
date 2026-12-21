@@ -20,6 +20,9 @@ from pathlib import Path
 
 
 home = Path.home()
+report_read, report_write = os.pipe()
+reports = os.fdopen(report_read, 'r')
+source_env = dict(LAB_REPORT=str(report_write), PI_AGENT_MODELS_SESSION_OVERLAY='stale')
 mode, width, extension, launcher, *flags = sys.argv[1:]
 pi = ["node", os.environ["PI_BIN"]]
 request = json.loads((home / "request.json").read_text())
@@ -222,10 +225,10 @@ def check_missing_redraw():
 check_missing_redraw()
 
 
-def wait_for(predicate, label, fd=master, output=None, navigation=None, observed=None):
+def wait_for(predicate, label, fd=master, output=None, navigation=None, observed=None, timeout=10):
     if output is None:
         output = terminal
-    end = time.monotonic() + 10
+    end = time.monotonic() + timeout
     while time.monotonic() < end:
         if select.select([fd], [], [], 0.05)[0]:
             redraws(fd, output, os.read(fd, 65536), navigation, observed)
@@ -1408,7 +1411,7 @@ def verify_auto():
 
 
 def run_peer(directory, run, locale="ru_RU.UTF-8", profile=None, chat=None):
-    env = dict(os.environ, TERM="xterm-256color", NO_COLOR="1")
+    env = dict(os.environ, TERM="xterm-256color", NO_COLOR="1", **source_env)
     if locale:
         env["LC_ALL"] = locale
     if profile:
@@ -1426,6 +1429,7 @@ def run_peer(directory, run, locale="ru_RU.UTF-8", profile=None, chat=None):
         children.append(
             subprocess.Popen(
                 args,
+                pass_fds=(report_write,),
                 cwd=directory,
                 stdin=peer_slave,
                 stdout=peer_slave,
@@ -1481,6 +1485,35 @@ def temporary_model(press):
     confirm_session(press, "demo/extended")
 
 
+def launch_report(fd=master, output=None, mode=''):
+    command('sample-launch' + (' ' + mode if mode else ''), fd)
+    # Include the 18 s Bash timeout and the launcher's preflight and reporting work.
+    wait_for(lambda: select.select([reports], [], [], 0)[0], 'launch report', fd, output, timeout=30)
+    return json.loads(reports.readline())
+
+
+def live_launch(model, thinking, temporary, fd=master, output=None):
+    previous = len(starts())
+    report = launch_report(fd, output)
+    assert report['unchanged'] and report['status'] == 0, report
+    answer = report['answer']
+    assert answer == report['reply'] and answer['kind'] == 'allowed'
+    assert report['preview']['current'] == {key: answer[key] for key in ('model', 'thinking')}
+    assert report['pair'] == [model, thinking] == [answer['model']['value'], answer['thinking']['value']]
+    child = report['observation']
+    args = flags.copy()
+    for key, value in [('model', model), ('thinking', thinking)]:
+        if temporary.get(key) != 'pi':
+            args += ['--' + key, value]
+    assert starts()[previous:] == [child['argv']] == [args]
+    if temporary:
+        identity = json.loads((home / 'view.json').read_text())['expectedProject']
+        assert json.loads(child['overlay']) == dict(protocolVersion=1, project=identity, assignments={'roles': {'architect': temporary}})
+    else:
+        assert 'overlay' not in child
+    return report
+
+
 def verify_chat():
     # Open a real, existing chat, not a second --no-session process.
     root = Path.cwd().resolve()
@@ -1498,7 +1531,7 @@ def verify_chat():
     ]))
     data = {**request, "assignments":{}}
     del data["role"]
-    (home / "view.json").write_text(json.dumps({"request":data,"edit":True}))
+    discovered(data, hashlib.sha256(str(root).encode()).hexdigest())
     set_language("en")
     def visit(peer, save):
         output = bytearray()
@@ -1508,17 +1541,22 @@ def verify_chat():
             press(None, "›   architect", "demo/alpha")
             assert "This session" not in text(output)
         assert (home / "ready").read_text() == "synthetic"
+        live_launch('demo/alpha', 'off', {}, peer, output)
         open_clean()
         for name in ([None] if save else ["reload", "new"]):
+            journal = chat.read_bytes()
             temporary_model(press)
             close(peer, output)
             command("agent-models", peer)
             press(None, "›   architect", "demo/extended", "This session")
             close(peer, output)
+            live_launch('demo/extended', 'off', {'model':'demo/extended'}, peer, output)
+            assert chat.read_bytes() == journal
             if name:
                 (home / "ready").unlink()
                 command(name, peer)
                 wait_for(lambda: (home / "ready").exists(), name, peer, output)
+                live_launch('demo/alpha', 'off', {}, peer, output)
                 open_clean()
         if not save:
             close(peer, output)
@@ -1580,8 +1618,30 @@ def verify_linked(peer):
 
     digest = hashlib.sha256(str(path.parents[1] / ".git").encode()).hexdigest()
     personal = language_file.parent / "projects" / (digest + ".json")
+    def git_state():
+        return [subprocess.check_output(['git', 'status', '--porcelain', '-uall'], cwd=directory)
+                for directory in (Path.cwd(), home / 'linked')]
+
+    def forecast_and_launch(model, temporary):
+        captured = []
+        for language in ('ru', 'en'):
+            set_language(language)
+            for w, h in sizes:
+                resize(w, h)
+                command('agent-models')
+                key(None, '›   architect', model, 'off')
+                lines = frame(terminal)[0]
+                assert str(home) not in ''.join(lines)
+                captured.append(dict(language=language, width=w, height=h, lines=lines))
+                close()
+        resize(int(width), 30)
+        result = live_launch(model, 'off', temporary)
+        if os.environ.get('LAB_FRAMES'):
+            print('Launch frames:', json.dumps(dict(mode=mode, frames=captured, pair=result['pair'],
+                                                     decision=result['reply'], argv=result['observation']['argv'])))
+
     def snapshot():
-        return {p: p.read_bytes() for d in (path.parent, language_file.parent)
+        return {p: p.read_bytes() for d in (path.parent, home / 'linked' / '.pi', language_file.parent.parent)
                 for p in d.rglob("*") if p.is_file()}
     before = snapshot()
     command("agent-models")
@@ -1589,6 +1649,7 @@ def verify_linked(peer):
     temporary_model(key)
     close()
     assert snapshot() == before
+    forecast_and_launch('demo/extended', {'model':'demo/extended'})
     for shared in (False, True):
         command("agent-models", peer)
         linked_key(None, "›   architect", "demo/alpha")
@@ -1614,7 +1675,10 @@ def verify_linked(peer):
         key(enter, "Draft")
         confirm_session(key, "demo/beta", "off")
         close()
-        if not shared:
+        if shared:
+            live_launch('demo/beta', 'off', {})
+        else:
+            forecast_and_launch('demo/beta', {})
             personal.unlink()
             command("agent-models")
             key(None, "›   architect", "demo/alpha")
@@ -1644,12 +1708,20 @@ def verify_linked(peer):
     linked_key(enter, "Enter Save", "high")
     linked_key(enter, "Saved · Shared project settings", "high")
     session_target(linked_key)
+    linked_key(b'm', '› ✓')
+    linked_key(b'extended', '› demo/extended')
+    linked_key(enter, 'Draft')
     linked_key(b"t", "› ✓")
     linked_key(down, "› off")
     linked_key(enter, "Draft")
-    confirm_session(linked_key, "demo/beta", "off")
+    confirm_session(linked_key, 'demo/extended', 'off')
     close(peer, output)
-    before = snapshot()
+    before, initial_git = snapshot(), git_state()
+    def second():
+        live_launch('demo/extended', 'off', {'model':'demo/extended', 'thinking':'off'}, peer, output)
+    for _ in range(2):
+        live_launch('demo/alpha', 'low', {'model':'pi', 'thinking':'pi'})
+        second()
     for field, model in [(b"t", "demo/alpha"), (b"m", "demo/beta")]:
         command("agent-models")
         key(None, "›   architect", "Pi default")
@@ -1657,12 +1729,24 @@ def verify_linked(peer):
         key(field, "› ✓ Use Pi")
         key(down, "Project")
         key(enter, "Draft")
+        second()  # The first session owns the editor and has an unconfirmed draft.
         confirm_session(key, model, "high")
         close()
+        live_launch(model, 'high', {'model':'pi'} if field == b't' else {})
+        second()
     command("agent-models", peer)
-    linked_key(None, "›   architect", "demo/beta", "off", "This session")
+    linked_key(None, '›   architect', 'demo/extended', 'off', 'This session')
     close(peer, output)
-    assert snapshot() == before
+    assert snapshot() == before and git_state() == initial_git
+    shared = path.read_bytes()
+    path.unlink()
+    try:
+        absent, status = snapshot(), git_state()
+        live_launch('demo/alpha', 'high', {})
+        second()
+        assert snapshot() == absent and git_state() == status
+    finally:
+        path.write_bytes(shared)
     unchanged()
 
 
@@ -1757,7 +1841,7 @@ def attempt(allowed):
 
 
 signal.signal(signal.SIGALRM, state_timeout)
-deadline = time.monotonic() + 90
+deadline = time.monotonic() + 140
 terminal = bytearray()
 children = []
 try:
@@ -1776,12 +1860,14 @@ try:
             "-e",
             extension,
         ],
+        pass_fds=(report_write,),
         stdin=slave,
         stdout=slave,
         stderr=slave,
         start_new_session=True,
         env=dict(
             os.environ,
+            **source_env,
             TERM="xterm-256color",
             LC_ALL="en_US.UTF-8",
             **({} if wide else {"NO_COLOR": "1"}),
@@ -1790,6 +1876,11 @@ try:
     children.append(main)
     wait_for(lambda: (home / "ready").exists(), "extension ready")
     time.sleep(0.5)
+    if os.environ.get('LAB_CMUX'):
+        import runpy
+        probe = runpy.run_path(str(Path(__file__).with_name('session-cmux.py')))
+        probe['exercise'](sys.modules[__name__])
+        sys.exit(0)
     agent = subprocess.Popen(
         pi + flags,
         stdin=subprocess.PIPE,
@@ -1838,3 +1929,5 @@ finally:
             child.wait()
     os.close(master)
     os.close(slave)
+    os.close(report_write)
+    reports.close()

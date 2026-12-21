@@ -1,6 +1,7 @@
 import { appendFileSync } from "node:fs";
 import { text } from "node:stream/consumers";
 import { runCli } from "../dist/startup/run-cli.js";
+import { wire } from "../dist/startup/wire.js";
 import { fixtureFacts } from "./facts.ts";
 
 // This offline provider receives the actual child state, never the prediction.
@@ -17,8 +18,19 @@ if (process.argv[2] === "first-request") {
 	process.exitCode = 2;
 } else {
 	const verify = fixtureFacts(process.cwd(), process.env);
-	process.exitCode = await runCli(async (...args) => {
+	const checked = async (...args) => {
 		appendFileSync(`${process.env.HOME}/checks`, "verify\n");
 		return verify(...args);
-	});
+	};
+	if (process.argv[2] === "--connected") {
+		const cli = wire(checked).connectedCli(
+			process.env.PI_AGENT_MODELS_SESSION_OVERLAY,
+		);
+		process.exitCode = await cli(
+			process.argv.slice(3),
+			process.stdin.setEncoding("utf8"),
+			(line) => process.stdout.write(line),
+			(line) => process.stderr.write(line),
+		);
+	} else process.exitCode = await runCli(checked);
 }
