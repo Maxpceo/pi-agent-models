@@ -164,6 +164,7 @@ async function pendingSave(cwd: string, shared: boolean) {
 				"\r",
 				"p",
 				"\x1b[B",
+				"\x1b[B",
 				"\r",
 				"t",
 				"\x1b[H",
@@ -1030,7 +1031,7 @@ test("a read-only editor lock is a permission failure, not another editor", asyn
 	again();
 });
 
-async function draftFor(scope: "project" | "personal") {
+async function draftFor(scope: "project" | "personal" | "session") {
 	const { createOperations } = await import("../src/application/index.js");
 	const { readCatalog, readRules } = await import(
 		"../src/infrastructure/index.js"
@@ -1268,3 +1269,32 @@ for (const scope of ["personal", "project"] as const) {
 		},
 	);
 }
+
+test.each([false, true])(
+	"live session never replaces a file or leaks into the saved project copy (shared=%s)",
+	async (shared) => {
+		const path = storage.sharedFile(project);
+		if (shared) writeFileSync(path, raw);
+		const writes = vi.spyOn(storage, "replace"),
+			copies = vi.spyOn(storage, "remember");
+		try {
+			const { owner, draft } = await draftFor("session");
+			try {
+				expect(await draft.save()).toBe("saved");
+			} finally {
+				owner.close();
+			}
+			expect(writes).not.toHaveBeenCalled();
+			expect(copies.mock.calls.map(([, source]) => source)).toEqual(
+				shared ? [raw, raw] : [],
+			);
+			expect(existsSync(dirname(file))).toBe(false);
+			expect(existsSync(`${file}.bak`)).toBe(false);
+			if (shared) expect(readFileSync(path, "utf8")).toBe(raw);
+			else expect(existsSync(path)).toBe(false);
+		} finally {
+			writes.mockRestore();
+			copies.mockRestore();
+		}
+	},
+);

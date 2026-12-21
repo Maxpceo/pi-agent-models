@@ -158,7 +158,7 @@ inexact model lists are refused rather than guessed. After Pi exits successfully
 the adapter simulates a failed first request for the observed model. It reports
 the failure once without retry or fallback. This is not a request inside Pi;
 no real provider is contacted. The example does not verify live credentials,
-resumed sessions or atomicity between the check and Pi reading its settings.
+resumed child launches or atomicity between the check and Pi reading its settings.
 
 ## Menu language
 
@@ -272,6 +272,28 @@ from the card if the result could not be read. To roll
 back, stop all editors, keep the current file separately and restore the checked
 backup for the same project and profile. To return to input-only behavior, move
 the file aside instead; old input overrides will apply again.
+
+## This session only
+
+Agent and group cards start in **My settings**, even if another source wins.
+Open **Save to** (`p`) or Tab → **Where to save**. Choose **This session only**
+with ↑/↓ and Enter. `✓` marks the current destination; `›` marks the cursor.
+Switching does not copy or save values. Esc or reselecting `✓` keeps the draft.
+If switching would lose edits, only **Discard changes and switch** proceeds.
+
+Confirm **Save changes** to apply a model or Thinking to new launches in this
+live Pi session, project and profile. Closing the menu keeps confirmed choices,
+not drafts. They are never saved in files or chat history. Reloading Pi,
+switching sessions, quitting or reopening a chat clears them. No migration is
+needed. A standalone CLI process does not share the menu's memory.
+
+A session group beats even a personal agent assignment. Within the session,
+the agent's own field wins. To return to permanent settings, reopen the same
+agent or group, select **This session only** and remove just that field under
+**Reset and Pi defaults…**. Check **After saving**: the latest inherited value
+and source apply, not a copy from when the session began. **Follow Pi** instead
+stops inheritance for that field. If the forecast changes at confirmation,
+review it again; a conflicting destination revision cannot be merged.
 
 ## Shared project settings
 

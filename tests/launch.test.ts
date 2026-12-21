@@ -1602,7 +1602,7 @@ const down = "\x1b[B",
 const expectedField = (
 	value: string,
 	source: "role" | "role-pi" | "group" | "group-pi",
-	scope: "personal" | "project" = "personal",
+	scope: "personal" | "project" | "session" = "personal",
 ) => ({ value, source, scope, preset: null });
 const inheritedModel = expectedField(alpha, "group", "project");
 const inheritedThinking = expectedField("high", "role", "project");
@@ -2203,7 +2203,7 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 			return frame;
 		};
 		const up = "\x1b[A";
-		expect(await press(down, enter, up, enter, down, enter)).toMatch(
+		expect(await press(down, enter, up, enter, down, down, enter)).toMatch(
 			/› Save to +Shared project settings/,
 		);
 		expect(
@@ -2225,7 +2225,17 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 		expect(index()).toEqual(before);
 		screen.dispose();
 		const edit = await editCard(t, task, true);
-		const preview = await edit("p", down, enter, "m", "beta", enter, "s", "\r");
+		const preview = await edit(
+			"p",
+			down,
+			down,
+			enter,
+			"m",
+			"beta",
+			enter,
+			"s",
+			"\r",
+		);
 		expect(preview.replaceAll("\n", "")).toContain(path);
 		expect(preview).toContain("demo/beta · low");
 		expect(preview).toContain("1 of 1");
@@ -2265,6 +2275,7 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 		const role = await editCard(t, task);
 		await role(
 			"p",
+			down,
 			down,
 			enter,
 			"t",
@@ -2320,6 +2331,7 @@ test("linked edit changes only main assignments; two open launchers and a fresh 
 		const override = await editCard(t, task);
 		const review = await override(
 			"p",
+			down,
 			down,
 			enter,
 			"m",
@@ -2408,7 +2420,7 @@ test.each(["personal", "project"] as const)(
 					: settingsPath(t, digest(t.cwd));
 			const edit = await editCard(t, input);
 			await edit(
-				...(scope === "project" ? ["p", down, enter] : []),
+				...(scope === "project" ? ["p", down, down, enter] : []),
 				"m",
 				"beta",
 				enter,
@@ -2631,4 +2643,128 @@ test.each([".", "scripts"])(
 		}
 	},
 	45000,
+);
+
+test.each([".", "scripts"])(
+	"live session from %s: saved fields, Pi omissions, removal and fresh policy match protocol and child",
+	async (dir) => {
+		const t = lab();
+		try {
+			const { createLiveSession } = await import("../src/application/index.js");
+			const live = createLiveSession();
+			const cwd = join(t.cwd, dir);
+			mkdirSync(cwd, { recursive: true });
+			const input = { ...t.data, cwd };
+			const facts = fixtureFacts(cwd, t.env);
+			const app = wire(facts, fixtureModels, live),
+				reader = wire(facts, undefined, live);
+			const panel = (await app.menu(input, "en")).component(vi.fn(), vi.fn());
+			t.editor.dispose = panel.dispose;
+			const press = async (...keys: string[]) => {
+				for (const key of keys) {
+					await panel.handleInput(key);
+					panel.render(104);
+				}
+				return panel.render(104).join("\n");
+			};
+			const save = ["s", enter, enter];
+			const home = "\x1b[H";
+			// The separate CLI gets identical protocol inputs explicitly, not the live instance.
+			const withSession = (role: { model?: string; thinking?: string }) => ({
+				...input,
+				assignments: {
+					...input.assignments,
+					session: { roles: { architect: role } },
+				},
+			});
+			const check = (
+				request: ReturnType<typeof withSession>,
+				model: ReturnType<typeof expectedField>,
+				thinking: ReturnType<typeof expectedField>,
+				argv: string[],
+			) => assignmentLaunch(t, request, model, thinking, argv, reader);
+			expect(
+				await press(
+					enter,
+					"p",
+					down,
+					enter,
+					"m",
+					"beta",
+					enter,
+					"t",
+					home,
+					down,
+					down,
+					enter,
+					...save,
+				),
+			).toContain("Saved · This session only");
+			const off = expectedField("off", "role", "session"),
+				chosen = expectedField(beta, "role", "session");
+			const previous = withSession({ model: beta, thinking: "off" });
+			await check(previous, chosen, off, [
+				"--model",
+				beta,
+				"--thinking",
+				"off",
+			]);
+			const other = wire(facts, undefined, createLiveSession());
+			expect(await other.api.preview(previous)).toMatchObject({
+				current: { model: inheritedModel, thinking: inheritedThinking },
+			});
+			expect(await other.api.resolveLaunch(previous)).toMatchObject({
+				kind: "allowed",
+				model: inheritedModel,
+				thinking: inheritedThinking,
+				actions: { model: send(alpha), thinking: send("high") },
+			});
+			const rules = join(t.cwd, ".pi/agent-models.rules.json");
+			writeFileSync(
+				rules,
+				JSON.stringify({
+					version: 1,
+					deniedModels: [beta],
+					deniedProviders: [],
+				}),
+			);
+			const before = t.starts();
+			const refused = await reader.api.resolveLaunch(input);
+			expect(refused).toMatchObject({
+				kind: "denied",
+				model: chosen,
+				thinking: off,
+				reason: expect.stringMatching(/denied/),
+				fix: expect.any(String),
+			});
+			expect(refused).not.toHaveProperty("actions");
+			expect(t.bash(previous, cwd).status).toBe(1);
+			expect(JSON.parse(t.read("reply"))).toEqual(refused);
+			expect(t.starts()).toEqual(before);
+			rmSync(rules);
+			await press("m", home, enter, ...save);
+			const follow = expectedField(alpha, "role-pi", "session");
+			await check(withSession({ model: "pi", thinking: "off" }), follow, off, [
+				"--thinking",
+				"off",
+			]);
+			await press("t", home, enter, ...save);
+			await check(
+				withSession({ model: "pi", thinking: "pi" }),
+				follow,
+				expectedField("low", "role-pi", "session"),
+				[],
+			);
+			await press("t", home, down, enter, ...save);
+			await check(withSession({ model: "pi" }), follow, inheritedThinking, [
+				"--thinking",
+				"high",
+			]);
+			live.shutdown();
+			expect(existsSync(settingsPath(t, digest(t.cwd)))).toBe(false);
+		} finally {
+			t.cleanup();
+		}
+	},
+	30000,
 );

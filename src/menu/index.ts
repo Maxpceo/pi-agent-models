@@ -14,7 +14,12 @@ import type {
 	ListInput,
 	Operations,
 } from "../application/index.js";
-import { errors, rulePath } from "../application/index.js";
+import {
+	createLiveSession,
+	errors,
+	type LiveSession,
+	rulePath,
+} from "../application/index.js";
 import en from "./en.js";
 import ru from "./ru.js";
 
@@ -534,6 +539,7 @@ const sourceReadErrors = new Set<string>(
 		errors.sharedVersion,
 	].map(([reason]) => reason),
 );
+const scopes: EditScope[] = ["personal", "session", "project"];
 const fields = ["model", "thinking"] as const;
 const differs = (item: Editor["members"][number]) =>
 	fields.some((key) => {
@@ -670,13 +676,19 @@ export function bindMenu(operations: Operations) {
 				return card ? message : message.slice(0, 1);
 			}
 			const scopeName = (scope: EditScope) =>
-				scope === "project" ? t.shared : t.mine;
+				scope === "session"
+					? t.temporary
+					: scope === "project"
+						? t.shared
+						: t.mine;
 			const audience = (scope: EditScope) =>
-				scope === "personal"
-					? t.audience
-					: session?.git
-						? t.sharedAudience
-						: t.projectAudience;
+				scope === "session"
+					? t.sessionAudience
+					: scope === "personal"
+						? t.audience
+						: session?.git
+							? t.sharedAudience
+							: t.projectAudience;
 			const sharedFile = (card: Editor) =>
 				`${session?.git ? t.git : t.projectFile} ${card.destination}`;
 
@@ -784,6 +796,7 @@ export function bindMenu(operations: Operations) {
 				| "member"
 				| Field
 				| undefined;
+			let nextScope: EditScope = "personal";
 			let choice = 0,
 				modelQuery = "",
 				forecast: Editor | undefined,
@@ -798,7 +811,7 @@ export function bindMenu(operations: Operations) {
 				busy: boolean | { receipt: string[] } | "loading" = false,
 				reread = false,
 				retryRefresh: MemberFocus | undefined;
-			let shownStatus: typeof status;
+			let shownStatus: typeof status, maskedReceipt: typeof status;
 			let lastWidth = 38,
 				size = "",
 				lastHeight = 0,
@@ -824,6 +837,33 @@ export function bindMenu(operations: Operations) {
 				field === "model" ? t.model : "Thinking";
 			const display = (value?: string) =>
 				value === "pi" ? t.follow : (value ?? t.resetField);
+			function sessionMasks(card: Editor) {
+				if (card.scope === "session") return [];
+				const messages = new Set<string>();
+				for (const row of [card, ...card.members]) {
+					for (const key of fields) {
+						const source = row.proposed[key];
+						if (
+							source.scope !== "session" ||
+							(card.assignment[key] === card.before[key] &&
+								row.assignment[key] === row.before[key])
+						)
+							continue;
+						const owner = source.source.startsWith("group")
+							? `${t.group}: ${card.group}`
+							: `${t.card}: ${"role" in row ? row.role : card.name}`;
+						messages.add(
+							t.removeSession
+								.replace(
+									"{field}",
+									key === "model" ? t.modelObject : "Thinking",
+								)
+								.replace("{owner}", () => owner),
+						);
+					}
+				}
+				return [...messages];
+			}
 			const subject = (card: Editor) =>
 				card.members.length ? { group: card.name } : { role: card.name };
 			const identity = (card: Editor) =>
@@ -846,7 +886,7 @@ export function bindMenu(operations: Operations) {
 					if (setting && editor) {
 						settings = undefined;
 						dialog = "scope";
-						choice = Number(editor.scope === "project");
+						choice = scopes.indexOf(editor.scope);
 						return;
 					}
 					const show = (state: LanguageState) => {
@@ -1036,10 +1076,30 @@ export function bindMenu(operations: Operations) {
 				retryRefresh = refresh;
 				reread = true;
 				if (result === "saved") {
-					const saved = (width?: number, next?: string) => [
-						`${t.saved} · ${scopeName(card.scope)} · ${ellipsize(card.name, width)}` +
-							(next ? ` · ${t.savedLaunch}: ${next}` : ""),
-					];
+					const masked = sessionMasks(card).length > 0;
+					const saved = (width?: number, next?: string) => {
+						let receipt = `${t.saved} · ${scopeName(card.scope)}`;
+						if (masked) {
+							const changes = [card, ...card.members].flatMap((row) => {
+								const owner =
+									"role" in row
+										? `${t.card}: ${row.role}`
+										: card.members.length
+											? identity(card)
+											: card.name;
+								return fields
+									.filter((k) => row.assignment[k] !== row.before[k])
+									.map(
+										(k) =>
+											`${owner} · ${fieldName(k)}: ${display(row.assignment[k])}`,
+									);
+							});
+							return [receipt, ...changes, ...sessionMasks(card)];
+						}
+						receipt += ` · ${ellipsize(card.name, width)}`;
+						if (next) receipt += ` · ${t.savedLaunch}: ${next}`;
+						return [receipt];
+					};
 					if (switchTo && groupBase) {
 						const role = switchTo;
 						switchTo = undefined;
@@ -1067,11 +1127,12 @@ export function bindMenu(operations: Operations) {
 					}
 					status = () => saved();
 					if (response.kind === "list") {
+						if (masked) maskedReceipt = status;
 						editor = undefined;
 						await reload();
 						// Only a single agent has one effective launch. Use the refreshed
 						// list, not the draft (a higher-priority assignment may still win).
-						if (!card.members.length && response.kind === "list") {
+						if (!masked && !card.members.length && response.kind === "list") {
 							for (const group of response.groups) {
 								const entry = group.roles.find((r) => r.role === card.name);
 								if (!entry) continue;
@@ -1105,7 +1166,11 @@ export function bindMenu(operations: Operations) {
 					return;
 				}
 				if (typeof result === "string") {
-					const code = result === "conflict" ? "collision" : result;
+					const code =
+						result === "conflict" ||
+						(card.scope === "session" && result === "changed")
+							? "collision"
+							: result;
 					if (code === "changed" || code === "collision") {
 						dialog = undefined;
 						stale = code;
@@ -1267,13 +1332,14 @@ export function bindMenu(operations: Operations) {
 							return open({ role: member.role }, card.scope, true);
 						return;
 					}
-					choice = move(key, choice, 2);
+					choice = move(key, choice, previous === "scope" ? scopes.length : 2);
 					if (key !== enter) return;
 					if (previous === "scope") {
-						const scope = choice ? "project" : "personal";
+						const scope = scopes[choice] ?? card.scope;
 						dialog = undefined;
 						if (scope === card.scope) return;
 						if (card.changed) {
+							nextScope = scope;
 							dialog = "switch";
 							choice = 0;
 							return;
@@ -1288,10 +1354,7 @@ export function bindMenu(operations: Operations) {
 					if (!visible) return;
 					dialog = undefined;
 					if (previous === "exit") return leave();
-					return open(
-						subject(card),
-						card.scope === "personal" ? "project" : "personal",
-					);
+					return open(subject(card), nextScope);
 				}
 				const stops = actions(card);
 				if (moving) {
@@ -1335,7 +1398,7 @@ export function bindMenu(operations: Operations) {
 						: pick(card, focus === "m" ? "model" : "thinking");
 				if (focus === "p") {
 					dialog = "scope";
-					choice = Number(card.scope === "project");
+					choice = scopes.indexOf(card.scope);
 					return;
 				}
 				if (focus === "defaults") {
@@ -1416,7 +1479,9 @@ export function bindMenu(operations: Operations) {
 				}
 				const lines = (...texts: string[]) =>
 					texts.flatMap((text) =>
-						text === t.changed || text === t.editorBusy
+						text === t.changed ||
+						text === t.editorBusy ||
+						text === t.sessionHint
 							? wrapNotice(text, w)
 							: wrap(text, w),
 					);
@@ -1668,22 +1733,26 @@ export function bindMenu(operations: Operations) {
 						const k = f.key;
 						return (
 							card.assignment[k] !== card.before[k] &&
-							(card.proposed[k].scope === "session" ||
+							((card.scope !== "session" &&
+								card.proposed[k].scope === "session") ||
 								(shared && card.proposed[k].scope === "personal"))
 						);
 					});
-					const overrides = masked.map((f) =>
-						card.proposed[f.key].scope === "session" ? t.masked : t.override,
-					);
 					const effects = [
-						...new Set(overrides),
+						...sessionMasks(card),
+						...(masked.some((f) => card.proposed[f.key].scope === "personal")
+							? [t.override]
+							: []),
 						...(card.importsProject ? [t.importsProject] : []),
 					];
 					const address = shared ? exactRows(sharedFile(card)) : [];
 					if (!address) return enlarge();
-					const consequences = shared
-						? [scope, ...address, ...(session?.git ? [t.publish] : [])]
-						: [`${scope} · ${t.allSessions}`];
+					const consequences =
+						card.scope === "session"
+							? [scope, t.sessionHint]
+							: shared
+								? [scope, ...address, ...(session?.git ? [t.publish] : [])]
+								: [`${scope} · ${t.allSessions}`];
 					const heading = exactRows(name);
 					if (!heading) return enlarge();
 					const header = [
@@ -1787,7 +1856,9 @@ export function bindMenu(operations: Operations) {
 					if (!members) return enlarge();
 					const command = `› ${t.save}`;
 					const resultRows = exactRows(
-						...(count ? [`${t.willChange} ${count}`] : []),
+						...(count
+							? [`${wide ? t.willChange : t.launchImpact} ${count}`]
+							: []),
 						`${t.savedLaunch}: ${result}`,
 						...selected.map((f) => `${fieldName(f.key)} · ${f.source}`),
 						...changes.map((c) => `${c.label}: ${c.value}`),
@@ -1796,7 +1867,7 @@ export function bindMenu(operations: Operations) {
 					const full = [...header, ...resultRows, ...members, command];
 					if (full.length < h) return review(full, sections);
 					const compactHeading = exactRows(
-						`${card.name}${count ? ` · ${count}` : ""}`,
+						`${card.name}${count ? ` · ${wide ? "" : t.launchImpact + " "}${count}` : ""}`,
 					);
 					const compactMembers = exactRows(...roster.map((m) => m.compact));
 					if (!compactHeading || !compactMembers) return enlarge();
@@ -1830,7 +1901,10 @@ export function bindMenu(operations: Operations) {
 							const covered =
 								next.scope === "session" ||
 								(shared && next.scope === "personal");
-							return !card.members.length || changedOwner || covered
+							return card.scope === "session" ||
+								!card.members.length ||
+								changedOwner ||
+								covered
 								? [`${fieldName(key)} · ${source}`]
 								: [];
 						}),
@@ -1996,6 +2070,15 @@ export function bindMenu(operations: Operations) {
 						...wrapNotice(audience(card.scope), w),
 						...receipt,
 					];
+					if (!model && card.proposed.reason === errors.incompatible[0]) {
+						const conflict = fieldLabels(card.proposed, card.group)[1];
+						head.push(
+							...lines(
+								`${conflict.value} · ${conflict.source}`,
+								`${t.supported}: ${card.levels.join(", ")}`,
+							),
+						);
+					}
 					const disabled = issue || unavailable(card, field, values[choice]);
 					const foot = `${!forecast && values.length ? t.busy : disabled ? "↑↓" : `↑↓ ${wide ? `${t.move}  ` : ""}Enter ${values.length ? t.select : t.clear}`}  ${model && modelQuery ? `Esc ${t.clear}` : t.back}`;
 					const source = inherited?.[field];
@@ -2114,16 +2197,19 @@ export function bindMenu(operations: Operations) {
 					if (dialog === "scope") {
 						const body: string[] = [];
 						let index = 0;
-						for (const [i, name] of [t.mine, t.shared].entries()) {
+						for (const [i, target] of scopes.entries()) {
+							const name = scopeName(target);
 							if (choice === i) index = body.length;
 							body.push(
 								pair(option(name, i === choice), name === scope ? "✓" : "", w),
 								...wrapNotice(
-									i
-										? session?.git
-											? t.sharedHint
-											: t.projectHint
-										: t.personalHint,
+									target === "session"
+										? t.sessionHint
+										: target === "project"
+											? session?.git
+												? t.sharedHint
+												: t.projectHint
+											: t.personalHint,
 									w - 2,
 								).map((text) => `  ${text}`),
 							);
@@ -2194,12 +2280,7 @@ export function bindMenu(operations: Operations) {
 										...wrapNotice(
 											t.lost
 												.replace("{from}", scope)
-												.replace(
-													"{to}",
-													scopeName(
-														card.scope === "project" ? "personal" : "project",
-													),
-												),
+												.replace("{to}", scopeName(nextScope)),
 											w,
 										),
 									]
@@ -2255,12 +2336,12 @@ export function bindMenu(operations: Operations) {
 						pair(ellipsize(title, w - measure(badge) - 1), badge, w),
 						bar,
 					];
-					add(
-						"p",
-						measure(t.to + scope) + 3 <= w
-							? pair(t.to, scope, w - 2)
-							: `${t.to} ${scope}`,
-					);
+					if (measure(t.to + scope) + 3 <= w)
+						add("p", pair(t.to, scope, w - 2));
+					else {
+						add("p", t.to);
+						body.push(`  ${scope}`);
+					}
 					body.push(...wrapNotice(audience(card.scope), w));
 					// A failed refresh leaves only navigation context, not a verified launch.
 					if (retryRefresh) {
@@ -2335,9 +2416,15 @@ export function bindMenu(operations: Operations) {
 					if (!retryRefresh) addIssue(problem);
 					if (card.changed)
 						body.push(
+							...sessionMasks(card).flatMap((message) =>
+								wrapNotice(message, w),
+							),
+						);
+					if (card.changed)
+						body.push(
 							...lines(
 								card.members.length
-									? `${t.groupImpact} ${impact(card)}`
+									? `${wide ? t.groupImpact : t.launchImpact} ${impact(card)}`
 									: `${t.savedLaunch}: ${card.proposed.model.value ?? t.unknown} · ${card.proposed.thinking.value ?? t.unknown}`,
 							),
 						);
@@ -3074,7 +3161,11 @@ export function bindMenu(operations: Operations) {
 						line([part("◆ ", "warn"), part(t.difference.slice(2), "sub")]),
 					);
 					const available = h - foot.length - 1;
-					const reserve = Math.max(maxRecord, Math.min(6, table.length));
+					// Prefer the removal instructions over extra list rows, never over the focused record.
+					const reserve =
+						status && status === maskedReceipt
+							? maxRecord
+							: Math.max(maxRecord, Math.min(6, table.length));
 					const spare = bodyRoom - reserve;
 					const detailsStart = table.length,
 						detailsEnd = detailsStart + overflow.length;
@@ -3413,14 +3504,23 @@ export function bindMenu(operations: Operations) {
 	};
 }
 export function registerMenu(
-	pi: Pick<ExtensionAPI, "registerCommand">,
+	pi: Pick<ExtensionAPI, "registerCommand"> & Partial<Pick<ExtensionAPI, "on">>,
 	open: (
 		cwd: string,
 		signal: AbortSignal,
+		live: LiveSession,
 	) => ReturnType<ReturnType<typeof bindMenu>>,
 ) {
+	let live = createLiveSession();
+	pi.on?.("session_start", () => {
+		live.shutdown();
+		live = createLiveSession();
+	});
+	pi.on?.("session_shutdown", () => live.shutdown());
 	pi.registerCommand("agent-models", {
 		async handler(_args, ctx) {
+			const generation = live;
+			if (generation.signal.aborted) return;
 			const controller = new AbortController();
 			let dispose = () => controller.abort();
 			try {
@@ -3441,6 +3541,7 @@ export function registerMenu(
 						dispose = () => {
 							if (closed) return;
 							closed = true;
+							generation.signal.removeEventListener("abort", close);
 							controller.abort();
 							panel?.dispose();
 						};
@@ -3455,7 +3556,8 @@ export function registerMenu(
 							controller.abort();
 							redraw();
 						};
-						open(ctx.cwd, controller.signal).then((view) => {
+						generation.signal.addEventListener("abort", close, { once: true });
+						open(ctx.cwd, controller.signal, generation).then((view) => {
 							if (closed) {
 								view.dispose();
 								return;

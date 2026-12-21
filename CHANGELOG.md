@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add **This session only** to agent and group cards. Confirmed model and
+  Thinking choices survive closing the menu, not reloads or session changes.
+  Removing a temporary field previews its current replacement. Show which
+  session override masks a permanent edit and recheck the forecast before saving.
+
 - Fix group save summaries to show where an override is removed, separately
   from the source of the next launch value.
 

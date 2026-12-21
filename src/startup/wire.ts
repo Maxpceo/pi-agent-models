@@ -3,6 +3,7 @@ import { bindApi } from "../api/index.js";
 import {
 	createOperations,
 	type Facts,
+	type LiveSession,
 	type Models,
 } from "../application/index.js";
 import { bindCli } from "../cli/index.js";
@@ -16,7 +17,7 @@ import {
 import { bindMenu, registerMenu } from "../menu/index.js";
 
 export { registerMenu };
-export function wire(facts?: Facts, models?: Models) {
+export function wire(facts?: Facts, models?: Models, live?: LiveSession) {
 	const operations = createOperations(
 		manifest.version,
 		facts,
@@ -28,6 +29,7 @@ export function wire(facts?: Facts, models?: Models) {
 		storage,
 		models,
 		languageStorage,
+		live,
 	);
 	return {
 		api: bindApi(operations),

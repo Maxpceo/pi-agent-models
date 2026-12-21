@@ -104,7 +104,43 @@ type FileNotice = {
 	code: (typeof sharedErrors)[LayerError] | "copyFailed";
 	address: string;
 };
-export type EditScope = "personal" | "project";
+type FileScope = "personal" | "project";
+export type EditScope = FileScope | "session";
+
+type SessionRevision = { readonly layer: Layer; readonly revision: number };
+// One instance per live Pi generation. Neither a request label nor a chat ID grants access.
+export function createLiveSession() {
+	const lifetime = new AbortController();
+	const confirmed = new Map<string, SessionRevision>();
+	const key = ({ project, profile, personalFile }: Project) =>
+		JSON.stringify([project, profile, personalFile]);
+	return {
+		signal: lifetime.signal,
+		read: (project: Project) => confirmed.get(key(project)),
+		replace(project: Project, revision: number, draft: Layer) {
+			if (
+				lifetime.signal.aborted ||
+				(confirmed.get(key(project))?.revision ?? 0) !== revision
+			)
+				return false;
+			const layer = structuredClone(draft);
+			for (const map of Object.values(layer)) {
+				for (const pair of Object.values(map)) Object.freeze(pair);
+				Object.freeze(map);
+			}
+			confirmed.set(
+				key(project),
+				Object.freeze({ layer: Object.freeze(layer), revision: revision + 1 }),
+			);
+			return true;
+		},
+		shutdown() {
+			confirmed.clear();
+			lifetime.abort();
+		},
+	};
+}
+export type LiveSession = ReturnType<typeof createLiveSession>;
 export type List = Version & {
 	kind: "list";
 	fileNotice?: FileNotice;
@@ -146,7 +182,7 @@ export type Storage = {
 		project: Project,
 		previous: string | null,
 		next: Required<Layer>,
-		scope?: EditScope,
+		scope?: FileScope,
 		publication?: Publication,
 	) => Promise<
 		| "saved"
@@ -199,7 +235,7 @@ function impact(card: Editor) {
 }
 export type Editor = Projection & {
 	scope: EditScope;
-	destination: string;
+	destination: string | null;
 	changed: boolean;
 	importsProject: boolean;
 	fileNotice?: FileNotice;
@@ -367,7 +403,8 @@ function valid<M extends Mode>(o: unknown, mode: M): o is Request<M> {
 }
 type Snapshot = ReturnType<typeof buildCatalog> & {
 	location: Project | null;
-	previous: Record<EditScope, string | null>;
+	previous: Record<FileScope, string | null>;
+	sessionRevision: number;
 	fileNotice?: FileNotice | undefined;
 	personalError: PersonalError | null;
 	context: Omit<Context, "role">;
@@ -518,7 +555,7 @@ function validLayer(data: unknown): data is Layer {
 function loadLayer(
 	read: Read,
 	options: Assignments,
-	scope: EditScope,
+	scope: FileScope,
 ): LayerError | null {
 	if (read === null) return null;
 	if ("error" in read) return read.error;
@@ -569,6 +606,7 @@ function projectRequest(data: ListInput): ProjectRequest {
 function sameProject(a: Project, b: Project) {
 	return (
 		a.project === b.project &&
+		a.profile === b.profile &&
 		a.git === b.git &&
 		a.personalFile === b.personalFile &&
 		a.sharedRoot === b.sharedRoot &&
@@ -714,7 +752,9 @@ export function createOperations(
 	storage?: Storage,
 	models?: Models,
 	languages?: LanguageStorage,
+	live?: LiveSession,
 ): Operations {
+	const memory = live ?? (models ? createLiveSession() : undefined);
 	const version = { protocolVersion: 1 as const, packageVersion };
 	async function prepare<M extends Mode, T>(
 		raw: unknown,
@@ -770,6 +810,11 @@ export function createOperations(
 		if (role && !membership.members.has(role))
 			return deny("discovery" in data ? "unknown" : "invalid");
 		const location = "error" in found ? null : found;
+		if (memory?.signal.aborted) return deny("project");
+		if (live && "error" in found) return deny(found.error);
+		const temporary = location && memory?.read(location);
+		// Standalone protocol calls still accept the caller's explicit assignments.
+		if (live || temporary) assignments.session = temporary?.layer ?? {};
 		const previous: Snapshot["previous"] = { personal: null, project: null };
 		let personalError: PersonalError | null = null;
 		let fileNotice: FileNotice | undefined;
@@ -811,6 +856,7 @@ export function createOperations(
 				location,
 				personalError,
 				previous,
+				sessionRevision: temporary?.revision ?? 0,
 				...(fileNotice ? { fileNotice } : {}),
 				verification:
 					"error" in found
@@ -1017,7 +1063,12 @@ export function createOperations(
 				};
 			const issue = sourceError(initial);
 			if (scope === "project" && issue) return refuse(issue);
-			const invalid = scope === "personal" ? "personalType" : "sharedType";
+			const invalid =
+				scope === "session"
+					? "invalid"
+					: scope === "personal"
+						? "personalType"
+						: "sharedType";
 			if (!validLayer(initial.assignments[scope] ?? {})) return refuse(invalid);
 			const group = role === null ? name : (initial.members.get(role) ?? null);
 			let ids: string[];
@@ -1029,41 +1080,42 @@ export function createOperations(
 			type PendingSave = {
 				impact: string;
 				draft: Layer;
+				revision: number;
 				previous: string | null;
 				changed: boolean;
-				proof: ReturnType<typeof receipt>;
+				proof: ReturnType<typeof receipt> | null;
 			};
 			async function save(
 				pending: PendingSave,
 				review: Review,
 			): Promise<SaveResult> {
 				if (!owner.active()) return "writeFailed";
+				async function recheck(): Promise<SaveResult> {
+					if (!owner.active()) return "writeFailed";
+					if (pending.proof?.pending()) return pending.proof.verify();
+					for (let attempt = 1; ; attempt++) {
+						const result = await prepare(
+							input,
+							"list",
+							(fresh) => commit(fresh, pending, review),
+							owner,
+						);
+						if (
+							attempt === 3 ||
+							typeof result === "string" ||
+							!("reason" in result) ||
+							result.reason !== errors.sharedChanged[0]
+						)
+							return result;
+					}
+				}
 				try {
-					return await store.lock<SaveResult>(
-						project,
-						async () => {
-							if (!owner.active()) return "writeFailed";
-							if (pending.proof.pending()) return pending.proof.verify();
-							for (let attempt = 1; ; attempt++) {
-								const result = await prepare(
-									input,
-									"list",
-									(fresh) => commit(fresh, pending, review),
-									owner,
-								);
-								if (
-									attempt === 3 ||
-									typeof result === "string" ||
-									!("reason" in result) ||
-									result.reason !== errors.sharedChanged[0]
-								)
-									return result;
-							}
-						},
-						owner.active,
-					);
+					// The file write lock prepares personal storage. Session revisions use an in-memory compare-and-replace instead.
+					return scope === "session"
+						? await recheck()
+						: await store.lock<SaveResult>(project, recheck, owner.active);
 				} catch {
-					return pending.proof.verify();
+					return pending.proof?.verify() ?? "writeFailed";
 				}
 			}
 			async function commit(
@@ -1086,7 +1138,12 @@ export function createOperations(
 				const issue = sourceError(fresh);
 				if (scope === "project" && issue) return refuse(issue);
 				const cleanRefresh = review.previewOnly && !pending.changed;
-				if (!cleanRefresh && fresh.previous[scope] !== pending.previous)
+				if (
+					!cleanRefresh &&
+					(scope === "session"
+						? fresh.sessionRevision !== pending.revision
+						: fresh.previous[scope] !== pending.previous)
+				)
 					return "changed";
 				const draft = cleanRefresh
 					? (fresh.assignments[scope] ?? {})
@@ -1130,6 +1187,13 @@ export function createOperations(
 					pending.impact !== impact(checked)
 				)
 					return checked;
+				if (scope === "session") {
+					if (!owner.active()) return "writeFailed";
+					return memory?.replace(project, pending.revision, draft)
+						? "saved"
+						: "changed";
+				}
+				if (!pending.proof) return "writeFailed";
 				return pending.proof.write((publication) =>
 					store.replace(
 						project,
@@ -1216,15 +1280,21 @@ export function createOperations(
 					validLayer(draft);
 				const changed = changedAssignments(base, draft);
 				const destination =
-					scope === "project"
-						? store.sharedFile(project)
-						: project.personalFile;
+					scope === "session"
+						? null
+						: scope === "project"
+							? store.sharedFile(project)
+							: project.personalFile;
 				const pending: PendingSave = {
 					impact: "",
 					draft,
-					previous: snapshot.previous[scope],
+					revision: snapshot.sessionRevision,
+					previous: scope === "session" ? null : snapshot.previous[scope],
 					changed,
-					proof: receipt(owner, () => store.read(destination)),
+					proof:
+						destination === null
+							? null
+							: receipt(owner, () => store.read(destination)),
 				};
 				const card: Editor = {
 					name,
@@ -1315,10 +1385,14 @@ export function createOperations(
 						if (!ports) return deny("project");
 						const location = await ports.findProject(projectRequest(raw));
 						if ("error" in location) return deny(location.error);
-						if (signal?.aborted) return deny("locked");
+						const lifetime =
+							memory && signal
+								? AbortSignal.any([signal, memory.signal])
+								: (memory?.signal ?? signal);
+						if (lifetime?.aborted) return deny("locked");
 						const release = await storage.acquireEditor(location);
 						if (typeof release === "string") return deny(release);
-						const owner = ownership(location, release, signal);
+						const owner = ownership(location, release, lifetime);
 						if (!owner.active()) return deny("locked");
 						return {
 							git: location.git,
@@ -1348,6 +1422,15 @@ export function createOperations(
 						role,
 						select(snapshot.assignments, role, group),
 					);
+					if (memory?.signal.aborted)
+						return {
+							...version,
+							role,
+							kind: "denied",
+							model: result.model,
+							thinking: result.thinking,
+							...diagnostic("project"),
+						};
 					return "reason" in result
 						? { ...version, role, kind: "denied", ...result }
 						: { ...version, role, kind: "allowed", ...result };
