@@ -4802,10 +4802,11 @@ function terminal(
 	view: Awaited<ReturnType<ReturnType<typeof wire>["menu"]>>,
 	width = 38,
 	height = 16,
+	theme?: Theme,
 ) {
 	const close = vi.fn();
 	const size = { width, height };
-	const panel = view.component(vi.fn(), close, () => size.height);
+	const panel = view.component(vi.fn(), close, () => size.height, theme);
 	const frame = () => {
 		const lines = panel.render(size.width);
 		expect(lines.length).toBe(size.height);
@@ -5502,6 +5503,130 @@ test("disabled Save has the secondary V2 tone and a plain-text reason", async ()
 	);
 	expect(frame).toContain("\x1b[38;2;165;175;195mSave changes");
 });
+
+function expectForeground(row: string, text: string, rgb: string) {
+	const start = stripVTControlCharacters(row).indexOf(text);
+	expect(start).toBeGreaterThanOrEqual(0);
+	const colors: string[] = [];
+	let fg = "";
+	const sgr = new RegExp(`(${esc}\\[[\\d;]*m)`);
+	for (const [index, token] of row.split(sgr).entries()) {
+		if (index % 2 === 0) {
+			const plain = stripVTControlCharacters(token);
+			for (let i = 0; i < plain.length; i++) colors.push(fg);
+			continue;
+		}
+		const codes = token.slice(2, -1).split(";").map(Number);
+		while (codes.length) {
+			const code = codes.shift() ?? 0;
+			if (code === 38 || code === 48) {
+				const size = codes.shift() === 2 ? 3 : 1;
+				const value = codes.splice(0, size);
+				if (code === 38) fg = value.join(";");
+			} else if (
+				code === 0 ||
+				(code >= 30 && code <= 39) ||
+				(code >= 90 && code <= 97)
+			)
+				fg = "";
+		}
+	}
+	expect(new Set(colors.slice(start, start + text.length)), text).toEqual(
+		new Set([rgb]),
+	);
+}
+
+async function editorFrames(lang: "ru" | "en", ...steps: string[][]) {
+	const { app, file } = editing();
+	const { role: _, ...list } = strong;
+	async function replay(theme?: Theme) {
+		const { panel, press } = terminal(
+			await app.menu(list, lang),
+			38,
+			16,
+			theme,
+		);
+		const frames: string[] = [];
+		for (const keys of steps) frames.push(await press(...keys));
+		panel.dispose();
+		expect(existsSync(file)).toBe(false);
+		return frames;
+	}
+	const colored = await replay({} as Theme);
+	expect(colored.map(stripVTControlCharacters)).toEqual(await replay());
+	return colored;
+}
+
+test.each(["range", "paging keys"])(
+	"editor separator %s uses the secondary V2 tone",
+	async (span) => {
+		const frames = await editorFrames(
+			"en",
+			[enter, up, enter, down, enter, down, down, enter],
+			[pgDown, pgDown],
+		);
+		for (const [page, range] of ["1–6/11", "6–11/11"].entries()) {
+			const row = frames[page]?.split("\n")[7] ?? "";
+			const label = `${range} PgUp/PgDn`;
+			const divider = "─".repeat(34 - label.length);
+			expect(stripVTControlCharacters(row)).toBe(`│ ${divider}${label} │`);
+			expectForeground(
+				row,
+				span === "range" ? range : "PgUp/PgDn",
+				"165;175;195",
+			);
+			expectForeground(row, divider, "55;65;87");
+		}
+	},
+);
+
+test.each(["ru", "en"] as const)(
+	"%s every scope-switch warning line is amber and Escape keeps the scoped draft",
+	async (lang) => {
+		const [draft = "", warning = "", restored, exit = ""] = await editorFrames(
+			lang,
+			[enter, ...selectBeta, homeKey],
+			[enter, endKey, enter],
+			[esc],
+			[esc],
+		);
+		const ru = lang === "ru";
+		const rows = warning.split("\n").filter((s) => s.includes("│"));
+		const start =
+			rows.findIndex((s) => stripVTControlCharacters(s).includes("──")) + 1;
+		const end = rows.findIndex((s) =>
+			stripVTControlCharacters(s).includes(
+				ru ? "› Остаться и продолжить правку" : "› Stay and keep editing",
+			),
+		);
+		expect(end).toBeGreaterThan(start + 1);
+		const lines = rows.slice(start, end).map((row) => {
+			const plain = stripVTControlCharacters(row);
+			expect(plain).toMatch(/^│ \S/);
+			const text = plain.split("│")[1]?.trim() ?? "";
+			expectForeground(row, text, "255;210;138");
+			return text;
+		});
+		expect(lines.join(" ")).toBe(
+			ru
+				? "В области «Мои настройки» есть несохранённые изменения. При переходе в «Общие настройки проекта» они будут потеряны."
+				: "You have unsaved changes in “My settings”. Switching to “Shared project settings” will discard them.",
+		);
+		const plainDraft = stripVTControlCharacters(draft);
+		expect(plainDraft).toContain(ru ? "Мои настройки" : "My settings");
+		expect(plainDraft).toContain("demo/beta");
+		expect(stripVTControlCharacters(restored ?? "")).toEqual(plainDraft);
+		const exitText = ru ? "Можно" : "You can";
+		expectForeground(
+			exit
+				.split("\n")
+				.find((s) => stripVTControlCharacters(s).includes(exitText)) ?? "",
+			exitText,
+			"242;244;251",
+		);
+	},
+);
+
 test.each([false, true])(
 	"compact group shows the common source for equal values (masked=%s)",
 	async (masked) => {

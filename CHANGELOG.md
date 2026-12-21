@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Show the scroll range and PgUp/PgDn in light gray on the editor separator
+  only. Highlight the warning about losing unsaved changes when switching
+  scopes in amber.
+
 - Add **This session only** to agent and group cards. Confirmed model and
   Thinking choices survive closing the menu, not reloads or session changes.
   Removing a temporary field previews its current replacement. Show which

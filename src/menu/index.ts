@@ -1580,14 +1580,17 @@ export function bindMenu(operations: Operations) {
 						body.length > room || force
 							? Math.max(1, Math.ceil(body.length / room))
 							: 0;
+					const rows: (string | ListLine)[] = [
+						...head,
+						...body.slice(top, top + room),
+					];
 					if (total) {
 						const range = `${top + 1}–${Math.min(body.length, top + room)}/${body.length} ${pager}`;
 						if (head.at(-1) === bar)
-							head[head.length - 1] = pair(
-								"─".repeat(Math.max(0, w - measure(range))),
-								range,
-								w,
-							);
+							rows[head.length - 1] = line([
+								part(bar.slice(measure(range)), "edge"),
+								part(range, "sub"),
+							]);
 						else hint = pair(ellipsize(hint, w - measure(pager) - 1), pager, w);
 					}
 					if (page) hint = `Enter ${t.focus}  ${t.back}`;
@@ -1596,10 +1599,7 @@ export function bindMenu(operations: Operations) {
 						index < top ||
 						index >= top + room ||
 						head.length >= h - 1;
-					return footer(
-						[...head, ...body.slice(top, top + room)],
-						memberKeys ? [memberKeys, hint] : [hint],
-					);
+					return footer(rows, memberKeys ? [memberKeys, hint] : [hint]);
 				}
 				// Only a single complete frame can authorize its action. Detail pages are optional.
 				function decision(summary: string[], hint: string) {
@@ -2272,26 +2272,25 @@ export function bindMenu(operations: Operations) {
 						);
 					}
 					if (dialog === "exit" || dialog === "switch") {
-						const warning =
-							dialog === "switch"
-								? [
-										t.whereTitle,
-										bar,
-										...wrapNotice(
-											t.lost
-												.replace("{from}", scope)
-												.replace("{to}", scopeName(nextScope)),
-											w,
-										),
-									]
-								: [t.exitQuestion, bar, ...wrapNotice(t.exitHint, w)];
-						return choices(
-							warning,
-							[t.stay, dialog === "switch" ? t.discard : t.exit],
+						const switching = dialog === "switch";
+						const head = [switching ? t.whereTitle : t.exitQuestion, bar];
+						const message = switching
+							? t.lost
+									.replace("{from}", scope)
+									.replace("{to}", scopeName(nextScope))
+							: t.exitHint;
+						const notice = wrapNotice(message, w);
+						const view = choices(
+							[...head, ...notice],
+							[t.stay, switching ? t.discard : t.exit],
 							choice,
 							selectHint,
 							true,
 						);
+						if (switching && confirmed)
+							for (const [i, text] of notice.entries())
+								view[head.length + i] = line([part(text, "warn")]);
+						return view;
 					}
 					if (dialog === "defaults")
 						return choices(
