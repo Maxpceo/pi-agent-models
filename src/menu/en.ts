@@ -29,7 +29,14 @@ export default {
 	agentMany: "agents",
 	agentFew: "agents",
 	agentOne: "agent",
-	masked: "Session settings take priority",
+	temporary: "This session only",
+	sessionAudience:
+		"Only for new launches in this session. These settings do not carry over to a new session.",
+	sessionHint: "Only for new launches in this session.",
+	removeSession:
+		"Session wins. Remove {field} for {owner} in “This session only”.",
+	modelObject: "Model",
+	launchImpact: "Launch changes:",
 	limit: "Full summary cannot fit this panel",
 	git: "Git: edit",
 	inScope: "In this scope",

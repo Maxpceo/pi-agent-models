@@ -4,7 +4,7 @@ export default async function probe(pi) {
 	const entry = new URL("../dist/startup/wire.js", import.meta.url);
 	const { registerMenu, wire } = await import(entry.href);
 	const home = process.env.HOME;
-	registerMenu(pi, async (cwd, signal) => {
+	registerMenu(pi, async (cwd, signal, live) => {
 		const { request, edit, longModel, holdRead, expectedProject } = JSON.parse(
 			readFileSync(`${home}/view.json`, "utf8"),
 		);
@@ -29,6 +29,7 @@ export default async function probe(pi) {
 							thinking: "off",
 						})(actions, target),
 					async () => [longModel],
+					live,
 				)
 			: edit
 				? wire(
@@ -39,8 +40,9 @@ export default async function probe(pi) {
 								: process.env,
 						),
 						fixtureModels,
+						live,
 					)
-				: wire();
+				: wire(undefined, undefined, live);
 		const view = await app.menu({ ...request, cwd }, undefined, signal);
 		writeFileSync(
 			`${home}/menu-build`,
@@ -71,6 +73,6 @@ export default async function probe(pi) {
 				setImmediate(() => writeFileSync(`${home}/paused-input`, data));
 			}
 		});
-		writeFileSync(`${home}/ready`, "1");
+		writeFileSync(`${home}/ready`, ctx.sessionManager.getSessionId());
 	});
 }

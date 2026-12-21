@@ -640,7 +640,7 @@ def verify_roster():
     assert not shared.exists()
     if wide:
         key(b"p", "› My settings", "✓")
-        key(down, "› Shared project settings")
+        key(end, "› Shared project settings")
         key(enter, "Shared project settings")
     key(b"m", "› ✓")
     key(b"long", "› demo/long")
@@ -877,7 +877,7 @@ def verify_shared():
         key(b"beta", "› demo/beta")
         key(enter, "Черновик" if ru else "Draft")
         key(b"p", "› " + mine, "✓")
-        key(down, "› " + shared, audience)
+        key(end, "› " + shared, audience)
         check_notices()
         key(
             enter,
@@ -1036,6 +1036,27 @@ def verify_effective_list():
             command("agent-models")
             key(None, "›   architect", "code-reviewer", mine, group)
             assert screen(terminal, True) == first
+            # Both entry points must show the same three destinations at every size.
+            temporary = "Только эта сессия" if ru else "This session only"
+            lifetime = "В новой сессии" if ru else "do not carry over"
+            key(enter, "› " + model, mine)
+            key(b"\t", "› Language / Язык")
+            key(end, "› Куда сохранять" if ru else "› Where to save")
+            key(enter, "› " + mine, "✓", temporary)
+            key(down, "› " + temporary, "✓")
+            key(enter, temporary, lifetime)
+            key(b"m", "› ✓", temporary, lifetime)
+            key(b"extended", "› demo/extended")
+            key(enter, "Черновик" if ru else "Draft")
+            key(b"s", "› Сохранить изменения" if ru else "› Save changes")
+            key(enter, temporary, "Enter Сохранить" if ru else "Enter Save")
+            assert not any(token in text() for token in ["Git", ".json", "все мои сессии", "all my sessions"])
+            key(pgdn, "PgUp/PgDn 1/")
+            key(enter, "Enter Сохранить" if ru else "Enter Save")
+            key(esc, "Черновик" if ru else "Draft")
+            key(esc, "› Остаться" if ru else "› Stay")
+            key(down, "› Отменить" if ru else "› Discard")
+            key(enter, "›   architect", "demo/beta")
             close()
             assert all(p.read_bytes() == old for p, old in files.items())
     assert starts() == before
@@ -1192,7 +1213,7 @@ def verify_external_changes():
             if path == shared:
                 key(b"p", "› " + scope, "✓")
                 scope = "Общие настройки проекта" if ru else "Shared project settings"
-                key(down, "› " + scope)
+                key(end, "› " + scope)
                 key(enter, outside_git(ru))
             key(b"m", "› ✓")
             key(b"beta", "› demo/beta")
@@ -1252,7 +1273,7 @@ def verify_language(peer):
     key(esc, "Find model or provider")
     key(esc, "Now")
     key(b"p", "› My settings", "✓")
-    key(down, "› Shared project settings")
+    key(end, "› Shared project settings")
     key(enter, outside_git(False))
     key(b"\t", "› Language / Язык")
     key(esc, outside_git(False))
@@ -1386,7 +1407,7 @@ def verify_auto():
         run_peer(Path.cwd(), check, locale, profile)
 
 
-def run_peer(directory, run, locale="ru_RU.UTF-8", profile=None):
+def run_peer(directory, run, locale="ru_RU.UTF-8", profile=None, chat=None):
     env = dict(os.environ, TERM="xterm-256color", NO_COLOR="1")
     if locale:
         env["LC_ALL"] = locale
@@ -1398,9 +1419,13 @@ def run_peer(directory, run, locale="ru_RU.UTF-8", profile=None):
         fcntl.ioctl(
             peer_slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0)
         )
+        args = main.args.copy()
+        if chat:
+            index = args.index("--no-session")
+            args[index:index+1] = ["--session", str(chat)]
         children.append(
             subprocess.Popen(
-                main.args,
+                args,
                 cwd=directory,
                 stdin=peer_slave,
                 stdout=peer_slave,
@@ -1421,6 +1446,89 @@ def run_peer(directory, run, locale="ru_RU.UTF-8", profile=None):
         os.close(peer_slave)
 
 
+def peer_keys(peer, output):
+    def press(seq, *expected):
+        previous = len(output)
+        if seq:
+            os.write(peer, seq)
+        def seen():
+            view = text(output)
+            return (not seq or len(output) > previous) and all(
+                token in view.replace("\n", " ") or token in view.replace("\n", "") for token in expected
+            )
+        wait_for(seen, " / ".join(expected), peer, output)
+    return press
+
+
+def session_target(press):
+    press(enter, "My settings", "› Model")
+    press(b"p", "› My settings", "✓")
+    press(down, "› This session only")
+    press(enter, "This session only", "do not carry over")
+
+
+def confirm_session(press, *result):
+    press(b"s", "› Save changes")
+    press(enter, "Enter Save", "This session only", *result)
+    press(enter, "Saved · This session only", *result)
+
+
+def temporary_model(press):
+    session_target(press)
+    press(b"m", "› ✓")
+    press(b"extended", "› demo/extended")
+    press(enter, "Draft")
+    confirm_session(press, "demo/extended")
+
+
+def verify_chat():
+    # Open a real, existing chat, not a second --no-session process.
+    root = Path.cwd().resolve()
+    stamp = "2025-01-01T00:00:00.000Z"
+    chat = home / "synthetic.jsonl"
+    chat.write_text("".join(json.dumps(row) + "\n" for row in [
+        dict(type="session", version=3, id="synthetic", cwd=str(root), timestamp=stamp),
+        dict(type="message", id="aaaaaaaa", parentId=None, timestamp=stamp,
+             message=dict(role="user", content="Offline fixture", timestamp=1735689600000)),
+        dict(type="message", id="bbbbbbbb", parentId="aaaaaaaa", timestamp=stamp,
+             message=dict(role="assistant", content=[dict(type="text", text="Synthetic reply")], api="openai-completions",
+                          provider="demo", model="beta", stopReason="stop", timestamp=1735689600001,
+                          usage=dict(input=1, output=1, cacheRead=0, cacheWrite=0, totalTokens=2,
+                                     cost=dict(input=0, output=0, cacheRead=0, cacheWrite=0, total=0)))),
+    ]))
+    data = {**request, "assignments":{}}
+    del data["role"]
+    (home / "view.json").write_text(json.dumps({"request":data,"edit":True}))
+    set_language("en")
+    def visit(peer, save):
+        output = bytearray()
+        press = peer_keys(peer, output)
+        def open_clean():
+            command("agent-models", peer)
+            press(None, "›   architect", "demo/alpha")
+            assert "This session" not in text(output)
+        assert (home / "ready").read_text() == "synthetic"
+        open_clean()
+        for name in ([None] if save else ["reload", "new"]):
+            temporary_model(press)
+            close(peer, output)
+            command("agent-models", peer)
+            press(None, "›   architect", "demo/extended", "This session")
+            close(peer, output)
+            if name:
+                (home / "ready").unlink()
+                command(name, peer)
+                wait_for(lambda: (home / "ready").exists(), name, peer, output)
+                open_clean()
+        if not save:
+            close(peer, output)
+    for save in (True, False):
+        run_peer(root, lambda peer: visit(peer, save), chat=chat)
+        assert "Synthetic reply" in chat.read_text()
+        for path in home.rglob("*.jsonl"):
+            assert "demo/extended" not in path.read_text()
+
+
 def verify_linked(peer):
     global rows, cols
     output = bytearray()
@@ -1435,7 +1543,7 @@ def verify_linked(peer):
             press(up, "› ▾ strong")
             press(enter, "› Модель" if ru else "› Model")
             press(b"p", "› Мои настройки" if ru else "› My settings", "✓")
-            press(down, "› Общие настройки проекта" if ru else "› Shared project settings", "Git")
+            press(end, "› Общие настройки проекта" if ru else "› Shared project settings", "Git")
             # Both the chooser and card mention Git. Wait for the new scope's card
             # before sending m, since the editor ignores keys while it is opening.
             press(enter, "Git покажет" if ru else "Git will show")
@@ -1466,19 +1574,96 @@ def verify_linked(peer):
         os.write(peer, enter)
         wait_for(lambda: title_bar(ru) in text(output), "linked editor after close", peer, output)
 
-        def linked_key(seq, *expected):
-            previous = len(output)
-            os.write(peer, seq)
-
-            def seen():
-                return len(output) > previous and all(
-                    token in text(output).replace("\n", " ") for token in expected
-                )
-
-            wait_for(seen, " / ".join(expected), peer, output)
-
+        linked_key = peer_keys(peer, output)
         check_shared(linked_key, output)
         close(peer, output)
+
+    digest = hashlib.sha256(str(path.parents[1] / ".git").encode()).hexdigest()
+    personal = language_file.parent / "projects" / (digest + ".json")
+    def snapshot():
+        return {p: p.read_bytes() for d in (path.parent, language_file.parent)
+                for p in d.rglob("*") if p.is_file()}
+    before = snapshot()
+    command("agent-models")
+    key(None, "›   architect", "demo/alpha")
+    temporary_model(key)
+    close()
+    assert snapshot() == before
+    for shared in (False, True):
+        command("agent-models", peer)
+        linked_key(None, "›   architect", "demo/alpha")
+        assert "This session" not in text(output)
+        linked_key(enter, "› Model", "My settings")
+        if shared:
+            linked_key(b"p", "› My settings")
+            linked_key(end, "› Shared project settings")
+            linked_key(enter, "Git will show")
+        linked_key(b"m", "› ✓")
+        linked_key(b"beta", "› demo/beta")
+        linked_key(enter, "Draft")
+        linked_key(b"s", "› Save changes")
+        linked_key(enter, "Enter Save")
+        linked_key(enter, "Saved ·", "demo/beta")
+        close(peer, output)
+        command("agent-models")
+        key(None, "›   architect", "demo/extended", "This session")
+        session_target(key)
+        key(b"m", "› ✓ demo/extended")
+        key(b"\x1b[H", "› Use Pi")
+        key(down, "demo/beta", "Project" if shared else "Personal")
+        key(enter, "Draft")
+        confirm_session(key, "demo/beta", "off")
+        close()
+        if not shared:
+            personal.unlink()
+            command("agent-models")
+            key(None, "›   architect", "demo/alpha")
+            temporary_model(key)
+            close()
+
+    # Pi is an assignment, not a reset. Keep it for one field while removing the other.
+    command("agent-models")
+    key(None, "›   architect", "demo/beta")
+    session_target(key)
+    for field in [b"m", b"t"]:
+        key(field, "› ✓")
+        key(b"\x1b[H", "› Use Pi")
+        key(enter, "Draft")
+    confirm_session(key, "demo/alpha", "low")
+    close()
+    command("agent-models", peer)
+    linked_key(None, "›   architect", "demo/beta")
+    linked_key(enter, "My settings", "› Model")
+    linked_key(b"p", "› My settings")
+    linked_key(end, "› Shared project settings")
+    linked_key(enter, "Git will show")
+    linked_key(b"t", "› ✓ off")
+    linked_key(end, "› high")
+    linked_key(enter, "Draft")
+    linked_key(b"s", "› Save changes")
+    linked_key(enter, "Enter Save", "high")
+    linked_key(enter, "Saved · Shared project settings", "high")
+    session_target(linked_key)
+    linked_key(b"t", "› ✓")
+    linked_key(down, "› off")
+    linked_key(enter, "Draft")
+    confirm_session(linked_key, "demo/beta", "off")
+    close(peer, output)
+    before = snapshot()
+    for field, model in [(b"t", "demo/alpha"), (b"m", "demo/beta")]:
+        command("agent-models")
+        key(None, "›   architect", "Pi default")
+        session_target(key)
+        key(field, "› ✓ Use Pi")
+        key(down, "Project")
+        key(enter, "Draft")
+        confirm_session(key, model, "high")
+        close()
+    command("agent-models", peer)
+    linked_key(None, "›   architect", "demo/beta", "off", "This session")
+    close(peer, output)
+    assert snapshot() == before
+    unchanged()
 
 
 def linked_copy():
@@ -1637,10 +1822,11 @@ try:
     run_peer(other / "sub",verify_language)
     assert not (other / ".pi" / "agent-models.json").exists()
     verify_reset()
+    verify_chat()
     linked_copy()
     assert (home / "requests").read_text() == ""
     print(
-        f"{cols} columns: {mode}, RU/EN synchronized frames at five sizes, effective list, pause, reopen and launch, Back and two-step Save, nested cards, sources, catalog, keyboard, errors, long-ID write failures, personal saves, shared scope and confirmation, group cancellation, external changes, linked editors, cross-project language, alternate keys, reset, high/max repairs; main, agent and unrelated argv unchanged"
+        f"{cols} columns: {mode}, RU/EN synchronized frames at five sizes, effective list, pause, reopen and launch, Back and two-step Save, nested cards, sources, catalog, keyboard, errors, long-ID write failures, personal saves, shared scope and confirmation, group cancellation, external changes, linked editors, live session saves, removal, reload, new and resumed chat, cross-project language, alternate keys, reset, high/max repairs; main, agent and unrelated argv unchanged"
     )
 finally:
     for child in children:

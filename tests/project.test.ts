@@ -1147,7 +1147,18 @@ test("lost main checkout after review keeps the linked file and draft intact; va
 		return card.render(200).join("\n");
 	};
 	expect(
-		await edit("\r", "p", "\x1b[B", "\r", "m", "beta", "\r", "s", "\r"),
+		await edit(
+			"\r",
+			"p",
+			"\x1b[B",
+			"\x1b[B",
+			"\r",
+			"m",
+			"beta",
+			"\r",
+			"s",
+			"\r",
+		),
 	).toContain(main);
 	expect(readFileSync(copy("profile"), "utf8")).toBe(original);
 	vi.stubEnv("PI_CODING_AGENT_DIR", join(home, "second"));
@@ -1311,6 +1322,7 @@ test.each(["ru", "en"] as const)(
 						"\r",
 						"p",
 						"\x1b[B",
+						"\x1b[B",
 						"\r",
 						"m",
 						"alpha",
@@ -1392,6 +1404,7 @@ test("a long project read failure keeps its path pageable and allows only a visi
 			enter,
 			"p",
 			down,
+			down,
 			enter,
 			"\x1b[H",
 			down,
@@ -1450,6 +1463,7 @@ test("38×16 RU Git: Save and switch receipt does not hide the selected Pi metho
 			"\x1b[A",
 			enter,
 			"p",
+			down,
 			down,
 			enter,
 			"m",
@@ -1526,7 +1540,15 @@ test.each([
 				.map((row) => row.slice(2, -2).trim());
 		};
 		try {
-			const pi = await press("\r", "p", "\x1b[B", "\r", "m", "\x1b[H");
+			const pi = await press(
+				"\r",
+				"p",
+				"\x1b[B",
+				"\x1b[B",
+				"\r",
+				"m",
+				"\x1b[H",
+			);
 			const selected = pi.join(" ").replace(/ +/g, " ");
 			expect(selected).toContain("› Использовать модель по умолчанию в Pi");
 			expect(selected).toContain(
@@ -1584,7 +1606,7 @@ test("38×16 Git: choosing Pi after an unavailable project model keeps the winni
 			.replace(/ +/g, " ");
 	};
 	try {
-		const missing = await press("\r", "p", "\x1b[B", "\r", "m");
+		const missing = await press("\r", "p", "\x1b[B", "\x1b[B", "\r", "m");
 		expect(missing).toContain("› Текущий выбор недоступен");
 		const pi = await press("\x1b[B");
 		expect(pi).toContain("Git покажет изменение файла проекта.");
@@ -1653,7 +1675,7 @@ test.each(["ru", "en"] as const)(
 					? "Изменится общий файл настроек проекта."
 					: "The shared project settings file will change.";
 				const prose = (rows: string[]) => rows.join(" ").replace(/ +/g, " ");
-				expect(prose(await press(enter, "p", down))).toContain(
+				expect(prose(await press(enter, "p", down, down))).toContain(
 					ru
 						? "Для всех пользователей этого проекта."
 						: "For everyone using this project.",
@@ -1714,6 +1736,7 @@ test.each(["ru", "en"] as const)(
 				for (const key of [
 					"\r",
 					"p",
+					"\x1b[B",
 					"\x1b[B",
 					"\r",
 					"m",
@@ -1807,7 +1830,7 @@ test("shared assignment frames in a linked subdirectory bind the path, affected 
 	const indexes = () =>
 		[root, linked].map((cwd) => git(cwd, "ls-files", "--stage"));
 	const before = indexes();
-	expect(await press("arch", up, enter, "p", down, enter, "m")).toContain(
+	expect(await press("arch", up, enter, "p", down, down, enter, "m")).toContain(
 		"› Current choice unavailable",
 	);
 	const summary = await press(enter, "sonnet", enter, "\x1b[F", up, enter);
@@ -1918,6 +1941,7 @@ test.each([
 					"\x1b[A",
 					"\r",
 					"p",
+					"\x1b[B",
 					"\x1b[B",
 					"\r",
 					"m",

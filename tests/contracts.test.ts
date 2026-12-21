@@ -2229,7 +2229,7 @@ test("group member reset by arrows changes only the chosen scope and member afte
 			down = "\x1b[B",
 			up = "\x1b[A",
 			esc = "\x1b";
-		await edit(esc, down, enter, up, enter, down, enter);
+		await edit(esc, down, enter, up, enter, down, down, enter);
 		expect(await edit(endKey, up, up, enter, endKey, enter)).toContain(
 			"› Remove override · architect",
 		);
@@ -2458,7 +2458,16 @@ test("registered shared confirmation rejects height and width pauses before repa
 		);
 		const view = () => content(screen.render(terminal.columns)).join("");
 		await vi.waitFor(() => expect(view()).toContain("architect"));
-		for (const key of ["\r", "p", "\x1b[B", "\r", ...selectBeta, "s", enter]) {
+		for (const key of [
+			"\r",
+			"p",
+			"\x1b[B",
+			"\x1b[B",
+			"\r",
+			...selectBeta,
+			"s",
+			enter,
+		]) {
 			await screen.handleInput?.(key);
 			view();
 		}
@@ -2545,6 +2554,7 @@ test.each(["ru", "en"] as const)(
 			enter,
 			"p",
 			down,
+			down,
 			enter,
 			...selectBeta,
 			down,
@@ -2595,7 +2605,7 @@ test.each([4, 7])(
 		};
 		const down = "\x1b[B",
 			enter = "\r";
-		await press(enter, "p", down, enter, ...selectBeta, "s", enter);
+		await press(enter, "p", down, down, enter, ...selectBeta, "s", enter);
 
 		height = initialHeight;
 		const clipped = content(screen.render(width)).join("");
@@ -3205,7 +3215,7 @@ test("the shared group review shows a removed project exception even when both f
 		JSON.stringify({ ...emptyPersonal, groups: { strong: pair } }),
 	);
 	const edit = await card(input, true);
-	const initial = await edit("p", "\x1b[B", "\r");
+	const initial = await edit("p", "\x1b[B", "\x1b[B", "\r");
 	expect(initial).toContain("Project role override · Thinking: high");
 	const summary = await edit("u", enter, "s", enter);
 	expect(summary).toContain(
@@ -3238,7 +3248,7 @@ test("a forbidden shared assignment is diagnosed separately from the personal fo
 	);
 	try {
 		const edit = await card();
-		const view = await edit("p", "\x1b[B", "\r", ...selectBeta);
+		const view = await edit("p", "\x1b[B", "\x1b[B", "\r", ...selectBeta);
 		expect(view).toContain("Model denied");
 		expect(view).toContain("demo/beta");
 		const kept = await edit(esc, esc);
@@ -3272,7 +3282,7 @@ test.each(["ru", "en"] as const)(
 			}
 			return view.join("\n");
 		}
-		const scope = await press(enter, ...selectBeta, "p", down);
+		const scope = await press(enter, ...selectBeta, "p", down, down);
 		expect(scope).toContain(
 			ru ? "› Общие настройки проекта" : "› Shared project settings",
 		);
@@ -3296,7 +3306,7 @@ test.each(["ru", "en"] as const)(
 		height = 80;
 		screen.render(38);
 		expect(await press(esc)).toContain("demo/beta");
-		await press("p", down, enter);
+		await press("p", down, down, enter);
 		await screen.handleInput(down);
 		await screen.handleInput(enter);
 		expect(await press(esc)).toContain("demo/beta");
@@ -3336,7 +3346,16 @@ test.each(["ru", "en"] as const)(
 				? "Первая запись включит и другие переданные назначения проекта."
 				: "First save includes other supplied project assignments.";
 		try {
-			await press("\r", "p", "\x1b[B", "\r", ...selectBeta, "s", "\r");
+			await press(
+				"\r",
+				"p",
+				"\x1b[B",
+				"\x1b[B",
+				"\r",
+				...selectBeta,
+				"s",
+				"\r",
+			);
 			expect(existsSync(path)).toBe(false);
 			expect(view()).toContain(imported);
 			expect(view()).toContain(confirm);
@@ -3427,7 +3446,7 @@ test("exhausted shared read retries show the source and reason without losing th
 	const { card } = editing();
 	const path = join(cwd, ".pi/agent-models.json");
 	const edit = await card();
-	await edit("p", "\x1b[B", "\r", ...selectBeta);
+	await edit("p", "\x1b[B", "\x1b[B", "\r", ...selectBeta);
 	const { storage } = await import("../src/infrastructure/index.js");
 	const read = storage.read;
 	const reads = vi
@@ -3464,6 +3483,7 @@ test("shared reopen after save retains the success and diagnoses a newly malform
 	try {
 		const view = await edit(
 			"p",
+			"\x1b[B",
 			"\x1b[B",
 			"\r",
 			...selectBeta,
@@ -3527,7 +3547,8 @@ test("scope switch reports a missing catalog role instead of a child check failu
 		).component(vi.fn(), vi.fn());
 		await screen.handleInput("\r");
 		rmSync(path);
-		for (const key of ["p", "\x1b[B", "\r"]) await screen.handleInput(key);
+		for (const key of ["p", "\x1b[B", "\x1b[B", "\r"])
+			await screen.handleInput(key);
 		const shown = content(screen.render(100)).join("\n");
 		expect(shown).toContain("Unknown launch name");
 		expect(shown).not.toContain("Verify the child");
@@ -3592,13 +3613,13 @@ test.each([false, true])(
 		try {
 			await edit(...selectBeta);
 			for (const stay of [esc, enter]) {
-				const confirm = await edit("p", down, enter);
+				const confirm = await edit("p", down, down, enter);
 				expect(confirm).toContain("My settings");
 				expect(confirm).toContain("Shared project settings");
 				expect(confirm).toContain("› Stay");
 				expect(await edit(stay)).toContain("demo/beta");
 			}
-			const switched = await edit("p", down, enter, down, enter);
+			const switched = await edit("p", down, down, enter, down, enter);
 			expect(switched).toContain(group ? "Group: strong" : "Agent: architect");
 			expect(switched).toContain("demo/alpha");
 			expect(switched).toMatch(/› Save to +Shared project settings/);
@@ -3635,7 +3656,7 @@ test("shared conflicts and permission failures retain the card, assignment and f
 	const source = JSON.stringify({ version: 1, ...input.assignments.project });
 	const down = "\x1b[B",
 		enter = "\r",
-		shared = ["p", down, enter];
+		shared = ["p", down, down, enter];
 	try {
 		writeFileSync(path, source);
 		const a = await card();
@@ -3720,15 +3741,15 @@ test("project to personal: cancel scope selection or stay, then explicitly disca
 		up = "\x1b[A",
 		down = "\x1b[B",
 		esc = "\x1b";
-	await edit("p", down, enter, ...selectBeta);
+	await edit("p", down, down, enter, ...selectBeta);
 	expect(await edit("p")).toMatch(/› Shared project settings +✓/);
 	expect(await edit(esc)).toContain("demo/beta");
 	expect(await edit("p", enter)).toContain("Shared project settings");
-	expect(await edit("p", up, enter)).toContain(
+	expect(await edit("p", up, up, enter)).toContain(
 		"Shared project settings”. Switching to “My settings",
 	);
 	expect(await edit(enter)).toContain("demo/beta");
-	expect(await edit("p", up, enter, down, enter)).toContain("demo/alpha");
+	expect(await edit("p", up, up, enter, down, enter)).toContain("demo/alpha");
 	expect(await edit()).toMatch(/› Save to +My settings/);
 	expect(await edit()).not.toContain("Draft");
 	expect(await edit()).not.toContain("demo/beta");
@@ -3883,7 +3904,7 @@ test.each([false, true])(
 		try {
 			const edit = await card();
 			const warning = "First save includes other supplied project assignments.";
-			await edit("p", "\x1b[B", "\r", ...selectBeta);
+			await edit("p", "\x1b[B", "\x1b[B", "\r", ...selectBeta);
 			if (independent) await edit("t", homeKey, down, down, "\r");
 			expect(await edit("s", enter)).not.toContain(warning);
 			rmSync(path);
@@ -3935,7 +3956,7 @@ test.each(["personal", "project"])(
 			const mine = first === "personal";
 			const edit = await card();
 			if (mine) {
-				expect(await edit("p", down, enter, ...selectBeta)).toContain(
+				expect(await edit("p", down, down, enter, ...selectBeta)).toContain(
 					"demo/beta",
 				);
 				writeFileSync(
@@ -5510,7 +5531,9 @@ test.each([false, true])(
 		);
 		const summary = await press(
 			"g",
-			...(masked ? ["p", down, enter, ...selectBeta] : ["m", "alpha", enter]),
+			...(masked
+				? ["p", down, down, enter, ...selectBeta]
+				: ["m", "alpha", enter]),
 			"s",
 			enter,
 		);
@@ -5616,7 +5639,7 @@ test("explicit project Pi picker shows the stronger personal group result", asyn
 			"en",
 		),
 	);
-	const picker = await press(enter, "p", down, enter, "m", homeKey);
+	const picker = await press(enter, "p", down, down, enter, "m", homeKey);
 	const plain = content(picker.split("\n")).join(" ").replace(/ +/g, " ");
 	expect(plain).toContain("Follow Pi even if the group changes");
 	expect(plain.split("Use group model")[0]).toContain(
@@ -5991,6 +6014,7 @@ test("discarding a shared group draft opens the member in project Thinking witho
 			"g",
 			"p",
 			down,
+			down,
 			enter,
 			...selectBeta,
 			homeKey,
@@ -6032,6 +6056,7 @@ test("shared save and switch opens the selected member's project Thinking only a
 		const decision = await press(
 			"g",
 			"p",
+			down,
 			down,
 			enter,
 			...selectBeta,
@@ -6371,7 +6396,17 @@ test("long removed override in a short shared group blocks saving even after pag
 	);
 	try {
 		const { press, panel } = terminal(await app.menu(input, "en"), 83, 27);
-		const first = await press("g", "p", down, enter, "u", enter, "s", enter);
+		const first = await press(
+			"g",
+			"p",
+			down,
+			down,
+			enter,
+			"u",
+			enter,
+			"s",
+			enter,
+		);
 		expect(first).toContain("Shared project settings");
 		expect(first).toContain("Enlarge");
 		await press(enter);
@@ -6420,7 +6455,7 @@ test("shared roster: no sequence of pages unlocks a partial summary", async () =
 	);
 	try {
 		expect(
-			await press(up, enter, "p", down, enter, ...selectBeta, "s", enter),
+			await press(up, enter, "p", down, down, enter, ...selectBeta, "s", enter),
 		).toContain("36 of 36");
 		for (let i = 0; i < 60; i++) await panel.handleInput(pgDown);
 		expect(frame()).toMatch(/PgUp\/PgDn (\d+)\/\1\b/);
@@ -6781,6 +6816,7 @@ test("shared review refuses a changed masked member assignment even when launch 
 			"g",
 			"p",
 			down,
+			down,
 			enter,
 			...selectBeta,
 			"s",
@@ -6841,7 +6877,7 @@ test("losing a shared file before confirming the last removal does not recreate 
 			104,
 			36,
 		);
-		await press(enter, "p", down, enter, "r", "s", enter);
+		await press(enter, "p", down, down, enter, "r", "s", enter);
 		rmSync(path);
 		expect(await press(enter)).toContain(externalChange.en);
 		expect(existsSync(path)).toBe(false);
@@ -6884,7 +6920,7 @@ test("card settings include the scope picker and preserve the draft when staying
 test("project card settings show the current scope and wide selection keys", async () => {
 	const { app } = editing();
 	const { press } = terminal(await app.menu(input, "ru"), 83, 27);
-	const tab = await press(enter, "p", down, enter, "\t");
+	const tab = await press(enter, "p", down, down, enter, "\t");
 	expect(tab).toContain("› Language / Язык");
 	expect(tab).toContain("Куда сохранять");
 	expect(tab).toContain("Общие настройки проекта");
@@ -7068,6 +7104,7 @@ test("review includes session-masked group assignment and the value of a changin
 		"g",
 		"p",
 		down,
+		down,
 		enter,
 		"t",
 		homeKey,
@@ -7154,6 +7191,7 @@ test("shared nested edit preserves personal settings and refreshes the group wit
 		const summary = await press(
 			"g",
 			"p",
+			down,
 			down,
 			enter,
 			homeKey,
@@ -7280,6 +7318,7 @@ test("a refreshed Save and switch requires a new frame and preserves member, fie
 			"g",
 			"p",
 			down,
+			down,
 			enter,
 			...selectBeta,
 			homeKey,
@@ -7356,6 +7395,7 @@ test("same-length change to shared roster requires its own visible confirmation"
 		up,
 		enter,
 		"p",
+		down,
 		down,
 		enter,
 		...selectBeta,
@@ -7598,7 +7638,7 @@ test.each(["personal", "project"] as const)(
 			try {
 				await press(
 					enter,
-					...(scope === "project" ? ["p", down, enter] : []),
+					...(scope === "project" ? ["p", down, down, enter] : []),
 					...selectBeta,
 					"s",
 					enter,
@@ -7798,7 +7838,7 @@ test.each(["project", "personal"] as const)(
 		const { press } = terminal(await app.menu(input, "en"), 104, 36);
 		await press(
 			enter,
-			...(scope === "project" ? ["p", down, enter] : []),
+			...(scope === "project" ? ["p", down, down, enter] : []),
 			...selectBeta,
 			"s",
 			enter,
@@ -10140,3 +10180,307 @@ test.each([50, 245])(
 		expect(all).toContain("Model: demo/");
 	},
 );
+
+test.each(["ru", "en"] as const)(
+	"%s live session switch preserves the draft until explicit discard and shows the removal path after saving",
+	async (lang) => {
+		const { app, file } = editing();
+		const ru = lang === "ru";
+		const here = ru ? "Только эта сессия" : "This session only",
+			mine = ru ? "Мои настройки" : "My settings";
+		const { role: _, ...list } = input;
+		const first = terminal(await app.menu(list, lang), 83, 27);
+		const picker = await first.press(
+			enter,
+			...selectBeta,
+			"\t",
+			endKey,
+			enter,
+			down,
+		);
+		expect(picker).toContain(`› ${here}`);
+		expect(picker).toMatch(new RegExp(`${mine} +✓`));
+		expect(await first.press(esc, "p", enter)).toContain("demo/beta");
+		const warning = await first.press("p", down, enter);
+		for (const word of [mine, here, ru ? "› Остаться" : "› Stay"])
+			expect(
+				content(warning.split("\n")).join(" ").replace(/\s+/g, " "),
+			).toContain(word);
+		expect(await first.press(esc)).toContain("demo/beta");
+		const card = await first.press("p", down, enter, down, enter);
+		expect(card).toContain(here);
+		expect(card).not.toContain("demo/beta");
+		const summary = await first.press(...selectBeta, "s", enter);
+		expect(summary).toContain(here);
+		expect(summary).not.toMatch(/Git|все мои сессии|all my sessions|\.json/);
+		await first.press(enter);
+		first.panel.dispose();
+		expect(existsSync(file)).toBe(false);
+		const { press, frame, size } = terminal(
+			await app.menu(list, lang),
+			104,
+			36,
+		);
+		const current = await press(enter);
+		expect(current).toContain(mine);
+		expect(current).toContain("demo/beta");
+		const saved = await press("m", "extended", enter, "s", enter, enter);
+		expect(saved).toContain(here);
+		expect(saved).toContain(ru ? "Снимите" : "Remove");
+		Object.assign(size, { width: 38, height: 16 });
+		const compact = content(frame().split("\n")).join(" ").replace(/\s+/g, " ");
+		for (const word of [mine, here, ru ? "Снимите" : "Remove", "demo/extended"])
+			expect(compact).toContain(word);
+		expect(JSON.parse(readFileSync(file, "utf8")).roles.architect).toEqual({
+			model: "demo/extended",
+		});
+	},
+);
+
+test.each(["ru", "en"] as const)(
+	"%s narrow live session group counts hidden members, including source-only changes and an undo",
+	async (lang) => {
+		const { app, file } = editing();
+		const ru = lang === "ru";
+		const { role: _, ...list } = input;
+		const data = {
+			...list,
+			catalog: { architect: "strong", "code-reviewer": "strong" },
+			assignments: {
+				project: { groups: { strong: pair } },
+				personal: { roles: { architect: { model: "demo/beta" } } },
+			},
+		};
+		const { press, size, panel } = terminal(await app.menu(data, lang), 83, 27);
+		await press(
+			down,
+			enter,
+			"p",
+			down,
+			enter,
+			"m",
+			"alpha",
+			enter,
+			"s",
+			enter,
+			enter,
+		);
+		const active = await app.api.preview({ ...data, role: "code-reviewer" });
+		expect(active).toMatchObject({
+			current: {
+				model: { scope: "session", source: "role", value: "demo/alpha" },
+			},
+		});
+		await press(
+			"arch",
+			up,
+			enter,
+			"\t",
+			endKey,
+			enter,
+			down,
+			enter,
+			...selectBeta,
+		);
+		size.width = 38;
+		size.height = 16;
+		for (const [step, n] of [1, 2, 1].entries()) {
+			if (step) await press(esc, "u", down, enter);
+			const summary = await press("s", enter);
+			expect(summary).toContain(
+				ru ? `Изменится запуск: ${n} из 2` : `Launch changes: ${n} of 2`,
+			);
+			const compact = content(summary.split("\n")).join("").replace(/\s/g, "");
+			for (const label of ru
+				? [
+						"Только эта сессия",
+						"Только для новых запусков в этой сессии.",
+						"Модель · Эта сессия · Группа: strong",
+						"Thinking · Проект · Группа: strong",
+					]
+				: [
+						"This session only",
+						"Only for new launches in this session.",
+						"Model · Session · Group: strong",
+						"Thinking · Project · Group: strong",
+					])
+				expect(compact).toContain(label.replace(/\s/g, ""));
+			expect(summary).toContain("demo/beta · high");
+			expect(summary).toContain("code-reviewer");
+			expect(summary).toContain(
+				ru ? "› Сохранить изменения" : "› Save changes",
+			);
+			expect(await app.api.preview({ ...data, role: "code-reviewer" })).toEqual(
+				active,
+			);
+		}
+		await press(enter);
+		panel.dispose();
+		const reopened = terminal(await app.menu(data, lang), 104, 36);
+		for (const [role, source, value] of [
+			["architect", "group", "demo/beta"],
+			["code-reviewer", "role", "demo/alpha"],
+		] as const) {
+			expect(await app.api.resolveLaunch({ ...data, role })).toMatchObject({
+				kind: "allowed",
+				model: { scope: "session", source, value },
+				thinking: { scope: "project", source: "group", value: "high" },
+			});
+		}
+		expect(existsSync(file)).toBe(false);
+		const review = await reopened.press(
+			enter,
+			"m",
+			"extended",
+			enter,
+			"s",
+			enter,
+		);
+		const receipt = await reopened.press(enter);
+		for (const frame of [review, receipt]) {
+			expect(frame).toContain(
+				ru
+					? "Снимите модель для «Группа: strong»"
+					: "Remove Model for Group: strong",
+			);
+			expect(frame).toContain(ru ? "Только эта сессия" : "This session only");
+		}
+		reopened.panel.dispose();
+	},
+);
+
+test("masked group receipt lists member removals and translates distinct same-name owners", async () => {
+	const { app } = editing();
+	const { role: _, ...list } = input;
+	const { press } = terminal(
+		await app.menu(
+			{
+				...list,
+				catalog: { architect: "architect", review: "architect" },
+				assignments: {
+					session: {
+						groups: { architect: { model: "demo/alpha" } },
+						roles: { architect: { model: "demo/extended" } },
+					},
+					personal: { roles: { architect: pair } },
+				},
+			},
+			"en",
+		),
+		104,
+		36,
+	);
+	const review = await press(up, enter, ...selectBeta, "u", enter, "s", enter);
+	const saved = await press(enter);
+	for (const frame of [review, saved]) {
+		expect(frame).toContain("Remove Model for Group: architect");
+		expect(frame).toContain("Remove Model for Agent: architect");
+	}
+	expect(saved).toContain("Group: architect · Model: demo/beta");
+	expect(saved).toContain("Agent: architect · Model: Remove override");
+	expect(saved).toContain("Agent: architect · Thinking: Remove override");
+	const translated = await press("\t", down, enter, endKey, enter);
+	expect(translated).toContain("Снимите модель для «Группа: architect»");
+	expect(translated).toContain("Снимите модель для «Агент: architect»");
+	expect(translated).toContain("Агент: architect · Модель: Снять назначение");
+	expect(translated).not.toContain("Remove Model");
+});
+
+test.each(["ru", "en"] as const)(
+	"%s live session Thinking repair shows the conflicting group level with the model and supported alternatives at 38 columns",
+	async (lang) => {
+		const { app, file } = editing();
+		const { press } = terminal(
+			await app.menu(
+				{
+					...input,
+					assignments: {
+						project: {
+							groups: { strong: { model: "demo/extended", thinking: "max" } },
+						},
+					},
+				},
+				lang,
+			),
+		);
+		const view = await press(enter, "p", down, enter, ...selectBeta, "t");
+		const text = content(view.split("\n")).join(" ");
+		for (const word of [
+			"demo/beta",
+			"max",
+			"strong",
+			"high",
+			lang === "ru" ? "Проект" : "Project",
+		])
+			expect(text).toContain(word);
+		await press(esc, "s", enter, enter);
+		expect(existsSync(file)).toBe(false);
+		expect(await press("t", endKey, enter, "s", enter)).toContain(
+			lang === "ru" ? "› Сохранить изменения" : "› Save changes",
+		);
+	},
+);
+
+test("registered live session shutdown closes a pending confirmation, not the next generation", async () => {
+	const { file } = editing();
+	const registerCommand = vi.fn<ExtensionAPI["registerCommand"]>();
+	const handlers = new Map<string, () => void>();
+	const on = ((event: string, callback: () => void) =>
+		handlers.set(event, callback)) as unknown as ExtensionAPI["on"];
+	registerMenu({ registerCommand, on }, async (_cwd, signal, live) =>
+		wire(
+			async (actions, target) =>
+				mockFacts({
+					model:
+						actions.model.action === "send" ? actions.model.value : pair.model,
+					thinking: "high",
+				})(actions, target),
+			async () => ["demo/beta"],
+			live,
+		).menu(input, "en", signal),
+	);
+	const command = registerCommand.mock.calls[0]?.[1];
+	if (!command) throw Error("Missing command");
+	const run = async (
+		interact: (
+			panel: Component,
+			done: ReturnType<typeof vi.fn>,
+		) => Promise<void>,
+	) => {
+		const custom = async (factory: (...args: unknown[]) => Component) => {
+			const done = vi.fn();
+			const panel = factory({ requestRender: vi.fn() }, null, null, done);
+			await vi.waitFor(() =>
+				expect(panel.render(83).join("")).toContain("architect"),
+			);
+			await interact(panel, done);
+		};
+		await command.handler("", {
+			ui: { custom },
+		} as unknown as ExtensionCommandContext);
+	};
+	const start = handlers.get("session_start"),
+		shutdown = handlers.get("session_shutdown");
+	if (!start || !shutdown) throw Error("Missing lifecycle");
+	start();
+	await run(async (panel, done) => {
+		for (const key of [enter, "p", down, enter, ...selectBeta, "s", enter]) {
+			await panel.handleInput?.(key);
+			panel.render(83);
+		}
+		expect(panel.render(83).join("")).toContain("› Save changes");
+		shutdown();
+		expect(done).toHaveBeenCalledOnce();
+		await run(async () => {
+			throw Error("An inactive generation opened an editor");
+		});
+		start();
+		await run(async (fresh) => {
+			await panel.handleInput?.(enter);
+			const view = fresh.render(83).join("");
+			expect(view).toContain(pair.model);
+			expect(view).not.toContain("demo/beta");
+		});
+	});
+	expect(existsSync(file)).toBe(false);
+});

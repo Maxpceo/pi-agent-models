@@ -1,5 +1,6 @@
 import { expect, test, vi } from "vitest";
 import {
+	createLiveSession,
 	createOperations,
 	type Facts,
 	type Input,
@@ -1613,4 +1614,214 @@ test("menu reads, first card and retry stay bound to the profile acquired before
 	} finally {
 		owner.close();
 	}
+});
+
+test("live session ignores a profile alias retargeted to another canonical personal file", async () => {
+	const live = createLiveSession(),
+		p = ports();
+	live.replace(project, 0, { roles: { architect: { model: "demo/beta" } } });
+	const api = createOperations(
+		"1",
+		verified,
+		p,
+		undefined,
+		undefined,
+		undefined,
+		live,
+	);
+	expect(await api.resolveLaunch(input)).toMatchObject({
+		kind: "allowed",
+		model: { scope: "session", value: "demo/beta" },
+	});
+	p.findProject.mockResolvedValueOnce({
+		...project,
+		personalFile: "/other/settings",
+	});
+	expect(await api.resolveLaunch(input)).toMatchObject({
+		kind: "allowed",
+		...fields,
+	});
+});
+
+test("shutdown during live launch verification clears populated memory and denies late flags", async () => {
+	const live = createLiveSession(),
+		entered = Promise.withResolvers<void>(),
+		finish = Promise.withResolvers<void>();
+	const layer = { roles: { architect: { model: "demo/beta" } } };
+	live.replace(project, 0, layer);
+	const api = createOperations(
+		"1",
+		async (...args) => {
+			entered.resolve();
+			await finish.promise;
+			return verified(...args);
+		},
+		ports(),
+		undefined,
+		undefined,
+		undefined,
+		live,
+	);
+	const pending = api.resolveLaunch(input);
+	await entered.promise;
+	expect(live.read(project)?.layer).toEqual(layer);
+	live.shutdown();
+	expect(live.read(project)).toBeUndefined();
+	finish.resolve();
+	const result = await pending;
+	expect(result).toMatchObject({
+		kind: "denied",
+		reason: expect.any(String),
+		fix: expect.any(String),
+	});
+	expect(result).not.toHaveProperty("actions");
+});
+
+test.each([
+	["git", "Git discovery failed"],
+	["main", "Main worktree not verified"],
+] as const)(
+	"live explicit catalog preserves the %s discovery failure",
+	async (error, reason) => {
+		const api = createOperations(
+			"1",
+			verified,
+			{ ...ports(), findProject: async () => ({ error }) },
+			undefined,
+			undefined,
+			undefined,
+			createLiveSession(),
+		);
+		expect(await api.resolveLaunch(input)).toMatchObject({
+			kind: "denied",
+			reason,
+		});
+	},
+);
+
+test("live session checks revisions, refreshes removals and never publishes to files", async () => {
+	const live = createLiveSession(),
+		p = ports();
+	const replace = vi.fn(async () => "saved" as const);
+	let personal = "demo/alpha";
+	const app = createOperations(
+		"1",
+		verified,
+		p,
+		{
+			...sharedPorts,
+			lock: (_, run) => run(),
+			replace,
+			async read(file) {
+				if (file !== project.personalFile) return null;
+				const document = {
+					version: 1,
+					roles: { architect: { model: personal } },
+					groups: {},
+				};
+				return { raw: JSON.stringify(document), document };
+			},
+		},
+		async () => ["demo/beta"],
+		undefined,
+		live,
+	);
+	const owner = await session(app);
+	const card = await owner.open(discovery, { role: "architect" }, "session");
+	if ("kind" in card) throw Error(card.reason);
+	expect(card.destination).toBeNull();
+	const draft = await (
+		await card.edit({ field: "model", value: "demo/beta" })
+	).edit({ field: "thinking", value: "off" });
+	const request = { ...discovery, role: "architect" };
+	expect(await app.resolveLaunch(request)).toMatchObject({
+		model: { scope: "personal" },
+	});
+	const simultaneous = await Promise.all([draft.save(), draft.save()]);
+	expect(simultaneous.sort()).toEqual(["changed", "saved"]);
+	expect(await draft.save()).toBe("changed");
+	expect(Object.isFrozen(live.read(project)?.layer.roles?.architect)).toBe(
+		true,
+	);
+	owner.close();
+	for (const change of [{ profile: "other" }, { project: "other" }]) {
+		p.findProject.mockResolvedValueOnce({ ...project, ...change });
+		expect(await app.resolveLaunch(request)).toMatchObject({
+			model: { scope: "personal" },
+		});
+	}
+	expect(await app.resolveLaunch(request)).toMatchObject({
+		model: { scope: "session", value: "demo/beta" },
+		thinking: { scope: "session", value: "off" },
+	});
+	const next = await session(app);
+	const reopened = await next.open(discovery, { role: "architect" }, "session");
+	if ("kind" in reopened) throw Error(reopened.reason);
+	const removed = await reopened.edit({ field: "model" });
+	expect(removed.proposed.model.value).toBe("demo/alpha");
+	personal = "demo/claude";
+	const revised = await removed.save();
+	if (typeof revised === "string" || "kind" in revised)
+		throw Error("Missing revised forecast");
+	expect(revised.proposed).toMatchObject({
+		model: { value: personal, scope: "personal" },
+		thinking: { scope: "session", value: "off" },
+	});
+	expect(await app.resolveLaunch(request)).toMatchObject({
+		model: { scope: "session" },
+	});
+	expect(await revised.save()).toBe("saved");
+	expect(await app.resolveLaunch(request)).toMatchObject({
+		model: { value: personal },
+		thinking: { value: "off" },
+	});
+	expect(replace).not.toHaveBeenCalled();
+	next.close();
+});
+
+test("shutdown releases the project editor during a live session confirmation and rejects its late reply", async () => {
+	const release = vi.fn(),
+		live = createLiveSession(),
+		entered = Promise.withResolvers<void>(),
+		finish = Promise.withResolvers<void>();
+	let confirming = false;
+	const replace = vi.fn(async () => "saved" as const);
+	const app = createOperations(
+		"1",
+		async (...args) => {
+			if (confirming) {
+				entered.resolve();
+				await finish.promise;
+			}
+			return verified(...args);
+		},
+		ports(),
+		{
+			...sharedPorts,
+			acquireEditor: async () => release,
+			lock: (_, run) => run(),
+			replace,
+			read: async () => null,
+		},
+		async () => [],
+		undefined,
+		live,
+	);
+	const card = await (await session(app)).open(
+		discovery,
+		{ role: "architect" },
+		"session",
+	);
+	if ("kind" in card) throw Error(card.reason);
+	const draft = await card.edit({ field: "model", value: "demo/beta" });
+	confirming = true;
+	const pending = draft.save();
+	await entered.promise;
+	live.shutdown();
+	expect(release).toHaveBeenCalledOnce();
+	finish.resolve();
+	expect(await pending).not.toBe("saved");
+	expect(await draft.save()).not.toBe("saved");
+	expect(replace).not.toHaveBeenCalled();
+	expect(await app.begin?.(discovery)).toMatchObject({ kind: "denied" });
 });
