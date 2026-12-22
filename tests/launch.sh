@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
 # Synthetic launcher: JSON request on stdin, RPC get_state on stdout.
 set -euo pipefail
-reply="$HOME/reply"
-status=0
-input=$(mktemp "$HOME/launch-input.XXXXXXXX")
-trap 'rm -f -- "$input"' EXIT
-cat > "$input"
-node "$MODEL_CLI" resolve-launch < "$input" > "$reply" || status=$?
-python3 - "$reply" "$status" "$MODEL_VERSION" 3< "$input" > "$HOME/flags" <<'PY'
-import json, re, sys
+[[ "$MODEL_CLI" = /* ]] || { echo 'Expected an absolute CLI path.' >&2; exit 1; }
+service=(--mode rpc --no-session --no-tools --no-extensions --no-skills --no-prompt-templates --no-themes --approve)
+connected=no
+if [[ ${1:-} == --connected ]]; then
+    [[ $# == 1 ]] || exit 1
+    connected=yes
+else
+    # Legacy callers supply the RPC service arguments, never per-attempt overrides.
+    [[ "$*" == "${service[*]}" ]] || exit 1
+fi
+set -- "${service[@]}"
+# Keep the request and decision in pipes/memory. FD 3 reports observations to the test only.
+flags=$(python3 - "$MODEL_CLI" "$connected" "$MODEL_VERSION" 4<&0 <<'PY'
+import json, os, re, subprocess, sys
 
 def require(valid):
     if not valid:
@@ -24,12 +30,22 @@ def unique(items):
 def keys(obj, *names):
     require(isinstance(obj, dict) and set(obj) == set(names))
 
-status = int(sys.argv[2])
+with open(4, 'rb') as stream:
+    request = stream.read()
+connected = sys.argv[2] == 'yes'
+args = ['--connected'] if connected else []
+result = subprocess.run([os.environ.get('LAB_NODE', 'node'), sys.argv[1], *args, 'resolve-launch'],
+                        input=request, stdout=subprocess.PIPE, timeout=12)
+status = result.returncode
+if connected:
+    os.write(3, result.stdout)
+else:
+    # Legacy protocol tests inspect the exact bytes, including malformed replies.
+    with open(os.path.join(os.environ['HOME'], 'reply'), 'wb') as stream:
+        stream.write(result.stdout)
 try:
-    with open(sys.argv[1], encoding='utf8') as stream:
-        response = json.load(stream, object_pairs_hook=unique)
-    with open(3, encoding='utf8') as stream:
-        role = json.load(stream, object_pairs_hook=unique)['role']
+    response = json.loads(result.stdout, object_pairs_hook=unique)
+    role = json.loads(request, object_pairs_hook=unique)['role']
     if status:
         if isinstance(response, dict) and response.get('kind') == 'denied' and role in ('architect','code-reviewer') and response.get('role') == role:
             model = response['model']['value'] or '?'
@@ -74,8 +90,18 @@ except (KeyError, TypeError, ValueError, OSError):
     if status: sys.exit(status)
     sys.exit('Invalid launch response; verify the package and protocol versions.')
 PY
+)
+# Count reaching the panel boundary even in the local, panel-free lab.
+if [[ $connected == yes ]]; then printf 'panel\n' >> "$HOME/panels"; fi
+if [[ $connected == yes && -n ${LAB_CMUX:-} ]]; then
+    printf '%s\n' "$flags" | python3 -B "${BASH_SOURCE[0]%/*}/session-cmux.py" dispatch
+    exit
+fi
 args=()
-while IFS= read -r item; do args+=("$item"); done < "$HOME/flags"
+if [[ -n $flags ]]; then
+    while IFS= read -r item; do args+=("$item"); done < <(printf '%s\n' "$flags")
+fi
+if [[ $connected == yes ]]; then export LAB_OBSERVE=3; fi
 if [[ "${FIRST_REQUEST:-}" == fail ]]; then
     state=$(node "$PI_BIN" "$@" ${args[@]+"${args[@]}"} <<<'{"type":"get_state"}') || exit $?
     node "$MODEL_CLI" first-request <<<"$state" || exit $?

@@ -552,6 +552,65 @@ function validLayer(data: unknown): data is Layer {
 		}
 	return true;
 }
+type Overlay = { kind: "overlay"; value: string | undefined };
+function readOverlay(
+	raw: string,
+	project: string,
+	role: string,
+	group: string | null,
+): Layer | null {
+	let data: unknown;
+	try {
+		data = JSON.parse(raw);
+	} catch {
+		return null;
+	}
+	if (
+		!record(data) ||
+		!only(data, ["protocolVersion", "project", "assignments"]) ||
+		data.protocolVersion !== 1 ||
+		data.project !== project ||
+		!/^[a-f0-9]{64}$/.test(project) ||
+		!validLayer(data.assignments)
+	)
+		return null;
+	const layer = data.assignments;
+	if (!Object.keys(layer).length) return null;
+	for (const kind of ["roles", "groups"] as const) {
+		const map = layer[kind];
+		if (!map) continue;
+		const name = kind === "roles" ? role : group;
+		if (
+			name === null ||
+			Object.keys(map).length !== 1 ||
+			!Object.hasOwn(map, name) ||
+			!Object.keys(map[name] ?? {}).length
+		)
+			return null;
+	}
+	return layer;
+}
+function packOverlay(
+	project: string,
+	layer: Layer,
+	role: string,
+	group: string | null,
+): Overlay {
+	const assignments: Layer = {};
+	const agent = layer.roles?.[role];
+	if (agent && Object.keys(agent).length) assignments.roles = { [role]: agent };
+	if (group !== null) {
+		const team = layer.groups?.[group];
+		if (team && Object.keys(team).length)
+			assignments.groups = { [group]: team };
+	}
+	return {
+		kind: "overlay",
+		value: Object.keys(assignments).length
+			? JSON.stringify({ protocolVersion: 1, project, assignments })
+			: undefined,
+	};
+}
 function loadLayer(
 	read: Read,
 	options: Assignments,
@@ -753,15 +812,25 @@ export function createOperations(
 	models?: Models,
 	languages?: LanguageStorage,
 	live?: LiveSession,
-): Operations {
+): Operations & {
+	sessionOverlay: (input: unknown) => Promise<Overlay | Denied>;
+	connectedPreview: (
+		input: unknown,
+		overlay: string | undefined,
+	) => Promise<Preview | Denied>;
+	connectedLaunch: (
+		input: unknown,
+		overlay: string | undefined,
+	) => Promise<Launch>;
+} {
 	const memory = live ?? (models ? createLiveSession() : undefined);
 	const version = { protocolVersion: 1 as const, packageVersion };
-	async function prepare<M extends Mode, T>(
+	async function locate<M extends Mode>(
 		raw: unknown,
 		mode: M,
-		run: (snapshot: Snapshot, input: Request<M>) => Promise<T>,
 		owner?: Ownership,
-	): Promise<T | Denied> {
+		connected = false,
+	) {
 		let data: unknown;
 		try {
 			data = structuredClone(raw);
@@ -770,14 +839,14 @@ export function createOperations(
 		}
 		const deny = (code: keyof typeof errors): Denied => ({
 			...version,
-			...knownFields(data),
+			...(connected ? select({}, null, null) : knownFields(data)),
 			kind: "denied",
 			role: record(data) && text(data.role) ? data.role : null,
 			...diagnostic(code),
 		});
 		if (!valid(data, mode)) return deny("invalid");
-		const { cwd, user, session, role, catalog } = data;
-		const assignments = { ...data.assignments };
+		if (connected && !("discovery" in data)) return deny("project");
+		const { role, catalog } = data;
 		let entries: CatalogEntry[] = [];
 		let malformed: string[] = [];
 		if (!ports) return deny("project");
@@ -812,9 +881,59 @@ export function createOperations(
 		const location = "error" in found ? null : found;
 		if (memory?.signal.aborted) return deny("project");
 		if (live && "error" in found) return deny(found.error);
+		return {
+			data,
+			deny,
+			found,
+			location,
+			project,
+			membership,
+			malformed,
+			ports,
+		};
+	}
+	async function prepare<M extends Mode, T>(
+		raw: unknown,
+		mode: M,
+		run: (snapshot: Snapshot, input: Request<M>) => Promise<T>,
+		owner?: Ownership,
+		transport?: { overlay: string | undefined },
+	): Promise<T | Denied> {
+		const target = await locate(raw, mode, owner, !!transport);
+		if ("kind" in target) return target;
+		const {
+			data,
+			deny,
+			found,
+			location,
+			project,
+			membership,
+			malformed,
+			ports,
+		} = target;
+		const { cwd, user, session, role } = data;
+		const assignments = { ...data.assignments };
 		const temporary = location && memory?.read(location);
 		// Standalone protocol calls still accept the caller's explicit assignments.
 		if (live || temporary) assignments.session = temporary?.layer ?? {};
+		if (transport && role) {
+			const layer =
+				transport.overlay === undefined
+					? {}
+					: readOverlay(
+							transport.overlay,
+							project,
+							role,
+							membership.members.get(role) ?? null,
+						);
+			if (!layer)
+				return {
+					...deny("invalid"),
+					reason: "Invalid session overlay",
+					fix: "Refresh the session assignments for this project and role using protocol v1.",
+				};
+			assignments.session = layer;
+		}
 		const previous: Snapshot["previous"] = { personal: null, project: null };
 		let personalError: PersonalError | null = null;
 		let fileNotice: FileNotice | undefined;
@@ -850,7 +969,7 @@ export function createOperations(
 				delete assignments.project;
 			}
 		}
-		return run(
+		const result = await run(
 			{
 				...membership,
 				location,
@@ -873,6 +992,14 @@ export function createOperations(
 			},
 			data,
 		);
+		// Save statuses can confirm a completed publication. Launch handles its verified fields separately.
+		if (
+			memory?.signal.aborted &&
+			mode !== "launch" &&
+			typeof result !== "string"
+		)
+			return deny("project");
+		return result;
 	}
 	async function check(
 		snapshot: Snapshot,
@@ -986,7 +1113,11 @@ export function createOperations(
 			owner,
 		);
 	}
-	async function selected(raw: unknown, owner?: Ownership): Promise<Selected> {
+	async function selected(
+		raw: unknown,
+		owner?: Ownership,
+		transport?: { overlay: string | undefined },
+	): Promise<Selected> {
 		const result = await prepare(
 			raw,
 			"preview",
@@ -1018,6 +1149,7 @@ export function createOperations(
 				};
 			},
 			owner,
+			transport,
 		);
 		return "kind" in result ? { response: result, group: null } : result;
 	}
@@ -1351,6 +1483,34 @@ export function createOperations(
 			return forecast(initial, initial.assignments[scope] ?? {});
 		}
 	}
+	function launch(raw: unknown, transport?: { overlay: string | undefined }) {
+		return prepare(
+			raw,
+			"launch",
+			async (snapshot, { role }): Promise<Launch> => {
+				const group = snapshot.members.get(role) ?? null;
+				const result = await check(
+					snapshot,
+					role,
+					select(snapshot.assignments, role, group),
+				);
+				if (memory?.signal.aborted)
+					return {
+						...version,
+						role,
+						kind: "denied",
+						model: result.model,
+						thinking: result.thinking,
+						...diagnostic("project"),
+					};
+				return "reason" in result
+					? { ...version, role, kind: "denied", ...result }
+					: { ...version, role, kind: "allowed", ...result };
+			},
+			undefined,
+			transport,
+		);
+	}
 	return {
 		...(languages
 			? {
@@ -1411,30 +1571,26 @@ export function createOperations(
 		async preview(raw) {
 			return (await selected(raw)).response;
 		},
-		resolveLaunch(raw) {
-			return prepare(
-				raw,
-				"launch",
-				async (snapshot, { role }): Promise<Launch> => {
-					const group = snapshot.members.get(role) ?? null;
-					const result = await check(
-						snapshot,
-						role,
-						select(snapshot.assignments, role, group),
-					);
-					if (memory?.signal.aborted)
-						return {
-							...version,
-							role,
-							kind: "denied",
-							model: result.model,
-							thinking: result.thinking,
-							...diagnostic("project"),
-						};
-					return "reason" in result
-						? { ...version, role, kind: "denied", ...result }
-						: { ...version, role, kind: "allowed", ...result };
-				},
+		resolveLaunch: (raw) => launch(raw),
+		async connectedPreview(raw, overlay) {
+			return (await selected(raw, undefined, { overlay })).response;
+		},
+		connectedLaunch: (raw, overlay) => launch(raw, { overlay }),
+		async sessionOverlay(raw) {
+			const target = await locate(raw, "launch", undefined, true);
+			if ("kind" in target) return target;
+			const {
+				data: { role },
+				location,
+				membership,
+				deny,
+			} = target;
+			if (!live || live.signal.aborted || !location) return deny("project");
+			return packOverlay(
+				location.project,
+				live.read(location)?.layer ?? {},
+				role,
+				membership.members.get(role) ?? null,
 			);
 		},
 		list,

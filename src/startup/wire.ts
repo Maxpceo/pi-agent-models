@@ -34,6 +34,14 @@ export function wire(facts?: Facts, models?: Models, live?: LiveSession) {
 	return {
 		api: bindApi(operations),
 		cli: bindCli(operations),
+		sessionOverlay: operations.sessionOverlay,
+		connectedCli: (overlay: string | undefined) =>
+			bindCli({
+				...operations,
+				preview: (request) => operations.connectedPreview(request, overlay),
+				resolveLaunch: (request) =>
+					operations.connectedLaunch(request, overlay),
+			}),
 		menu: bindMenu(operations),
 	};
 }

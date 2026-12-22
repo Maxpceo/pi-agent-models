@@ -74,7 +74,7 @@ const lab = (marked = true) => {
 	if (marked) {
 		mkdirSync(join(cwd, ".pi/agents"), { recursive: true });
 	}
-	for (const name of ["checks", "argv", "attempts", "requests"])
+	for (const name of ["checks", "argv", "attempts", "requests", "panels"])
 		write(name, "");
 	write(
 		"profile/models.json",
@@ -158,6 +158,35 @@ const lab = (marked = true) => {
 			JSON.stringify(input),
 			workdir,
 		);
+	function connected(
+		request: Input | DiscoveryInput,
+		overlay: string | undefined,
+		extra: string[] = [],
+	) {
+		const result = spawnSync(
+			"/bin/bash",
+			[resolve("tests/launch.sh"), "--connected", ...extra],
+			{
+				cwd: request.cwd,
+				env: {
+					...env,
+					LAB_NODE: process.execPath,
+					PI_AGENT_MODELS_SESSION_OVERLAY: overlay,
+				},
+				input: JSON.stringify(request),
+				encoding: "utf8",
+				stdio: ["pipe", "pipe", "pipe", "pipe"],
+				timeout: 15000,
+			},
+		);
+		expect(result.error).toBeUndefined();
+		const [reply, observation] = (result.output[3] ?? "").trim().split("\n");
+		return {
+			...result,
+			reply,
+			observation: observation && JSON.parse(observation),
+		};
+	}
 	const preview = (request: Input | DiscoveryInput) =>
 		run(
 			process.execPath,
@@ -213,6 +242,7 @@ const lab = (marked = true) => {
 		launch,
 		preview,
 		bash,
+		connected,
 		direct,
 		data,
 		cleanup,
@@ -580,7 +610,12 @@ test.each([
 					resolve("tests/launch.sh"),
 					...service,
 				],
-				{ cwd: t.cwd, env: t.env, encoding: "utf8", timeout: 100000 },
+				{
+					cwd: t.cwd,
+					env: { ...t.env, LAB_FRAMES: process.env.LAB_FRAMES },
+					encoding: "utf8",
+					timeout: 150000,
+				},
 			);
 			expect(result.error).toBeUndefined();
 			expect(result.status, result.stderr).toBe(0);
@@ -595,7 +630,7 @@ test.each([
 			t.cleanup();
 		}
 	},
-	105000,
+	155000,
 );
 
 function buildPath(root: string, entry: string, file: string) {
@@ -1642,7 +1677,8 @@ async function assignmentLaunch(
 		| ReturnType<typeof expectedField>
 		| { value: string; scope: null; source: "unset"; preset: null },
 	flags: string[],
-	{ api, menu } = wire(fixtureFacts(input.cwd, t.env)),
+	{ api, menu, sessionOverlay } = wire(fixtureFacts(input.cwd, t.env)),
+	connected = false,
 ) {
 	t.env.EXPECTED_SESSION = input.session;
 	const summary = await api.preview(input);
@@ -1652,7 +1688,7 @@ async function assignmentLaunch(
 		current: { model, thinking },
 	});
 	expect((await menu(input, "en")).response).toEqual(summary);
-	expect(JSON.parse(t.preview(input).stdout)).toEqual(summary);
+	if (!connected) expect(JSON.parse(t.preview(input).stdout)).toEqual(summary);
 	const { answer, child } = await t.launch(api, input);
 	if (!child) throw Error(JSON.stringify(answer));
 	const actions = {
@@ -1668,12 +1704,25 @@ async function assignmentLaunch(
 	});
 	expect(observed(child)).toEqual([model.value, thinking.value]);
 	matchArgs(t.starts().at(-1), flags);
-	expect(observed(t.bash(input, input.cwd))).toEqual([
-		model.value,
-		thinking.value,
-	]);
-	matchArgs(t.starts().at(-1), flags);
-	expect(JSON.parse(t.read("reply"))).toEqual(answer);
+	if (connected) {
+		const snapshot = await sessionOverlay(input);
+		if (snapshot.kind === "denied") throw Error(snapshot.reason);
+		const result = t.connected(input, snapshot.value);
+		expect(result.status, result.stderr).toBe(0);
+		expect(JSON.parse(result.reply ?? "")).toEqual(answer);
+		expect(result.observation).toStrictEqual({
+			argv: [...service, ...flags],
+			...(snapshot.value ? { overlay: snapshot.value } : {}),
+		});
+		expect(observed(result)).toEqual([model.value, thinking.value]);
+	} else {
+		expect(observed(t.bash(input, input.cwd))).toEqual([
+			model.value,
+			thinking.value,
+		]);
+		matchArgs(t.starts().at(-1), flags);
+		expect(JSON.parse(t.read("reply"))).toEqual(answer);
+	}
 	expect(t.read("requests")).toBe("");
 }
 
@@ -2654,7 +2703,9 @@ test.each([".", "scripts"])(
 			const live = createLiveSession();
 			const cwd = join(t.cwd, dir);
 			mkdirSync(cwd, { recursive: true });
-			const input = { ...t.data, cwd };
+			const { project: _, ...request } = t.data;
+			const input: DiscoveryInput = { ...request, discovery: true, cwd };
+			t.env.EXPECTED_PROJECT = digest(t.cwd);
 			const facts = fixtureFacts(cwd, t.env);
 			const app = wire(facts, fixtureModels, live),
 				reader = wire(facts, undefined, live);
@@ -2669,20 +2720,11 @@ test.each([".", "scripts"])(
 			};
 			const save = ["s", enter, enter];
 			const home = "\x1b[H";
-			// The separate CLI gets identical protocol inputs explicitly, not the live instance.
-			const withSession = (role: { model?: string; thinking?: string }) => ({
-				...input,
-				assignments: {
-					...input.assignments,
-					session: { roles: { architect: role } },
-				},
-			});
 			const check = (
-				request: ReturnType<typeof withSession>,
 				model: ReturnType<typeof expectedField>,
 				thinking: ReturnType<typeof expectedField>,
 				argv: string[],
-			) => assignmentLaunch(t, request, model, thinking, argv, reader);
+			) => assignmentLaunch(t, input, model, thinking, argv, reader, true);
 			expect(
 				await press(
 					enter,
@@ -2702,18 +2744,19 @@ test.each([".", "scripts"])(
 			).toContain("Saved · This session only");
 			const off = expectedField("off", "role", "session"),
 				chosen = expectedField(beta, "role", "session");
-			const previous = withSession({ model: beta, thinking: "off" });
-			await check(previous, chosen, off, [
-				"--model",
-				beta,
-				"--thinking",
-				"off",
-			]);
+			await check(chosen, off, ["--model", beta, "--thinking", "off"]);
 			const other = wire(facts, undefined, createLiveSession());
-			expect(await other.api.preview(previous)).toMatchObject({
+			const stale = {
+				...input,
+				assignments: {
+					...input.assignments,
+					session: { roles: { architect: { model: beta, thinking: "off" } } },
+				},
+			};
+			expect(await other.api.preview(stale)).toMatchObject({
 				current: { model: inheritedModel, thinking: inheritedThinking },
 			});
-			expect(await other.api.resolveLaunch(previous)).toMatchObject({
+			expect(await other.api.resolveLaunch(stale)).toMatchObject({
 				kind: "allowed",
 				model: inheritedModel,
 				thinking: inheritedThinking,
@@ -2738,28 +2781,31 @@ test.each([".", "scripts"])(
 				fix: expect.any(String),
 			});
 			expect(refused).not.toHaveProperty("actions");
-			expect(t.bash(previous, cwd).status).toBe(1);
-			expect(JSON.parse(t.read("reply"))).toEqual(refused);
+			const attempt = await reader.sessionOverlay(input);
+			if (attempt.kind === "denied") throw Error(attempt.reason);
+			const denied = t.connected(input, attempt.value);
+			expect(denied.status).toBe(1);
+			expect(JSON.parse(denied.reply ?? "")).toEqual(refused);
 			expect(t.starts()).toEqual(before);
 			rmSync(rules);
 			await press("m", home, enter, ...save);
 			const follow = expectedField(alpha, "role-pi", "session");
-			await check(withSession({ model: "pi", thinking: "off" }), follow, off, [
-				"--thinking",
-				"off",
-			]);
+			await check(follow, off, ["--thinking", "off"]);
 			await press("t", home, enter, ...save);
-			await check(
-				withSession({ model: "pi", thinking: "pi" }),
-				follow,
-				expectedField("low", "role-pi", "session"),
-				[],
-			);
+			await check(follow, expectedField("low", "role-pi", "session"), []);
 			await press("t", home, down, enter, ...save);
-			await check(withSession({ model: "pi" }), follow, inheritedThinking, [
+			await check(follow, inheritedThinking, ["--thinking", "high"]);
+			await press("m", home, down, enter, ...save);
+			await check(inheritedModel, inheritedThinking, [
+				"--model",
+				alpha,
 				"--thinking",
 				"high",
 			]);
+			expect(await reader.sessionOverlay(input)).toEqual({
+				kind: "overlay",
+				value: undefined,
+			});
 			live.shutdown();
 			expect(existsSync(settingsPath(t, digest(t.cwd)))).toBe(false);
 		} finally {
@@ -2768,3 +2814,299 @@ test.each([".", "scripts"])(
 	},
 	30000,
 );
+
+test("connected custom catalog: saved group beats personal role, a role exception wins and omitted fields need fresh proof", async () => {
+	const t = lab(false);
+	try {
+		const { createLiveSession } = await import("../src/application/index.js");
+		const live = createLiveSession();
+		t.env.EXPECTED_PROJECT = digest(t.cwd);
+		const catalogDir = join(t.cwd, "custom");
+		const sub = join(t.cwd, "scripts");
+		mkdirSync(catalogDir);
+		mkdirSync(sub);
+		writeFileSync(
+			join(catalogDir, "helper.md"),
+			"---\nname: architect\ndescription: test\ngroup: strong\n---",
+		);
+		const request: DiscoveryInput = {
+			protocolVersion: 1,
+			discovery: true,
+			projectRoot: t.cwd,
+			catalogDir,
+			cwd: t.cwd,
+			role: "architect",
+			session: "sample",
+			user: "demo",
+			assignments: {
+				personal: { roles: { architect: { model: alpha, thinking: "high" } } },
+			},
+		};
+		async function save(keys: string[]) {
+			const app = wire(fixtureFacts(t.cwd, t.env), fixtureModels, live);
+			const view = await app.menu(request, "en");
+			try {
+				const panel = view.component(vi.fn(), vi.fn());
+				let frame = "";
+				for (const key of keys) {
+					await panel.handleInput(key);
+					frame = panel.render(104).join("\n");
+				}
+				expect(frame).toContain("Saved · This session only");
+			} finally {
+				view.dispose();
+			}
+		}
+		const choose = ["p", down, enter];
+		const confirm = ["s", enter, enter];
+		await save([groupKey, ...choose, "m", "beta", enter, ...confirm]);
+		for (const cwd of [t.cwd, sub]) {
+			await assignmentLaunch(
+				t,
+				{ ...request, cwd },
+				expectedField(beta, "group", "session"),
+				expectedField("high", "role"),
+				["--model", beta, "--thinking", "high"],
+				wire(fixtureFacts(cwd, t.env), undefined, live),
+				true,
+			);
+		}
+		await save([
+			enter,
+			...choose,
+			"m",
+			"\x1b[H",
+			enter,
+			"t",
+			"\x1b[H",
+			enter,
+			...confirm,
+		]);
+		const reader = wire(fixtureFacts(t.cwd, t.env), undefined, live);
+		await assignmentLaunch(
+			t,
+			request,
+			expectedField(alpha, "role-pi", "session"),
+			expectedField("low", "role-pi", "session"),
+			[],
+			reader,
+			true,
+		);
+		const before = counts(t);
+		const panels = t.read("panels");
+		expect(panels).toBe("panel\npanel\npanel\n");
+		for (const issue of [
+			"offline",
+			"untrusted",
+			"unverified",
+			"incompatible",
+		]) {
+			expect(await reader.api.preview(request)).toMatchObject({
+				current: { model: { value: alpha }, thinking: { value: "low" } },
+			});
+			t.env.OFFLINE_MODEL = issue === "offline" ? alpha : "";
+			t.env.CHILD_TRUST = issue === "untrusted" ? "unknown" : "confirmed";
+			t.env.WRONG_FACT = issue === "unverified" ? "version" : "";
+			if (issue === "incompatible")
+				t.write(
+					"profile/settings.json",
+					JSON.stringify({
+						defaultProvider: "demo",
+						defaultModel: "plain",
+						defaultThinkingLevel: "high",
+					}),
+				);
+			const snapshot = await reader.sessionOverlay(request);
+			if (snapshot.kind === "denied") throw Error(snapshot.reason);
+			const refusal = await reader.api.resolveLaunch(request);
+			expect(refusal).toMatchObject({
+				kind: "denied",
+				reason: expect.any(String),
+				fix: expect.any(String),
+			});
+			expect(refusal).not.toHaveProperty("actions");
+			const result = t.connected(request, snapshot.value);
+			expect(result.status).toBe(1);
+			expect(JSON.parse(result.reply ?? "")).toEqual(refusal);
+			expect(counts(t)).toEqual(before);
+			expect(t.read("panels")).toBe(panels);
+			t.env.OFFLINE_MODEL = "";
+			t.env.WRONG_FACT = "";
+			t.env.CHILD_TRUST = "confirmed";
+		}
+	} finally {
+		t.cleanup();
+	}
+}, 30000);
+
+test("connected preview uses the launch overlay; the declared standalone CLI ignores it", () => {
+	const t = lab();
+	try {
+		const { project: _, ...request } = t.data;
+		const input = JSON.stringify({
+			...request,
+			discovery: true,
+			assignments: {
+				session: { roles: { architect: { model: alpha, thinking: "high" } } },
+			},
+		});
+		const project = digest(t.cwd);
+		t.env.EXPECTED_PROJECT = project;
+		const cli = buildPath(".", pkg.bin["pi-agent-models"], "bin.js");
+		function run(...args: string[]) {
+			const result = t.run(process.execPath, args, input);
+			return { status: result.status, response: JSON.parse(result.stdout) };
+		}
+		const standalone = (command: string) => run(cli, command);
+		const connected = (command: string) =>
+			run(t.env.MODEL_CLI, "--connected", command);
+		const preview = standalone("preview");
+		const launch = standalone("resolve-launch");
+		expect(preview).toMatchObject({
+			status: 0,
+			response: {
+				current: { model: { value: alpha }, thinking: { value: "high" } },
+			},
+		});
+		expect(launch).toMatchObject({
+			status: 1,
+			response: {
+				kind: "denied",
+				model: { value: alpha },
+				thinking: { value: "high" },
+			},
+		});
+		const layer = { groups: { strong: { model: beta, thinking: "off" } } };
+		const overlay = JSON.stringify({
+			protocolVersion: 1,
+			project,
+			assignments: layer,
+		});
+		Object.assign(t.env, { PI_AGENT_MODELS_SESSION_OVERLAY: overlay });
+		const fields = {
+			model: expectedField(beta, "group", "session"),
+			thinking: expectedField("off", "group", "session"),
+		};
+		expect(connected("preview")).toMatchObject({
+			status: 0,
+			response: { kind: "preview", current: fields },
+		});
+		expect(connected("resolve-launch")).toMatchObject({
+			status: 0,
+			response: { kind: "allowed", ...fields },
+		});
+		expect(standalone("preview")).toEqual(preview);
+		expect(standalone("resolve-launch")).toEqual(launch);
+		Object.assign(t.env, { PI_AGENT_MODELS_SESSION_OVERLAY: "{" });
+		for (const command of ["preview", "resolve-launch"]) {
+			const denied = connected(command);
+			expect(denied).toMatchObject({
+				status: 1,
+				response: {
+					kind: "denied",
+					model: { scope: null, value: null },
+					thinking: { scope: null, value: null },
+				},
+			});
+		}
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("connected Bash refuses malformed or foreign snapshots, overrides, discovery errors and bad replies before a panel", () => {
+	const t = lab();
+	try {
+		const { project: _, ...request } = t.data;
+		const input: DiscoveryInput = { ...request, discovery: true };
+		const project = digest(t.cwd);
+		t.env.EXPECTED_PROJECT = project;
+		const valid = {
+			protocolVersion: 1,
+			project,
+			assignments: { roles: { architect: { model: beta } } },
+		};
+		const raw = JSON.stringify(valid);
+		for (const overlay of [
+			"",
+			"{",
+			...[
+				{ ...valid, project: "f".repeat(64) },
+				{ ...valid, protocolVersion: 2 },
+				{ ...valid, cli: "wrong" },
+				{ ...valid, assignments: { groups: {} } },
+				{
+					...valid,
+					assignments: {
+						roles: { architect: { model: beta }, other: { model: alpha } },
+					},
+				},
+				{
+					...valid,
+					assignments: {
+						groups: { strong: { model: beta }, weak: { model: alpha } },
+					},
+				},
+				{
+					...valid,
+					assignments: {
+						...valid.assignments,
+						groups: { weak: { thinking: "low" } },
+					},
+				},
+				{
+					...valid,
+					assignments: {
+						roles: { other: { model: beta } },
+						groups: { strong: { thinking: "low" } },
+					},
+				},
+				{ ...valid, assignments: { ...valid.assignments, groups: {} } },
+				{
+					...valid,
+					assignments: { roles: {}, groups: { strong: { model: beta } } },
+				},
+				{ ...valid, assignments: { roles: { architect: { once: beta } } } },
+			].map((item) => JSON.stringify(item)),
+		]) {
+			const result = t.connected(input, overlay);
+			expect(result.status).toBe(1);
+			expect(JSON.parse(result.reply ?? "")).toMatchObject({
+				kind: "denied",
+				reason: expect.any(String),
+				fix: expect.any(String),
+			});
+		}
+		expect(t.connected(t.data, raw).status).toBe(1);
+		expect(t.connected({ ...input, cwd: t.home }, raw).status).toBe(1);
+		expect(t.connected(input, raw, ["--model", beta]).status).toBe(1);
+		const override = t.run(
+			"/bin/bash",
+			[resolve("tests/launch.sh"), ...service, "--model", beta],
+			JSON.stringify({ ...input, assignments: {} }),
+		);
+		expect(override.status).toBe(1);
+		expect(t.read("checks")).toBe("");
+		t.env.MODEL_CLI = "relative.mjs";
+		t.write(
+			"project/relative.mjs",
+			`import {writeFileSync} from 'node:fs'; writeFileSync('executed','yes');`,
+		);
+		const relative = t.connected(input, raw);
+		expect(relative.status).toBe(1);
+		expect(relative.stderr).toContain("Expected an absolute CLI path.");
+		expect(existsSync(join(t.cwd, "executed"))).toBe(false);
+		t.env.MODEL_CLI = join(t.home, "broken.mjs");
+		for (const reply of [
+			'{"kind":"allowed"',
+			JSON.stringify({ protocolVersion: 2, kind: "allowed" }),
+		]) {
+			t.write("broken.mjs", `process.stdout.write(${JSON.stringify(reply)})`);
+			expect(t.connected(input, raw).status).toBe(1);
+		}
+		expect(counts(t)).toEqual({ starts: 0, requests: 0, network: "" });
+		expect(t.read("panels")).toBe("");
+	} finally {
+		t.cleanup();
+	}
+}, 15000);

@@ -1643,39 +1643,51 @@ test("live session ignores a profile alias retargeted to another canonical perso
 	});
 });
 
-test("shutdown during live launch verification clears populated memory and denies late flags", async () => {
-	const live = createLiveSession(),
-		entered = Promise.withResolvers<void>(),
-		finish = Promise.withResolvers<void>();
-	const layer = { roles: { architect: { model: "demo/beta" } } };
-	live.replace(project, 0, layer);
-	const api = createOperations(
-		"1",
-		async (...args) => {
-			entered.resolve();
-			await finish.promise;
-			return verified(...args);
-		},
-		ports(),
-		undefined,
-		undefined,
-		undefined,
-		live,
-	);
-	const pending = api.resolveLaunch(input);
-	await entered.promise;
-	expect(live.read(project)?.layer).toEqual(layer);
-	live.shutdown();
-	expect(live.read(project)).toBeUndefined();
-	finish.resolve();
-	const result = await pending;
-	expect(result).toMatchObject({
-		kind: "denied",
-		reason: expect.any(String),
-		fix: expect.any(String),
-	});
-	expect(result).not.toHaveProperty("actions");
-});
+test.each(["resolveLaunch", "preview"] as const)(
+	"shutdown during live %s verification clears populated memory and denies late results",
+	async (operation) => {
+		const live = createLiveSession(),
+			entered = Promise.withResolvers<void>(),
+			finish = Promise.withResolvers<void>();
+		const layer = { roles: { architect: { model: "demo/beta" } } };
+		live.replace(project, 0, layer);
+		const api = createOperations(
+			"1",
+			async (...args) => {
+				entered.resolve();
+				await finish.promise;
+				return verified(...args);
+			},
+			ports(),
+			undefined,
+			undefined,
+			undefined,
+			live,
+		);
+		const pending = api[operation](input);
+		await entered.promise;
+		expect(live.read(project)?.layer).toEqual(layer);
+		live.shutdown();
+		expect(live.read(project)).toBeUndefined();
+		finish.resolve();
+		const result = await pending;
+		expect(result).toMatchObject({
+			kind: "denied",
+			reason: expect.any(String),
+			fix: expect.any(String),
+		});
+		expect(result).not.toHaveProperty("actions");
+		if (operation === "preview") {
+			expect(result).not.toHaveProperty("current");
+			expect(result).not.toHaveProperty("proposed");
+		} else {
+			expect(result).toMatchObject({
+				model: { value: "demo/beta", scope: "session", source: "role" },
+				thinking,
+			});
+		}
+	},
+);
 
 test.each([
 	["git", "Git discovery failed"],
@@ -1779,6 +1791,38 @@ test("live session checks revisions, refreshes removals and never publishes to f
 	next.close();
 });
 
+test("shutdown after permanent publication starts preserves the completed save", async () => {
+	const live = createLiveSession();
+	const app = createOperations(
+		"1",
+		verified,
+		ports(),
+		{
+			...sharedPorts,
+			lock: (_, run) => run(),
+			read: async () => null,
+			async replace(_project, _previous, next, _scope, publication) {
+				expect(publication?.begin()).toBe(true);
+				live.shutdown();
+				publication?.published(JSON.stringify(next));
+				return "saved";
+			},
+		},
+		async () => [],
+		undefined,
+		live,
+	);
+	const card = await (await session(app)).open(
+		discovery,
+		{ role: "architect" },
+		"personal",
+	);
+	if ("kind" in card) throw Error(card.reason);
+	const draft = await card.edit({ field: "model", value: "demo/beta" });
+	expect(await draft.save()).toBe("saved");
+	expect(live.signal.aborted).toBe(true);
+});
+
 test("shutdown releases the project editor during a live session confirmation and rejects its late reply", async () => {
 	const release = vi.fn(),
 		live = createLiveSession(),
@@ -1824,4 +1868,163 @@ test("shutdown releases the project editor during a live session confirmation an
 	expect(await draft.save()).not.toBe("saved");
 	expect(replace).not.toHaveBeenCalled();
 	expect(await app.begin?.(discovery)).toMatchObject({ kind: "denied" });
+});
+
+const identity = { ...project, project: "a".repeat(64) };
+const attemptInput = {
+	...discovery,
+	role: "architect",
+	assignments: {
+		...input.assignments,
+		session: { roles: { architect: { model: "demo/stale" } } },
+	},
+};
+function connected(live = createLiveSession()) {
+	const discoveryPorts = {
+		...ports(),
+		findProject: vi.fn(async () => identity),
+	};
+	const facts = vi.fn(verified);
+	const app = createOperations(
+		"1",
+		facts,
+		discoveryPorts,
+		undefined,
+		undefined,
+		undefined,
+		live,
+	);
+	return { app, live, facts, discoveryPorts };
+}
+test("sessionOverlay transmits only confirmed target assignments; connectedLaunch replaces, never imports them", async () => {
+	const { app, live } = connected();
+	const receiver = connected();
+	const assignments = {
+		roles: { architect: { thinking: "off" } },
+		groups: { strong: { model: "demo/beta", thinking: "high" } },
+	};
+	live.replace(identity, 0, {
+		roles: { ...assignments.roles, review: { model: "demo/private" } },
+		groups: { ...assignments.groups, weak: { thinking: "low" } },
+	});
+	const snapshot = await app.sessionOverlay(attemptInput);
+	if (snapshot.kind === "denied" || !snapshot.value)
+		throw Error("Missing overlay");
+	expect(JSON.parse(snapshot.value)).toEqual({
+		protocolVersion: 1,
+		project: identity.project,
+		assignments,
+	});
+	const answer = await app.resolveLaunch(attemptInput);
+	expect(answer).toMatchObject({
+		kind: "allowed",
+		model: { value: "demo/beta", scope: "session", source: "group" },
+		thinking: { value: "off", scope: "session", source: "role" },
+	});
+	expect(
+		await receiver.app.connectedLaunch(attemptInput, snapshot.value),
+	).toEqual(answer);
+	expect(receiver.live.read(identity)).toBeUndefined();
+	expect(await receiver.app.sessionOverlay(attemptInput)).toEqual({
+		kind: "overlay",
+		value: undefined,
+	});
+	expect(
+		await receiver.app.connectedLaunch(
+			{ ...attemptInput, role: "solo" },
+			snapshot.value,
+		),
+	).toMatchObject({ kind: "denied" });
+	expect(
+		await createOperations("1", verified, ports()).sessionOverlay(attemptInput),
+	).toMatchObject({ kind: "denied" });
+	expect(
+		await receiver.app.connectedLaunch(attemptInput, undefined),
+	).toMatchObject({ kind: "allowed", ...fields });
+	live.replace(identity, 1, {
+		roles: { architect: {}, review: { model: "demo/private" } },
+		groups: {},
+	});
+	expect(await app.sessionOverlay(attemptInput)).toEqual({
+		kind: "overlay",
+		value: undefined,
+	});
+	expect(await app.sessionOverlay({ ...attemptInput, role: "solo" })).toEqual({
+		kind: "overlay",
+		value: undefined,
+	});
+	expect(
+		await app.sessionOverlay({ ...attemptInput, role: "missing" }),
+	).toMatchObject({ kind: "denied" });
+	expect(await app.sessionOverlay(input)).toMatchObject({ kind: "denied" });
+});
+test("sessionOverlay invalidates pending access when shutdown interrupts an asynchronous read", async () => {
+	const { app, live, discoveryPorts } = connected();
+	live.replace(identity, 0, { roles: { architect: pair } });
+	const wait = Promise.withResolvers<typeof identity>();
+	discoveryPorts.findProject.mockReturnValueOnce(wait.promise);
+	const pending = app.sessionOverlay(attemptInput);
+	await vi.waitFor(() =>
+		expect(discoveryPorts.findProject).toHaveBeenCalledOnce(),
+	);
+	live.shutdown();
+	wait.resolve(identity);
+	const result = await pending;
+	expect(result).toMatchObject({
+		kind: "denied",
+		reason: expect.any(String),
+		fix: expect.any(String),
+	});
+	expect(result).not.toHaveProperty("value");
+	expect(result).not.toHaveProperty("actions");
+});
+test("connectedLaunch requires discovery and a nonempty v1 overlay for the identified project or absence", async () => {
+	const { app, facts } = connected();
+	const base = {
+		protocolVersion: 1,
+		project: identity.project,
+		assignments: { roles: { architect: pair } },
+	};
+	for (const raw of [
+		"",
+		"{",
+		"null",
+		"[]",
+		...[
+			{ ...base, protocolVersion: 2 },
+			{ ...base, project: "f".repeat(64) },
+			{ ...base, trust: true },
+			...[
+				{},
+				{ roles: {} },
+				{ groups: {} },
+				{ roles: { architect: {} } },
+				{ roles: { review: pair } },
+				{ groups: { weak: pair } },
+				{ roles: { "\u0000": pair } },
+				{ roles: { architect: { model: "bare" } } },
+				{ roles: { architect: { thinking: "auto" } } },
+				{ roles: { architect: { once: "demo/alpha" } } },
+				{ groups: { strong: pair }, roles: {} },
+				{ roles: { architect: pair }, preset: "none" },
+			].map((assignments) => ({ ...base, assignments })),
+		].map((data) => JSON.stringify(data)),
+	]) {
+		const result = await app.connectedLaunch(attemptInput, raw);
+		expect(result, raw).toMatchObject({
+			kind: "denied",
+			reason: expect.any(String),
+			fix: expect.any(String),
+		});
+		expect(result).not.toHaveProperty("actions");
+	}
+	for (const request of [
+		input,
+		{ ...attemptInput, model: "demo/once" },
+		{ ...attemptInput, role: "missing" },
+	])
+		expect(await app.connectedLaunch(request, undefined)).toMatchObject({
+			kind: "denied",
+		});
+	expect(facts).not.toHaveBeenCalled();
 });
