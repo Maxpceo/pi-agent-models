@@ -1689,12 +1689,36 @@ test.each(["resolveLaunch", "preview"] as const)(
 	},
 );
 
+test("standalone discovery refusals retain explicit session fields", async () => {
+	const api = createOperations("1", verified, {
+		...ports(),
+		findProject: async () => ({ error: "git" }),
+	});
+	const result = await api.resolveLaunch({
+		...discovery,
+		catalog: input.catalog,
+		role: "architect",
+		assignments: { session: { roles: { architect: pair } } },
+	});
+	expect(result).toMatchObject({
+		kind: "denied",
+		reason: "Git discovery failed",
+		model: { scope: "session", source: "role", value: pair.model },
+		thinking: { scope: "session", source: "role", value: pair.thinking },
+	});
+	expect(result).not.toHaveProperty("actions");
+});
+
 test.each([
-	["git", "Git discovery failed"],
-	["main", "Main worktree not verified"],
+	["git", "Git discovery failed", "Check Git and repository access."],
+	[
+		"main",
+		"Main worktree not verified",
+		"Check the main worktree and shared Git directory.",
+	],
 ] as const)(
-	"live explicit catalog preserves the %s discovery failure",
-	async (error, reason) => {
+	"live explicit catalog preserves the %s discovery failure without stale session fields",
+	async (error, reason, fix) => {
 		const api = createOperations(
 			"1",
 			verified,
@@ -1704,10 +1728,33 @@ test.each([
 			undefined,
 			createLiveSession(),
 		);
-		expect(await api.resolveLaunch(input)).toMatchObject({
-			kind: "denied",
-			reason,
-		});
+		const request = {
+			...input,
+			assignments: {
+				session: {
+					roles: { architect: { model: "demo/stale", thinking: "high" } },
+				},
+			},
+		};
+		const { project: _, ...common } = request;
+		const discovered = { ...common, discovery: true };
+		const unset = { value: null, scope: null, source: "unset", preset: null };
+		for (const result of [
+			await api.preview(request),
+			await api.resolveLaunch(request),
+			await api.preview(discovered),
+			await api.resolveLaunch(discovered),
+		]) {
+			expect(result).toMatchObject({
+				kind: "denied",
+				role: "architect",
+				reason,
+				fix,
+				model: unset,
+				thinking: unset,
+			});
+			expect(result).not.toHaveProperty("actions");
+		}
 	},
 );
 

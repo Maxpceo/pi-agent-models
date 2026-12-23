@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- When project discovery fails in a live session, preview and launch refusals
+  no longer show a stale model or Thinking level from the request.
+
 - Isolate confirmed session assignments per launch in the offline Pi/Bash
   integration. Recheck the project, settings and child pair on retries and
   reject invalid snapshots before launch. The standalone CLI stays unchanged.
@@ -15,8 +18,9 @@
   Removing a temporary field previews its current replacement. Show which
   session override masks a permanent edit and recheck the forecast before saving.
 
-- Fix group save summaries to show where an override is removed, separately
-  from the source of the next launch value.
+- Group save summaries show where a member override is kept or removed,
+  separately from the source of the next launch value. A personal override
+  stays labeled personal even when a session assignment takes precedence.
 
 - Pin both sources in a fixed-height block on narrow lists. Show group counts,
   separate differences and sources for the next launch. Filter folded groups

@@ -6947,8 +6947,9 @@ test("shared review refuses a changed masked member assignment even when launch 
 			"s",
 			enter,
 		);
-		expect(before).toContain("Personal");
-		expect(before).toContain("Thinking: off");
+		expect(content(before.split("\n")).join("")).toContain(
+			"Project · Thinking: off · Thinking: high · Personal · Role",
+		);
 		update("low");
 		const next = await press(enter);
 		expect(next).toContain(externalChange.en);
@@ -10471,6 +10472,51 @@ test.each(["ru", "en"] as const)(
 			expect(frame).toContain(ru ? "Только эта сессия" : "This session only");
 		}
 		reopened.panel.dispose();
+	},
+);
+
+test.each(["ru", "en"] as const)(
+	"%s group summary separates a masked personal exception from the session result before and after removal",
+	async (lang) => {
+		const { app } = editing();
+		const data = {
+			...input,
+			assignments: {
+				personal: { roles: { architect: { model: "demo/alpha" } } },
+			},
+		};
+		const first = terminal(await app.menu(data, lang), 104, 36);
+		await first.press(
+			"g",
+			"p",
+			down,
+			enter,
+			"m",
+			"extended",
+			enter,
+			"s",
+			enter,
+			enter,
+		);
+		first.panel.dispose();
+		const ru = lang === "ru";
+		const { press } = terminal(await app.menu(data, lang), ru ? 160 : 104, 36);
+		const kept = await press("g", ...selectBeta, "s", enter);
+		const removed = await press(esc, "u", enter, "s", enter);
+		for (const [frame, sign] of [
+			[kept, ""],
+			[removed, "−"],
+		] as const) {
+			expect(frame).toContain(ru ? "› Сохранить изменения" : "› Save changes");
+			const member = content(frame.split("\n")).find((line) =>
+				line.startsWith("= architect"),
+			);
+			expect(member).toBe(
+				ru
+					? `= architect · Мои настройки · ${sign}Модель: demo/alpha · Модель: demo/extended · Эта сессия · Группа: strong`
+					: `= architect · Personal · ${sign}Model: demo/alpha · Model: demo/extended · Session · Group: strong`,
+			);
+		}
 	},
 );
 
