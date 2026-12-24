@@ -839,7 +839,7 @@ export function createOperations(
 		}
 		const deny = (code: keyof typeof errors): Denied => ({
 			...version,
-			...(connected ? select({}, null, null) : knownFields(data)),
+			...(connected || live ? select({}, null, null) : knownFields(data)),
 			kind: "denied",
 			role: record(data) && text(data.role) ? data.role : null,
 			...diagnostic(code),

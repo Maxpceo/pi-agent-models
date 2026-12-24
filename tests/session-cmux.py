@@ -1,4 +1,4 @@
-"""Opt-in offline transport check. Run from a local cmux surface after npm run build."""
+"""Run with --test-cleanup offline, or from a local cmux surface after npm run build."""
 
 import hashlib
 import json
@@ -98,6 +98,42 @@ def receive():
                 proc.wait()
 
 
+def cleanup_surface(workspace, surface, surfaces):
+    def wait_for_close():
+        for _ in range(15):
+            if surface not in surfaces():
+                return True
+            time.sleep(0.1)
+        return surface not in surfaces()
+
+    if not wait_for_close():
+        subprocess.run([os.environ['LAB_CMUX'], 'close-surface', '--workspace', workspace,
+                        '--surface', surface], check=True, timeout=5, stdout=subprocess.DEVNULL)
+    assert wait_for_close(), f'Test surface {surface} did not close'
+
+
+def test_cleanup():
+    from unittest import TestCase
+    from unittest.mock import Mock, patch
+
+    present = {'target', 'unrelated'}
+    for stuck in (False, True):
+        before = Mock(side_effect=[present] * 16)
+        after = Mock(side_effect=[present] * 16 if stuck else [present, present, {'unrelated'}])
+        with patch.dict(os.environ, LAB_CMUX='cmux'), patch('subprocess.run') as close, patch('time.sleep'):
+            def surfaces():
+                return after() if close.called else before()
+
+            if stuck:
+                with TestCase().assertRaisesRegex(AssertionError, 'Test surface target did not close'):
+                    cleanup_surface('lab', 'target', surfaces)
+            else:
+                cleanup_surface('lab', 'target', surfaces)
+            assert before.call_count == 16 and after.call_count == (16 if stuck else 3)
+            close.assert_called_once_with(['cmux', 'close-surface', '--workspace', 'lab', '--surface', 'target'],
+                                          check=True, timeout=5, stdout=subprocess.DEVNULL)
+
+
 def exercise(t):
     workspace = os.environ['CMUX_WORKSPACE_ID']
     def surfaces():
@@ -169,14 +205,7 @@ def exercise(t):
                 conn.sendall(b'?')
                 assert json.loads(stream.readline()) == report
         finally:
-            for _ in range(15):
-                if surface not in surfaces():
-                    break
-                time.sleep(0.1)
-            else:
-                subprocess.run([os.environ['LAB_CMUX'], 'close-surface', '--workspace', workspace,
-                                '--surface', surface], check=True, timeout=5, stdout=subprocess.DEVNULL)
-            assert surface not in surfaces()
+            cleanup_surface(workspace, surface, surfaces)
 
     try:
         choose('gpt', 'high', other=True)
@@ -248,4 +277,6 @@ if __name__ == '__main__':
     elif sys.argv[1:] == ['receive']:
         receive()
     else:
-        main()
+        test_cleanup()
+        if sys.argv[1:] != ['--test-cleanup']:
+            main()
