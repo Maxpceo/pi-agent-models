@@ -52,7 +52,12 @@ export async function presetForecast(
 		const own = presetSelection({}, contents, role, group);
 		const before = presetSelection(assignments, active, role, group);
 		const after = editingActive
-			? presetSelection(assignments, contents, role, group)
+			? presetSelection(
+					assignments,
+					{ ...contents, scope: active?.scope ?? "personal" },
+					role,
+					group,
+				)
 			: before;
 		const current = await describe(role, before, !!active);
 		// Identical actions for one role need one proof, even if the authors differ.
@@ -92,6 +97,7 @@ export async function presetForecast(
 		const masked = keys.filter(
 			(field) =>
 				after[field].scope === "session" &&
+				after[field].preset === null &&
 				(previous[field].value !== own[field].value ||
 					previous[field].source !== own[field].source),
 		);

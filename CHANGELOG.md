@@ -2,13 +2,17 @@
 
 ## Unreleased
 
+- Activate personal presets across a project or for one session, pause and
+  resume the permanent selection, or reset the session. Protocol 2 reports
+  effective preset and field sources for preview and launch. Protocol 1
+  refuses choices it cannot represent rather than ignoring them.
 - Create, copy, edit and rename [personal presets](README.md#personal-presets)
   in the offline menu without activating them. The first confirmed preset save
   upgrades the personal file to v2 and keeps existing assignments, including
   supplied personal roles and groups when the file did not exist. Recheck
   interrupted verification without discarding the draft. The menu explains
   protocol 1 refusals for pre-existing permanent selections. Shared
-  files and protocol 1 stay on v1. Preset activation and deletion are unavailable.
+  files and protocol 1 stay on v1. Preset deletion is unavailable.
 
 - When project discovery fails in a live session, preview and launch refusals
   no longer show a stale model or Thinking level from the request.

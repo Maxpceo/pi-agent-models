@@ -45,7 +45,9 @@ else:
         stream.write(result.stdout)
 try:
     response = json.loads(result.stdout, object_pairs_hook=unique)
-    role = json.loads(request, object_pairs_hook=unique)['role']
+    message = json.loads(request, object_pairs_hook=unique)
+    role, version = message['role'], message['protocolVersion']
+    require(type(version) is int and version in (1, 2))
     if status:
         if isinstance(response, dict) and response.get('kind') == 'denied' and role in ('architect','code-reviewer') and response.get('role') == role:
             model = response['model']['value'] or '?'
@@ -55,20 +57,60 @@ try:
                 sources = []
                 for field in (response['model'], response['thinking']):
                     require(field['scope'] in (None, 'session', 'personal', 'project'))
-                    require(field['source'] in ('role', 'group', 'role-pi', 'group-pi', 'unset'))
+                    require(field['source'] in ('role', 'group', 'role-pi', 'group-pi', 'unset') or
+                            (version == 2 and field['source'] == 'forceAllModel'))
                     sources.append((field['scope'] or '-') + '/' + field['source'])
                 print('Sources: ' + ', '.join(sources), file=sys.stderr)
         sys.exit(status)
-    keys(response, 'protocolVersion', 'packageVersion', 'kind', 'role', 'model', 'thinking', 'actions')
+    keys(response, 'protocolVersion', 'packageVersion', 'kind', 'role', 'model', 'thinking', 'actions',
+         *(['activePreset'] if version == 2 else []))
+    active = response.get('activePreset')
+    overlay = {}
+    if connected and 'PI_AGENT_MODELS_SESSION_OVERLAY' in os.environ:
+        overlay = json.loads(os.environ['PI_AGENT_MODELS_SESSION_OVERLAY'], object_pairs_hook=unique)
+        require(isinstance(overlay, dict) and overlay['protocolVersion'] == version)
+    temporary = overlay.get('temporary')
+    if active is not None:
+        require(isinstance(active, dict) and active['scope'] in ('personal', 'session'))
+        require(not overlay.get('pause') or active['scope'] == 'session')
+        if active['kind'] == 'named':
+            keys(active, 'kind', 'scope', 'id', 'name')
+            require(all(isinstance(active[k], str) and active[k].strip() for k in ('id', 'name')))
+            require(not re.search(r'[\x00-\x1f\x7f-\x9f]', active['id']))
+        else:
+            keys(active, 'kind', 'scope')
+            require(active['kind'] == 'forceAllModel')
+        if active['scope'] == 'session':
+            require(isinstance(temporary, dict) and temporary['kind'] == active['kind'])
+            require(temporary.get('id') == active.get('id'))
+    forced = isinstance(temporary, dict) and temporary['kind'] == 'forceAllModel'
+    if forced:
+        require(active == {'kind':'forceAllModel', 'scope':'session'})
     require(response['kind'] == 'allowed' and role in ('architect','code-reviewer') and response['role'] == role)
-    require(type(response['protocolVersion']) is int and response['protocolVersion'] == 1)
+    require(type(response['protocolVersion']) is int and response['protocolVersion'] == version)
     require(response['packageVersion'] == sys.argv[3])
     keys(response['actions'], 'model', 'thinking')
     for name in ('model', 'thinking'):
         field = response[name]
         keys(field, 'value', 'source', 'scope', 'preset')
         value, source, scope = field['value'], field['source'], field['scope']
-        require(field['preset'] is None and isinstance(value, str))
+        require(isinstance(value, str))
+        preset = field['preset']
+        if active is None:
+            require(preset is None)
+        elif preset is None:
+            require(scope == 'session' and active['scope'] == 'personal')
+        else:
+            require(preset == active['kind'] and (source == 'unset' or scope == active['scope']))
+        if preset == 'forceAllModel':
+            require(source == 'forceAllModel' or (name == 'thinking' and source == 'unset'))
+        else:
+            require(source != 'forceAllModel')
+        if forced:
+            if name in temporary:
+                require(source == 'forceAllModel' and value == temporary[name])
+            else:
+                require(name == 'thinking' and source == 'unset')
         if name == 'model':
             require(re.fullmatch(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+', value))
         else:
@@ -76,17 +118,17 @@ try:
         if source == 'unset':
             require(scope is None)
         else:
-            require(source in ('group', 'role', 'group-pi', 'role-pi'))
+            require(source in ('group', 'role', 'group-pi', 'role-pi', 'forceAllModel'))
             require(scope in ('session', 'personal', 'project'))
         action = response['actions'][name]
-        if source in ('role', 'group'):
+        if source in ('role', 'group', 'forceAllModel'):
             keys(action, 'action', 'value')
             require(action['action'] == 'send' and action['value'] == value)
             print('--' + name)
             print(value)
         else:
             require(action == {'action':'omit'})
-except (KeyError, TypeError, ValueError, OSError):
+except (KeyError, TypeError, ValueError, OSError, AttributeError):
     if status: sys.exit(status)
     sys.exit('Invalid launch response; verify the package and protocol versions.')
 PY

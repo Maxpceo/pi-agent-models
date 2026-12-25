@@ -64,7 +64,7 @@ def receive():
         assert (key in os.environ) == (os.environ['LAB_HAS_OVERLAY'] == 'yes')
         if key in os.environ:
             raw = json.loads(os.environ[key])
-            assert raw['protocolVersion'] == 1 and raw['project'] == hashlib.sha256(os.fsencode(Path.cwd())).hexdigest()
+            assert raw['protocolVersion'] in (1, 2) and raw['project'] == hashlib.sha256(os.fsencode(Path.cwd())).hexdigest()
         read, write = os.pipe()
         env = dict(HOME=str(home), TMPDIR=str(home), PATH='/usr/bin:/bin', GIT_CONFIG_NOSYSTEM='1',
                    PI_CODING_AGENT_DIR=str(home / 'profile'), PI_OFFLINE='1', PI_BIN=os.environ['PI_BIN'],
@@ -179,7 +179,8 @@ def exercise(t):
         try:
             answer = result['answer']
             assert answer == result['reply'] and answer['kind'] == 'allowed'
-            assert result['preview']['current'] == {k: answer[k] for k in ('model', 'thinking')}
+            fields = ('model', 'thinking', 'activePreset') if mode in ('named', 'paused') else ('model', 'thinking')
+            assert result['preview']['current'] == {k: answer[k] for k in fields}
             assert [answer['model']['value'], answer['thinking']['value']] == [model, thinking]
             with server.accept()[0] as conn, conn.makefile() as stream:
                 conn.settimeout(15)
@@ -191,6 +192,14 @@ def exercise(t):
                     return
                 if mode == 'empty':
                     assert report['overlay'] is None and report['child'] == {'argv': flags}
+                elif mode in ('named', 'paused'):
+                    named = mode == 'named'
+                    expected = dict(protocolVersion=2, project=project, assignments={}, pause=not named,
+                                    temporary=dict(kind='named', id='p') if named else None)
+                    assert json.loads(report['overlay']) == expected
+                    expected_args = ['--model', model, '--thinking', thinking] if named else []
+                    assert report['child'] == dict(overlay=report['overlay'], argv=flags + expected_args)
+                    assert answer['activePreset'] == (dict(kind='named', scope='session', id='p', name='Atlas') if named else None)
                 else:
                     selected = dict(roles={'architect': dict(model=model, thinking=thinking)},
                                     groups={'strong': {'model': 'demo/beta'}})
@@ -208,6 +217,36 @@ def exercise(t):
             cleanup_surface(workspace, surface, surfaces)
 
     try:
+        data = {k: v for k, v in t.request.items() if k != 'role'}
+        t.discovered(dict(data, protocolVersion=2), project)
+        path = t.language_file.parent / 'projects' / (project + '.json')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        preset = dict(name='Atlas', roles={}, groups={'strong': dict(model='demo/claude', thinking='high')})
+        path.write_text(json.dumps(dict(version=2, roles={}, groups={}, presets={'p': preset}, permanent=None)))
+
+        def switch(*keys):
+            t.command('agent-models')
+            t.key(None, '›   architect')
+            t.key(b'\t', '› Agents')
+            t.key(t.down, '› Presets')
+            t.key(t.enter, 'Create preset')
+            for seq in keys:
+                t.key(seq, '›')
+            t.key(t.enter, '› Confirm')
+            t.key(t.enter, 'Saved')
+            t.key(t.esc, 'architect')
+            t.close()
+
+        switch(t.down, t.down, t.down, t.down)
+        split('named', 'demo/claude', 'high')
+        switch(t.end, t.up)
+        switch(t.down, t.down, t.down, t.down)
+        split('paused', 'demo/alpha', 'low')
+        switch(t.end)
+        assert json.loads(path.read_text())['permanent'] is None
+        path.unlink()
+        t.discovered(data, project)
+        print('v2: named and pause-only snapshots in separate panels, reset verified', flush=True)
         choose('gpt', 'high', other=True)
         split('empty', 'demo/alpha', 'low')
         t.command('agent-models')
@@ -232,8 +271,8 @@ def exercise(t):
         assert (t.starts(), surfaces()) == before
         rules.unlink()
         split('lost', 'demo/gpt', 'medium')
-        assert len(t.starts()) == 4 and surfaces() == original
-        assert (t.home / 'panels').read_text() == 'panel\n' * 4
+        assert len(t.starts()) == 6 and surfaces() == original
+        assert (t.home / 'panels').read_text() == 'panel\n' * 6
         print('Claude/high unchanged; denied retry: zero starts; GPT/medium verified; unknown outcome blocked; no test surfaces left')
     finally:
         server.close()

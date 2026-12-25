@@ -93,9 +93,27 @@ export function assess(
 }
 
 export type Layer = NonNullable<Assignments[Scope]>;
-export type PresetSource =
-	| { kind: "named"; layer: Layer }
+export type PresetChoice =
+	| null
+	| { kind: "named"; id: string }
 	| { kind: "forceAllModel"; model: string; thinking?: string };
+export function effectivePreset(
+	presets: Readonly<Record<string, Layer>>,
+	permanent: PresetChoice,
+	temporary: PresetChoice,
+	pause: boolean,
+) {
+	if (
+		temporary &&
+		(temporary.kind !== "named" || Object.hasOwn(presets, temporary.id))
+	)
+		return { scope: "session" as const, choice: temporary };
+	return { scope: "personal" as const, choice: pause ? null : permanent };
+}
+export type PresetSource = { scope?: "session" | "personal" } & (
+	| { kind: "named"; layer: Layer }
+	| { kind: "forceAllModel"; model: string; thinking?: string }
+);
 export type PresetSelection = Pick<Selection, "value" | "scope"> & {
 	source: Selection["source"] | "forceAllModel";
 	preset: PresetSource["kind"] | null;
@@ -111,7 +129,7 @@ export function presetSelection(
 	if (!active) return select(assignments, role, group);
 	const fields = select(
 		{
-			session: assignments.session ?? {},
+			session: active.scope === "session" ? {} : (assignments.session ?? {}),
 			personal: active.kind === "named" ? active.layer : {},
 		},
 		role,
@@ -125,10 +143,14 @@ export function presetSelection(
 			return {
 				value: active[key],
 				source: "forceAllModel",
-				scope: "personal",
+				scope: active.scope ?? "personal",
 				preset,
 			};
-		return { ...selected, preset };
+		return {
+			...selected,
+			scope: selected.scope === null ? null : (active.scope ?? "personal"),
+			preset,
+		};
 	};
 	return { model: field("model"), thinking: field("thinking") };
 }

@@ -295,8 +295,19 @@ and retry the same draft. If verification was interrupted, choose **Recheck**,
 then review the new summary before saving. Conflicting edits are not merged.
 
 Use **Edit** to change a saved preset. **More actions** offers **Rename** and
-**Make a copy**. Saving does not activate a preset. This menu cannot activate
-or delete presets, and launches do not apply them.
+**Make a copy**. Saving does not activate a preset. Deletion is not available.
+
+With protocol 2, select **Activate** for all your project sessions or **Activate
+for this session only**. Check the affected count and per-field sources (PgDn
+for details). Enter confirms the visible summary; Esc cancels. Disable either
+selection separately. **Pause permanent presets in this session** keeps your
+session assignments. Resume uses the latest permanent selection. **Reset all
+settings for this session** clears temporary assignments, selection and pause.
+
+A temporary preset replaces both fields, even session overrides. Otherwise
+each session assignment takes priority over a permanent preset. Within a preset,
+agent beats group; explicit Pi or an unassigned field uses Pi without a flag,
+never an underlying assignment. Only future launches change.
 
 Only the first confirmed preset save upgrades the personal file from v1 to v2,
 adding `presets` and `permanent` alongside the saved assignments. Viewing the
@@ -322,8 +333,9 @@ them. A preset saved **From current settings** keeps a separate copy of the
 choices. No migration is needed. The standalone CLI ignores
 `PI_AGENT_MODELS_SESSION_OVERLAY` and does not share the menu's memory.
 
-The [offline launcher test](tests/launch.sh) passes only confirmed assignments
-for the target agent and its group to the connected CLI. Each attempt replaces
+The [offline launcher test](tests/launch.sh) passes confirmed assignments for
+the target agent and its group to the connected CLI. Version 2 also carries
+the temporary choice and pause, even without assignments. Each attempt replaces
 any inherited snapshot or omits it when there is no selection. A retry rereads
 current settings and checks the actual child pair, even for omitted flags.
 The child does not inherit these choices as its own session settings. If the
@@ -414,6 +426,12 @@ commands read one JSON document from stdin. The commands above run the local
 binary without installing it. See the [complete input](tests/fixtures/architect.json),
 [TypeScript example](tests/launch.test.ts) and [Bash adapter](tests/launch.sh).
 
+- For preset-aware callers, use `protocolVersion: 2` for both preview and launch.
+  The same operations return `activePreset` (null or kind and scope, plus id and
+  name for a named preset) on each description or decision. Each field's
+  `preset` is null, `named` or `forceAllModel`. A connected v2 overlay includes
+  `project`, `assignments`, `temporary` (null or a selection) and `pause` alongside
+  the version. Omit the variable for empty state. Never downgrade on mismatch.
 - For the original explicit input, supply `protocolVersion: 1`, string identifiers `project`, `user`, `session`,
   the child `cwd`, one `role`, a `catalog` mapping launch names to group names
   or `null`, and `assignments`. No secrets. Only preview accepts `draft`, a
@@ -424,7 +442,7 @@ binary without installing it. See the [complete input](tests/fixtures/architect.
   Thinking level. Use `provider/model` identifiers.
 - Each response has `protocolVersion`, `packageVersion`, `kind` and `role`.
   Fields have `value` (`null` if unknown), `source` (`role`, `group`, `role-pi`,
-  `group-pi` or `unset`), `scope` (`null` if unset) and `preset: null`.
+  `group-pi`, `unset` or in v2 `forceAllModel`), `scope` (`null` if unset) and in v1 `preset: null`.
   `preview` describes `current` and optional `proposed` (`null` without draft).
   A blocked description or `denied` response explains `reason` and `fix`.
 - Only `allowed` provides a verified pair and `actions` for both fields:
