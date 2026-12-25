@@ -3174,6 +3174,429 @@ test("connected preview uses the launch overlay; the declared standalone CLI ign
 	}
 });
 
+test("v2 menu selections survive close in linked projects but not shutdown or independent clones", async () => {
+	const t = lab();
+	try {
+		const git = (...args: string[]) =>
+			execFileSync("git", args, { cwd: t.cwd, encoding: "utf8", env: t.env });
+		git("init", "-q", "-b", "primary");
+		t.write(
+			"project/.pi/agents/architect.md",
+			"---\nname: architect\ndescription: test\ngroup: strong\n---",
+		);
+		git("add", ".pi/agents/architect.md");
+		git(
+			"-c",
+			"user.name=Demo",
+			"-c",
+			"user.email=test@example.invalid",
+			"commit",
+			"-qm",
+			"Initial",
+		);
+		const linked = join(t.home, "linked"),
+			clone = join(t.home, "clone");
+		git("worktree", "add", "-q", "--detach", linked);
+		git("clone", "-q", "--local", t.cwd, clone);
+		const sub = join(linked, "scripts");
+		mkdirSync(sub);
+		const location = await findProject({ cwd: sub });
+		if ("error" in location) throw Error();
+		t.env.EXPECTED_PROJECT = location.project;
+		const named = (id: string) => ({ kind: "named", id });
+		const preset = (name: string, model: string, thinking: string) => ({
+			name,
+			roles: { architect: { model, thinking } },
+			groups: {},
+		});
+		const doc = {
+			version: 2,
+			roles: {},
+			groups: {},
+			permanent: named("base"),
+			presets: {
+				a: preset("One", alpha, "high"),
+				b: preset("Two", beta, "pi"),
+				base: preset("Base", alpha, "medium"),
+			},
+		};
+		mkdirSync(dirname(location.personalFile), { recursive: true });
+		writeFileSync(location.personalFile, JSON.stringify(doc));
+		const { createLiveSession } = await import("../src/application/index.js");
+		const live = createLiveSession();
+		const first = wire(fixtureFacts(t.cwd, t.env), fixtureModels, live);
+		const second = wire(
+			fixtureFacts(sub, t.env),
+			fixtureModels,
+			createLiveSession(),
+		);
+		const request = {
+			protocolVersion: 2 as const,
+			discovery: true as const,
+			user: "demo",
+			session: "sample",
+			assignments: {},
+		};
+		async function toggle(app: typeof first, cwd: string, n: number) {
+			const view = await app.menu({ ...request, cwd }, "en");
+			try {
+				const panel = view.component(vi.fn(), vi.fn(), () => 36);
+				for (const key of [
+					"\t",
+					"\x1b[B",
+					"\r",
+					...Array<string>(4 * n).fill("\x1b[B"),
+					"\r",
+					"\r",
+				]) {
+					await panel.handleInput(key);
+					panel.render(110);
+				}
+				expect(panel.render(110).join(" ")).toContain("Saved");
+			} finally {
+				view.dispose();
+			}
+		}
+		await toggle(first, t.cwd, 1);
+		await toggle(second, sub, 2);
+		const role = "architect";
+		const a = { ...request, cwd: t.cwd, role },
+			b = { ...request, cwd: sub, role };
+		expect(await first.api.resolveLaunch(a)).toMatchObject({
+			kind: "allowed",
+			activePreset: { id: "a", scope: "session" },
+			thinking: { value: "high" },
+		});
+		const expected = {
+			kind: "allowed",
+			activePreset: { id: "b", scope: "session" },
+			thinking: { source: "role-pi", value: "low" },
+			actions: { thinking: omit },
+		};
+		expect(await second.api.resolveLaunch(b)).toMatchObject(expected);
+		await toggle(first, t.cwd, 1);
+		expect(await first.api.resolveLaunch(a)).toMatchObject({
+			kind: "allowed",
+			activePreset: { id: "base", scope: "personal" },
+		});
+		expect(await second.api.resolveLaunch(b)).toMatchObject(expected);
+		await toggle(first, t.cwd, 1);
+		live.shutdown();
+		const fresh = wire(
+			fixtureFacts(t.cwd, t.env),
+			fixtureModels,
+			createLiveSession(),
+		);
+		expect(await fresh.api.resolveLaunch(a)).toMatchObject({
+			kind: "allowed",
+			activePreset: { id: "base" },
+		});
+		expect(await fresh.api.preview({ ...a, cwd: clone })).toMatchObject({
+			kind: "preview",
+			current: { activePreset: null },
+		});
+		expect(JSON.parse(readFileSync(location.personalFile, "utf8"))).toEqual(
+			doc,
+		);
+		for (const cwd of [t.cwd, linked, clone])
+			expect(git("-C", cwd, "status", "--short", "--ignored")).toBe("");
+	} finally {
+		t.cleanup();
+	}
+}, 30000);
+
+test("v2 connected Bash and API agree on named, pause-only, retry and refusal across two live sessions", async () => {
+	const t = lab();
+	try {
+		const { createLiveSession } = await import("../src/application/index.js");
+		const project = digest(t.cwd);
+		t.env.EXPECTED_PROJECT = project;
+		const cwd = join(t.cwd, "src");
+		mkdirSync(cwd);
+		const location = await findProject({ cwd });
+		if ("error" in location) throw Error(location.error);
+		const named = { kind: "named" as const, id: "p" };
+		const library = {
+			version: 2,
+			roles: {},
+			groups: {},
+			permanent: named,
+			presets: {
+				p: {
+					name: "Atlas",
+					groups: { strong: { model: beta, thinking: "high" } },
+					roles: { architect: { model: "pi" } },
+				},
+			},
+		};
+		mkdirSync(join(t.home, "profile/agent-models/projects"), {
+			recursive: true,
+		});
+		const write = () =>
+			writeFileSync(location.personalFile, JSON.stringify(library));
+		write();
+		const request: DiscoveryInput = {
+			protocolVersion: 2,
+			cwd,
+			discovery: true,
+			role: "architect",
+			user: "demo",
+			session: "sample",
+			catalog: { architect: "strong" },
+			assignments: {},
+		};
+		const sessions = [createLiveSession(), createLiveSession()];
+		for (const [index, live] of sessions.entries()) {
+			const first = index === 0;
+			const input = { ...request, cwd: first ? cwd : t.cwd };
+			const app = wire(fixtureFacts(input.cwd, t.env), fixtureModels, live);
+			live.replace(
+				location,
+				0,
+				{},
+				{ temporary: first ? named : null, pause: !first },
+			);
+			const overlay = await app.sessionOverlay(input);
+			if (overlay.kind === "denied") throw Error(overlay.reason);
+			expect(JSON.parse(overlay.value ?? "")).toEqual({
+				protocolVersion: 2,
+				project,
+				assignments: {},
+				pause: !first,
+				temporary: first ? named : null,
+			});
+			const preview = await app.api.preview(input);
+			const answer = await app.api.resolveLaunch(input);
+			const activePreset = first
+				? { ...named, scope: "session", name: "Atlas" }
+				: null;
+			expect(preview).toMatchObject({
+				kind: "preview",
+				current: { activePreset },
+				proposed: null,
+			});
+			expect(answer).toMatchObject({
+				kind: "allowed",
+				activePreset,
+				model: { value: alpha, source: first ? "role-pi" : "unset" },
+				thinking: {
+					source: first ? "group" : "unset",
+					value: first ? "high" : "low",
+				},
+			});
+			const result = t.connected(input, overlay.value);
+			expect(result.status, result.stderr).toBe(0);
+			expect(JSON.parse(result.reply ?? "")).toEqual(answer);
+			expect(result.observation.argv).toEqual([
+				...service,
+				...(first ? ["--thinking", "high"] : []),
+			]);
+			expect(observed(result)).toEqual([alpha, first ? "high" : "low"]);
+		}
+		const live = sessions[0];
+		if (!live) throw Error();
+		const app = wire(fixtureFacts(cwd, t.env), fixtureModels, live);
+		expect(await app.api.preview(request)).toMatchObject({
+			kind: "preview",
+			current: { model: { value: alpha } },
+		});
+		const rules = join(t.cwd, ".pi/agent-models.rules.json");
+		writeFileSync(
+			rules,
+			JSON.stringify({
+				version: 1,
+				deniedModels: [alpha],
+				deniedProviders: [],
+			}),
+		);
+		const before = counts(t),
+			panels = t.read("panels");
+		const denied = await app.api.resolveLaunch(request),
+			snapshot = await app.sessionOverlay(request);
+		if (snapshot.kind !== "overlay") throw Error();
+		expect(denied).toMatchObject({
+			kind: "denied",
+			model: { value: alpha, source: "role-pi" },
+		});
+		expect(denied).not.toHaveProperty("actions");
+		const rejected = t.connected(request, snapshot.value);
+		expect(rejected.status).toBe(1);
+		expect(JSON.parse(rejected.reply ?? "")).toEqual(denied);
+		expect(counts(t)).toEqual(before);
+		expect(t.read("panels")).toBe(panels);
+		rmSync(rules);
+		library.presets.p.name = "Renamed";
+		library.presets.p.groups.strong.thinking = "max";
+		write();
+		const denial = await app.api.resolveLaunch(request);
+		expect(denial).toMatchObject({
+			kind: "denied",
+			activePreset: { name: "Renamed" },
+			thinking: { value: "max" },
+		});
+		const snap = await app.sessionOverlay(request);
+		if (snap.kind === "denied") throw Error();
+		expect(t.connected(request, snap.value).status).toBe(1);
+		live.replace(location, 1, {
+			roles: { architect: { model: beta, thinking: "high" } },
+		});
+		writeFileSync(location.personalFile, "{");
+		const masked = await app.sessionOverlay(request);
+		if (masked.kind === "denied") throw Error();
+		const broken = await app.api.resolveLaunch(request);
+		expect(broken).toMatchObject({
+			kind: "denied",
+			activePreset: null,
+			model: { source: "unset" },
+		});
+		const refused = t.connected(request, masked.value);
+		expect(refused.status).toBe(1);
+		expect(JSON.parse(refused.reply ?? "")).toEqual(broken);
+		expect(t.read("panels")).toBe("panel\npanel\n");
+		expect(t.read("requests")).toBe("");
+	} finally {
+		t.cleanup();
+	}
+}, 30000);
+test("v2 connected preview, Bash and reply validator reject contradictory or ambiguous switches before dispatch", async () => {
+	const t = lab();
+	try {
+		const project = digest(t.cwd);
+		t.env.EXPECTED_PROJECT = project;
+		const input: DiscoveryInput = {
+			protocolVersion: 2,
+			discovery: true,
+			cwd: t.cwd,
+			role: "architect",
+			user: "demo",
+			session: "sample",
+			catalog: { architect: "strong" },
+			assignments: {},
+		};
+		const base = {
+			protocolVersion: 2,
+			project,
+			assignments: {},
+			pause: true,
+			temporary: null,
+		};
+		const app = wire(fixtureFacts(t.cwd, t.env));
+		async function preview(raw: string) {
+			const lines: string[] = [];
+			await app.connectedCli(raw)(
+				["preview"],
+				(async function* () {
+					yield JSON.stringify(input);
+				})(),
+				(s) => lines.push(s),
+				() => {},
+			);
+			return JSON.parse(lines.join(""));
+		}
+		for (const raw of [
+			'{"pa\\u0075se":false,' + JSON.stringify(base).slice(1),
+			...[
+				{ ...base, pause: false },
+				{ ...base, pause: undefined },
+				{ ...base, temporary: undefined },
+				{ ...base, protocolVersion: 1 },
+				{ ...base, project: "0".repeat(64) },
+				{ ...base, temporary: { kind: "named", id: "p", name: "bad" } },
+				{ ...base, assignments: { groups: { other: { thinking: "max" } } } },
+			].map((x) => JSON.stringify(x)),
+		]) {
+			expect(await preview(raw)).toMatchObject({
+				kind: "denied",
+				protocolVersion: 2,
+				activePreset: null,
+			});
+			expect(t.connected(input, raw).status).toBe(1);
+		}
+		const temporary = { kind: "forceAllModel", model: beta };
+		const force = JSON.stringify({ ...base, temporary });
+		const ctrl = t.connected(input, force);
+		expect(ctrl.status, ctrl.stderr).toBe(0);
+		const answer = JSON.parse(ctrl.reply ?? "");
+		expect(answer).toMatchObject({
+			activePreset: { kind: "forceAllModel", scope: "session" },
+			actions: { model: send(beta), thinking: omit },
+		});
+		expect((await preview(force)).current).toEqual({
+			activePreset: answer.activePreset,
+			model: answer.model,
+			thinking: answer.thinking,
+		});
+		const explicit = t.connected(
+			input,
+			JSON.stringify({ ...base, temporary: { ...temporary, thinking: "off" } }),
+		);
+		expect(explicit.status, explicit.stderr).toBe(0);
+		expect(explicit.observation.argv).toEqual([
+			...service,
+			"--model",
+			beta,
+			"--thinking",
+			"off",
+		]);
+		const before = counts(t),
+			panels = t.read("panels");
+		t.env.MODEL_CLI = join(t.home, "reply.mjs");
+		const named = { kind: "named", id: "p" };
+		const namedReply = {
+			...answer,
+			activePreset: { ...named, id: "other", name: "Atlas", scope: "session" },
+			model: { ...answer.model, preset: "named", source: "role" },
+			thinking: { ...answer.thinking, preset: "named" },
+		};
+		for (const [overlay, reply] of [
+			[force, JSON.stringify({ ...answer, protocolVersion: 1 })],
+			[force, JSON.stringify({ ...answer, packageVersion: "unknown" })],
+			[
+				force,
+				JSON.stringify({
+					...answer,
+					actions: {
+						...answer.actions,
+						thinking: { action: "omit", value: "low" },
+					},
+				}),
+			],
+			[
+				force,
+				JSON.stringify({
+					...answer,
+					model: { ...answer.model, value: alpha },
+					actions: { ...answer.actions, model: send(alpha) },
+				}),
+			],
+			[
+				JSON.stringify({ ...base, temporary: named }),
+				JSON.stringify(namedReply),
+			],
+			[
+				JSON.stringify(base),
+				JSON.stringify({
+					...namedReply,
+					activePreset: { ...namedReply.activePreset, scope: "personal" },
+					model: { ...namedReply.model, scope: "personal" },
+				}),
+			],
+			[force, '{"role":"architect",' + JSON.stringify(answer).slice(1)],
+			[force, JSON.stringify(answer).slice(0, -1)],
+		] as const) {
+			t.write(
+				"reply.mjs",
+				"process.stdout.write(" + JSON.stringify(reply) + ")",
+			);
+			expect(t.connected(input, overlay).status).toBe(1);
+		}
+		expect(counts(t)).toEqual(before);
+		expect(t.read("panels")).toBe(panels);
+	} finally {
+		t.cleanup();
+	}
+}, 30000);
+
 test("connected Bash refuses malformed or foreign snapshots, overrides, discovery errors and bad replies before a panel", () => {
 	const t = lab();
 	try {

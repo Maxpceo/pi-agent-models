@@ -38,6 +38,7 @@ async function setup(
 	lang: Language = "en",
 	raw?: string,
 	data: Partial<Pick<Input, "assignments" | "catalog" | "role">> = {},
+	protocolVersion: 1 | 2 = 1,
 ) {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "preset-menu-")));
 	clean.push(() => rmSync(root, { recursive: true, force: true }));
@@ -71,10 +72,7 @@ async function setup(
 		async () => ["demo/alpha", "demo/plain"],
 	);
 	const { role: _, ...list } = sample;
-	const view = await app.menu(
-		{ ...list, ...data, protocolVersion: 1, cwd },
-		lang,
-	);
+	const view = await app.menu({ ...list, ...data, protocolVersion, cwd }, lang);
 	clean.push(view.dispose);
 	const size = { w: 83, h: 27 };
 	const panel = view.component(vi.fn(), vi.fn(), () => size.h);
@@ -147,6 +145,121 @@ const left = "\x1b[D",
 	right = "\x1b[C",
 	pgDown = "\x1b[6~",
 	pgUp = "\x1b[5~";
+test.each(["ru", "en"] as const)(
+	"%s v2 shows scope and requires a visible forecast before applying",
+	async (lang) => {
+		const { press, read, frame, panel } = await setup(
+			lang,
+			JSON.stringify({ ...active, permanent: null }),
+			{},
+			2,
+		);
+		const label = lang === "ru" ? "Включить" : "Activate";
+		expect(await press(...library, down, down, down)).toContain(label);
+		await panel.handleInput(enter);
+		await panel.handleInput(enter);
+		expect(frame()).toContain("Atlas");
+		expect(read().permanent).toBeNull();
+		await press(esc);
+		expect(read().permanent).toBeNull();
+		const preview = await press(enter);
+		expect(preview).toContain("Thinking");
+		expect(preview).toContain("architect");
+		await press(enter);
+		expect(read().permanent).toEqual(active.permanent);
+		await press(esc);
+		expect(frame()).toContain("Atlas");
+		expect(frame()).not.toContain("v1:");
+	},
+);
+test("temporary preset masks same-scope assignments and only disabling the preset reveals them", async () => {
+	const data = {
+		...active,
+		permanent: null,
+		presets: { p: { ...original, name: "Engineering reviews" } },
+	};
+	const { press, size, read, frame } = await setup(
+		"en",
+		JSON.stringify(data),
+		{},
+		2,
+	);
+	await press(...library, down, down, down, down, enter, enter, esc);
+	const summary = await press(
+		enter,
+		"p",
+		down,
+		enter,
+		"m",
+		end,
+		enter,
+		"t",
+		home,
+		down,
+		down,
+		enter,
+		"s",
+		enter,
+	);
+	expect(summary).toContain("Disable temporary preset");
+	expect(summary).toContain("demo/plain");
+	size.w = 38;
+	size.h = 16;
+	const narrow = frame();
+	if (narrow.includes("Enter Save")) {
+		expect(narrow).toContain("Engineering reviews");
+		expect(narrow).toContain("demo/plain");
+		expect(narrow).toContain("off");
+	} else expect(narrow).toContain("Enlarge");
+	expect(read()).toEqual(data);
+});
+test("temporary preset role exceptions remain visible when group Thinking changes", async () => {
+	const data = {
+		...active,
+		permanent: null,
+		presets: { p: { ...original, roles: { architect: { thinking: "high" } } } },
+	};
+	const { press, size } = await setup("en", JSON.stringify(data), {}, 2);
+	size.w = 104;
+	size.h = 36;
+	await press(...library, down, down, down, down, enter, enter);
+	const summary = await press(
+		down,
+		enter,
+		enter,
+		down,
+		enter,
+		home,
+		enter,
+		...apply,
+		home,
+	);
+	expect(summary).toContain("architect: Thinking");
+});
+
+test("temporary selection is identified in edit and masked permanent activation receipt", async () => {
+	const { press, read } = await setup(
+		"en",
+		JSON.stringify({ ...active, permanent: null }),
+		{},
+		2,
+	);
+	const receipt = await press(...library, down, down, down, down, enter, enter);
+	expect(receipt).toContain("This session only");
+	expect(read().permanent).toBeNull();
+	const edit = await press(down, enter);
+	expect(edit).toContain("Active in: This session only");
+	const summary = await press(esc, down, down, enter);
+	expect(summary).toContain("Disable temporary preset");
+	expect(await press(enter)).toContain("My settings");
+});
+test("ordinary session confirmation in v2 shows the effective preset Thinking", async () => {
+	const { press } = await setup("en", JSON.stringify(active), {}, 2);
+	const frame = await press(enter, "m", end, enter, "s", enter);
+	expect(frame).toContain("Next launch");
+	expect(frame).toContain("high");
+});
+
 const compact = (s: string) => s.replace(/[│\s]/gu, "");
 
 test.each(["ru", "en"] as const)(

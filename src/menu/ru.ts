@@ -1,5 +1,16 @@
 import type en from "./en.js";
 export default {
+	resetEffect: "Снять назначения, набор и паузу",
+	activate: "Включить",
+	activateHere: "Включить только в этой сессии",
+	disablePersonal: "Отключить постоянный набор",
+	disableHere: "Отключить временный набор",
+	pausePresets: "Без постоянных пресетов в этой сессии",
+	resumePresets: "Снова использовать постоянные пресеты",
+	resetSession: "Отменить все настройки этой сессии",
+	ordinaryResult: "Обычные назначения",
+	applyPreset: "Подтвердить",
+	scopeEffect: "Во всех ваших сессиях проекта без перекрытия",
 	independentCopy:
 		"Копия сохранится отдельно и не включится автоматически. Оригинал не изменится.",
 	presets: "Пресеты",

@@ -406,6 +406,7 @@ export function bindMenu(operations: Operations) {
 		signal?: AbortSignal,
 	) => {
 		const { role: _, ...request } = { role: null, ...input };
+		const v2 = input?.protocolVersion === 2;
 		let session: EditorSession | undefined,
 			disposed = false,
 			mounted = false;
@@ -579,7 +580,7 @@ export function bindMenu(operations: Operations) {
 						key,
 						value,
 						mark,
-						source,
+						source: f.preset && v2 ? `${t.preset} · ${source}` : source,
 						label: `${key === "model" ? t.model : "Thinking"}: ${value}`,
 					};
 				}
@@ -691,27 +692,45 @@ export function bindMenu(operations: Operations) {
 			const fieldName = (field: Field) =>
 				field === "model" ? t.model : "Thinking";
 			function ordinaryNotice(card: Editor) {
-				return card.activePreset
-					? [t.presetProtocol, permanent(card.activePreset), t.ordinary]
-					: [];
+				return v2 && card.activePreset
+					? [permanent(card.activePreset)]
+					: card.activePreset
+						? [
+								...(v2 ? [] : [t.presetProtocol]),
+								permanent(card.activePreset),
+								t.ordinary,
+							]
+						: [];
 			}
 			function permanent(preset: NonNullable<Editor["activePreset"]>) {
-				return `${t.permanent} ${presetLabel(t, preset)}`;
+				return `${preset.scope === "session" ? t.temporary : t.permanent} ${presetLabel(t, preset)}`;
 			}
 			const display = (value?: string) =>
 				value === "pi" ? t.follow : (value ?? t.resetField);
 			function sessionMasks(card: Editor) {
-				if (card.scope === "session") return [];
+				if (
+					card.scope === "session" &&
+					(!v2 || card.activePreset?.scope !== "session")
+				)
+					return [];
 				const messages = new Set<string>();
 				for (const row of [card, ...card.members]) {
 					for (const key of fields) {
 						const source = row.proposed[key];
 						if (
-							source.scope !== "session" ||
-							(card.assignment[key] === card.before[key] &&
-								row.assignment[key] === row.before[key])
+							card.assignment[key] === card.before[key] &&
+							row.assignment[key] === row.before[key]
 						)
 							continue;
+						if (v2 && source.preset && card.activePreset) {
+							messages.add(
+								card.activePreset.scope === "session"
+									? t.disableHere
+									: t.disablePersonal,
+							);
+							continue;
+						}
+						if (source.scope !== "session") continue;
 						const owner = source.source.startsWith("group")
 							? `${t.group}: ${card.group}`
 							: `${t.card}: ${"role" in row ? row.role : card.name}`;
@@ -1610,14 +1629,19 @@ export function bindMenu(operations: Operations) {
 						const k = f.key;
 						return (
 							card.assignment[k] !== card.before[k] &&
-							((card.scope !== "session" &&
-								card.proposed[k].scope === "session") ||
+							((v2 && card.proposed[k].preset !== null) ||
+								(card.scope !== "session" &&
+									card.proposed[k].scope === "session") ||
 								(shared && card.proposed[k].scope === "personal"))
 						);
 					});
 					const effects = [
 						...sessionMasks(card),
-						...(masked.some((f) => card.proposed[f.key].scope === "personal")
+						...(masked.some(
+							(f) =>
+								card.proposed[f.key].scope === "personal" &&
+								!card.proposed[f.key].preset,
+						)
 							? [t.override]
 							: []),
 						...(card.importsProject ? [t.importsProject] : []),
@@ -1630,14 +1654,17 @@ export function bindMenu(operations: Operations) {
 							: shared
 								? [scope, ...address, ...(session?.git ? [t.publish] : [])]
 								: [`${scope} · ${t.allSessions}`];
-					const heading = exactRows(name);
+					const heading = exactRows(
+						name,
+						...(v2 && card.activePreset ? [permanent(card.activePreset)] : []),
+					);
 					if (!heading) return enlarge();
 					const header = [
 						...lines(...info),
 						...heading,
 						...lines(...consequences, ...effects),
 					];
-					if (card.activePreset) {
+					if (!v2 && card.activePreset) {
 						const members = card.members.flatMap((m) =>
 							fields
 								.filter((k) => m.assignment[k] !== m.before[k])
@@ -1766,6 +1793,7 @@ export function bindMenu(operations: Operations) {
 					if (full.length < h) return review(full, sections);
 					const compactHeading = exactRows(
 						`${card.name}${count ? ` · ${wide ? "" : t.launchImpact + " "}${count}` : ""}`,
+						...(v2 && card.activePreset ? [permanent(card.activePreset)] : []),
 					);
 					const compactMembers = exactRows(...roster.map((m) => m.compact));
 					if (!compactHeading || !compactMembers) return enlarge();
@@ -1773,6 +1801,7 @@ export function bindMenu(operations: Operations) {
 					const extras = changes
 						.filter(
 							(c) =>
+								(v2 && card.activePreset) ||
 								c.value.startsWith(t.resetField) ||
 								c.value === t.follow ||
 								masked.length,
@@ -1816,6 +1845,7 @@ export function bindMenu(operations: Operations) {
 						command,
 					];
 					if (brief.length < h) return review(brief, sections);
+					if (v2 && card.activePreset) return enlarge();
 					const short = [
 						...core,
 						pair(ellipsize(name, w - measure(count) - 1), count, w),
@@ -1837,7 +1867,7 @@ export function bindMenu(operations: Operations) {
 							scopeName(card.scope),
 							...lines(title),
 						];
-					if (card.activePreset) {
+					if (!v2 && card.activePreset) {
 						const rows = exactRows(
 							title,
 							scopeName(card.scope),
@@ -1970,7 +2000,11 @@ export function bindMenu(operations: Operations) {
 					const issue = prohibited();
 					const title = model ? t.chooseModelTitle : "Thinking";
 					const receipt = [
-						...(card.activePreset ? [t.presetProtocol, t.ordinary] : []),
+						...(card.activePreset
+							? v2
+								? [permanent(card.activePreset)]
+								: [t.presetProtocol, t.ordinary]
+							: []),
 						...(parent ? lines(...info) : []),
 					];
 					const head = [
@@ -2047,7 +2081,7 @@ export function bindMenu(operations: Operations) {
 							(v === "pi" || v === "off") &&
 							choice === i &&
 							forecast &&
-							!card.activePreset &&
+							(v2 || !card.activePreset) &&
 							forecast.proposed[field].scope !== card.scope
 						) {
 							const f = fieldLabels(forecast.proposed, card.group)[
@@ -2073,7 +2107,7 @@ export function bindMenu(operations: Operations) {
 							body.push(...result.map((text) => `  ${text}`));
 							focusEnd ??= body.length;
 						}
-						if (v === undefined && inherited && !card.activePreset) {
+						if (v === undefined && inherited && (v2 || !card.activePreset)) {
 							const f = fieldLabels(inherited, card.group)[model ? 0 : 1];
 							body.push(...lines(`  ${f.label} · ${f.source}`));
 						}
@@ -2262,7 +2296,7 @@ export function bindMenu(operations: Operations) {
 					if (retryRefresh) {
 						add("m", t.model);
 						add("t", "Thinking");
-					} else if (card.activePreset) {
+					} else if (!v2 && card.activePreset) {
 						for (const k of fields)
 							add(
 								k === "model" ? "m" : "t",
@@ -2352,7 +2386,7 @@ export function bindMenu(operations: Operations) {
 								wrapNotice(message, w),
 							),
 						);
-					if (card.changed && !card.activePreset)
+					if (card.changed && (v2 || !card.activePreset))
 						body.push(
 							...lines(
 								card.members.length
@@ -2362,7 +2396,7 @@ export function bindMenu(operations: Operations) {
 						);
 					card.members.forEach((m, i) => {
 						if (retryRefresh) add(i, m.role);
-						else if (card.activePreset) {
+						else if (!v2 && card.activePreset) {
 							add(i, m.role);
 							body.push(
 								...lines(...memberData(card, m).overrides.map((x) => x.value)),
@@ -2613,7 +2647,7 @@ export function bindMenu(operations: Operations) {
 					if (response.kind === "preview")
 						return detailsView(response.current, response.role, group);
 					const active = rows[cursor];
-					if (!active && activePreset)
+					if (!v2 && !active && activePreset)
 						messages.unshift(["notice", t.presetProtocol]);
 					const issues: Message[] = [];
 					for (const role of response.conflicts)
@@ -2822,13 +2856,14 @@ export function bindMenu(operations: Operations) {
 								))
 									overflow.push(row);
 						}
-						const notices = activePreset
-							? wide
-								? []
-								: [t.presetProtocol]
-							: d
-								? warning(d, false)
-								: [];
+						const notices =
+							activePreset && !v2
+								? wide
+									? []
+									: [t.presetProtocol]
+								: d
+									? warning(d, false)
+									: [];
 						let messages = lines(...notices);
 						if (messages.length > capacity - 3) {
 							more("notice", messages);
@@ -3151,7 +3186,12 @@ export function bindMenu(operations: Operations) {
 					);
 					if (wide) {
 						head.push(
-							line([part(activePreset ? t.presetProtocol : t.subtitle, "sub")]),
+							line([
+								part(
+									activePreset && !v2 ? t.presetProtocol : t.subtitle,
+									"sub",
+								),
+							]),
 						);
 						head.push(line([part(heading, "sub")]));
 					}

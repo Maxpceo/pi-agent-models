@@ -1,4 +1,15 @@
 export default {
+	resetEffect: "Clear assignments, preset and pause",
+	activate: "Activate",
+	activateHere: "Activate for this session only",
+	disablePersonal: "Disable permanent preset",
+	disableHere: "Disable temporary preset",
+	pausePresets: "Pause permanent presets in this session",
+	resumePresets: "Resume permanent presets",
+	resetSession: "Reset all settings for this session",
+	ordinaryResult: "Ordinary assignments",
+	applyPreset: "Confirm",
+	scopeEffect: "All your project sessions without overrides",
 	independentCopy:
 		"The copy is independent and starts inactive. The original stays unchanged.",
 	presets: "Presets",

@@ -7,9 +7,11 @@ import {
 	capturePreset,
 	changedAssignments,
 	differences,
+	effectivePreset,
 	type Field,
 	type Layer,
 	modelRestriction,
+	type PresetChoice as Permanent,
 	type PresetSelection,
 	type PresetSource,
 	presetSelection,
@@ -32,7 +34,7 @@ export type Context = {
 	role: string;
 };
 export type Input = Context & {
-	protocolVersion: 1;
+	protocolVersion: 1 | 2;
 	catalog: Record<string, string | null>;
 	assignments: Assignments;
 };
@@ -66,23 +68,50 @@ type Proof = Access & {
 	thinking: string | null;
 };
 export type Facts = (actions: Actions, target: Target) => Promise<Proof | null>;
-export type Fields = Record<Field, Selection>;
-type Version = { protocolVersion: 1; packageVersion: string };
+export type Fields = Record<Field, PresetSelection>;
+type Version = { protocolVersion: 1 | 2; packageVersion: string };
 type Denied = Version &
-	Fields & { kind: "denied"; role: string | null; reason: string; fix: string };
+	Fields & {
+		activePreset?: PublicPreset;
+		kind: "denied";
+		role: string | null;
+		reason: string;
+		fix: string;
+	};
 type Allowed = Version & {
 	kind: "allowed";
 	role: string;
 	actions: Actions;
-} & Record<Field, Selection & { value: string }>;
+} & Record<Field, PresetSelection & { value: string }> & {
+		activePreset?: PublicPreset;
+	};
 export type Launch = Allowed | Denied;
-export type Description = Fields & { reason?: string; fix?: string };
+export type Description = Fields & {
+	activePreset?: PublicPreset;
+	reason?: string;
+	fix?: string;
+};
 export type Preview = Version & {
 	kind: "preview";
 	role: string;
 	current: Description;
 	proposed: Description | null;
 };
+// Public discriminants describe the two wire formats, not internal editor projections.
+type WireFields<V extends 1 | 2> = V extends 1
+	? Record<Field, Selection>
+	: { activePreset: PublicPreset };
+export type LaunchResponse<V extends 1 | 2 = 1 | 2> = V extends 1 | 2
+	? Launch & { protocolVersion: V } & WireFields<V>
+	: never;
+export type PreviewResponse<V extends 1 | 2 = 1 | 2> = V extends 1 | 2
+	? Preview & {
+			protocolVersion: V;
+			current: Description & WireFields<V>;
+			proposed: (Description & WireFields<V>) | null;
+		}
+	: never;
+
 export type ProjectRequest = {
 	cwd: string;
 	projectRoot?: string;
@@ -118,7 +147,9 @@ type FileNotice = {
 type FileScope = "personal" | "project";
 export type EditScope = FileScope | "session";
 
-type SessionRevision = { readonly layer: Layer; readonly revision: number };
+type Switches = { temporary: Permanent; pause: boolean };
+const defaults: Switches = { temporary: null, pause: false };
+type SessionRevision = Readonly<Switches & { layer: Layer; revision: number }>;
 // One instance per live Pi generation. Neither a request label nor a chat ID grants access.
 export function createLiveSession() {
 	const lifetime = new AbortController();
@@ -128,7 +159,12 @@ export function createLiveSession() {
 	return {
 		signal: lifetime.signal,
 		read: (project: Project) => confirmed.get(key(project)),
-		replace(project: Project, revision: number, draft: Layer) {
+		replace(
+			project: Project,
+			revision: number,
+			draft: Layer,
+			switches: Switches = confirmed.get(key(project)) ?? defaults,
+		) {
 			if (
 				lifetime.signal.aborted ||
 				(confirmed.get(key(project))?.revision ?? 0) !== revision
@@ -141,7 +177,12 @@ export function createLiveSession() {
 			}
 			confirmed.set(
 				key(project),
-				Object.freeze({ layer: Object.freeze(layer), revision: revision + 1 }),
+				Object.freeze({
+					layer: Object.freeze(layer),
+					revision: revision + 1,
+					temporary: Object.freeze(structuredClone(switches.temporary)),
+					pause: switches.pause,
+				}),
 			);
 			return true;
 		},
@@ -165,10 +206,6 @@ type SaveResult = SaveStatus | Editor | Denied;
 type LayerError = "changed" | "invalidJson" | "unreadable" | "version" | "type";
 type PersonalError = (typeof personalErrors)[LayerError];
 export type Preset = Required<Layer> & { name: string };
-type Permanent =
-	| null
-	| { kind: "named"; id: string }
-	| { kind: "forceAllModel"; model: string; thinking?: string };
 export type LibraryDocument = Required<Layer> & {
 	version: 2;
 	presets: Record<string, Preset>;
@@ -288,12 +325,49 @@ export type PresetStart =
 	| { kind: "copy" | "edit" | "rename"; id: string };
 type ActivePreset =
 	| null
-	| (NonNullable<Permanent> & { scope: "personal" } & (
+	| (NonNullable<Permanent> & { scope: "personal" | "session" } & (
 				| { kind: "named"; name: string }
 				| { kind: "forceAllModel" }
 			));
+type PublicPreset =
+	| Exclude<ActivePreset, { kind: "forceAllModel" }>
+	| { kind: "forceAllModel"; scope: "personal" | "session" };
+function contextFor(snapshot: Snapshot) {
+	if (snapshot.protocolVersion === 1) return {};
+	const { activePreset } = libraryState(snapshot);
+	return {
+		activePreset:
+			activePreset?.kind === "forceAllModel"
+				? { kind: activePreset.kind, scope: activePreset.scope }
+				: activePreset,
+	};
+}
 type Issue = { reason: string; fix: string };
+export type ActivationChange =
+	| { scope: "personal" | "session"; id: string | null }
+	| { scope: "pause" | "resume" | "reset" };
+export type Activation = {
+	exceptions: Record<Field, number>;
+	kind: "activation";
+	change: ActivationChange;
+	activePreset: ActivePreset;
+	proposedPreset: ActivePreset;
+	rows: {
+		role: string;
+		group: string | null;
+		current: Description;
+		proposed: Description;
+		changes: Field[];
+	}[];
+	impact: PresetEditor["impact"];
+	canSave: boolean;
+	save: () => Promise<SaveStatus | Denied>;
+};
 export type PresetLibrary = {
+	permanent: Permanent;
+	temporary: Permanent;
+	pause: boolean;
+	plan: (change: ActivationChange) => Promise<Activation | Denied>;
 	kind: "library";
 	destination: string;
 	presets: { id: string; name: string }[];
@@ -431,7 +505,7 @@ function knownFields(data: unknown): Fields {
 function valid<M extends Mode>(o: unknown, mode: M): o is Request<M> {
 	if (
 		!record(o) ||
-		o.protocolVersion !== 1 ||
+		(o.protocolVersion !== 1 && o.protocolVersion !== 2) ||
 		!only(o, [
 			"project",
 			"discovery",
@@ -473,6 +547,8 @@ function valid<M extends Mode>(o: unknown, mode: M): o is Request<M> {
 	return text(o.project) && !custom && "catalog" in o;
 }
 type Snapshot = ReturnType<typeof buildCatalog> & {
+	protocolVersion: 1 | 2;
+	switches: Switches;
 	personal: PersonalDocument | null;
 	location: Project | null;
 	previous: Record<FileScope, string | null>;
@@ -639,29 +715,57 @@ function validLayer(data: unknown): data is Layer {
 	return true;
 }
 type Overlay = { kind: "overlay"; value: string | undefined };
+// A duplicate (including an escaped spelling) must not disappear during parsing.
+export function parseMessage(raw: string): unknown {
+	let members = 0;
+	const value: unknown = JSON.parse(raw, (_, v: unknown) => {
+		if (record(v)) members += Object.keys(v).length;
+		return v;
+	});
+	const tokens = raw.match(/"(?:[^"\\]|\\.)*"|:/gu);
+	if ((tokens?.filter((token) => token === ":").length ?? 0) !== members)
+		throw Error("Duplicate JSON member");
+	return value;
+}
 function readOverlay(
 	raw: string,
 	project: string,
 	role: string,
 	group: string | null,
-): Layer | null {
+	protocol: 1 | 2,
+): (Switches & { layer: Layer }) | null {
 	let data: unknown;
 	try {
-		data = JSON.parse(raw);
+		data = parseMessage(raw);
 	} catch {
 		return null;
 	}
 	if (
 		!record(data) ||
-		!only(data, ["protocolVersion", "project", "assignments"]) ||
-		data.protocolVersion !== 1 ||
+		!only(data, [
+			"protocolVersion",
+			"project",
+			"assignments",
+			...(protocol === 2 ? ["temporary", "pause"] : []),
+		]) ||
+		data.protocolVersion !== protocol ||
 		data.project !== project ||
 		!/^[a-f0-9]{64}$/.test(project) ||
 		!validLayer(data.assignments)
 	)
 		return null;
 	const layer = data.assignments;
-	if (!Object.keys(layer).length) return null;
+	const switches =
+		protocol === 1
+			? defaults
+			: validPermanent(data.temporary) && typeof data.pause === "boolean"
+				? { temporary: data.temporary, pause: data.pause }
+				: null;
+	if (
+		!switches ||
+		(!Object.keys(layer).length && !switches.temporary && !switches.pause)
+	)
+		return null;
 	for (const kind of ["roles", "groups"] as const) {
 		const map = layer[kind];
 		if (!map) continue;
@@ -674,13 +778,15 @@ function readOverlay(
 		)
 			return null;
 	}
-	return layer;
+	return { layer, ...switches };
 }
 function packOverlay(
 	project: string,
 	layer: Layer,
 	role: string,
 	group: string | null,
+	protocolVersion: 1 | 2,
+	switches: Switches,
 ): Overlay {
 	const assignments: Layer = {};
 	const agent = layer.roles?.[role];
@@ -692,9 +798,17 @@ function packOverlay(
 	}
 	return {
 		kind: "overlay",
-		value: Object.keys(assignments).length
-			? JSON.stringify({ protocolVersion: 1, project, assignments })
-			: undefined,
+		value:
+			Object.keys(assignments).length || switches.temporary || switches.pause
+				? JSON.stringify({
+						protocolVersion,
+						project,
+						assignments,
+						...(protocolVersion === 2
+							? { temporary: switches.temporary, pause: switches.pause }
+							: {}),
+					})
+				: undefined,
 	};
 }
 function validMaps(
@@ -734,7 +848,7 @@ function validPresets(value: unknown): value is Record<string, Preset> {
 }
 function validPermanent(
 	value: unknown,
-	presets: Record<string, Preset>,
+	presets?: Record<string, Preset>,
 ): value is Permanent {
 	if (value === null) return true;
 	if (!record(value)) return false;
@@ -742,7 +856,7 @@ function validPermanent(
 		return (
 			only(value, ["kind", "id"]) &&
 			text(value.id) &&
-			Object.hasOwn(presets, value.id)
+			(!presets || Object.hasOwn(presets, value.id))
 		);
 	return (
 		value.kind === "forceAllModel" &&
@@ -850,19 +964,27 @@ function diagnostic(issue: keyof typeof errors | FileNotice) {
 	const [reason, fix] = errors[typeof issue === "string" ? issue : issue.code];
 	return { reason, fix: typeof issue === "string" ? fix : fix + issue.address };
 }
-function libraryState(personal: PersonalDocument | null) {
+function libraryState({
+	personal,
+	switches: { temporary, pause },
+}: Pick<Snapshot, "personal" | "switches">) {
 	const presets = personal?.version === 2 ? personal.presets : {};
-	const permanent = personal?.version === 2 ? personal.permanent : null;
+	const { scope, choice: permanent } = effectivePreset(
+		presets,
+		personal?.version === 2 ? personal.permanent : null,
+		temporary,
+		pause,
+	);
 	let activePreset: ActivePreset = null;
 	let source: PresetSource | null = null;
 	if (permanent?.kind === "named") {
 		const layer = presets[permanent.id];
 		if (!layer) throw Error("Missing validated preset");
-		activePreset = { ...permanent, scope: "personal", name: layer.name };
-		source = { kind: "named", layer };
+		activePreset = { ...permanent, scope, name: layer.name };
+		source = { kind: "named", layer, scope };
 	} else if (permanent) {
-		activePreset = { ...permanent, scope: "personal" };
-		source = permanent;
+		activePreset = { ...permanent, scope };
+		source = { ...permanent, scope };
 	}
 	return { presets, source, activePreset };
 }
@@ -1137,12 +1259,19 @@ export function createOperations(
 		} catch {
 			data = null;
 		}
+		const v2 = record(data) && data.protocolVersion === 2;
 		const deny = (code: keyof typeof errors): Denied => ({
 			...version,
-			...(connected || live ? select({}, null, null) : knownFields(data)),
+			...(v2 ? { protocolVersion: 2, activePreset: null } : {}),
+			...(v2 || connected || live ? select({}, null, null) : knownFields(data)),
 			kind: "denied",
 			role: record(data) && text(data.role) ? data.role : null,
 			...diagnostic(code),
+			...(v2 && code === "invalid"
+				? {
+						fix: "Provide one catalog role and protocol v2 input. Use drafts only for preview.",
+					}
+				: {}),
 		});
 		if (!valid(data, mode)) return deny("invalid");
 		if (connected && !("discovery" in data)) return deny("project");
@@ -1216,23 +1345,26 @@ export function createOperations(
 		const temporary = location && memory?.read(location);
 		// Standalone protocol calls still accept the caller's explicit assignments.
 		if (live || temporary) assignments.session = temporary?.layer ?? {};
+		let switches: Switches = temporary ?? defaults;
 		if (transport && role) {
 			const layer =
 				transport.overlay === undefined
-					? {}
+					? { layer: {}, ...defaults }
 					: readOverlay(
 							transport.overlay,
 							project,
 							role,
 							membership.members.get(role) ?? null,
+							data.protocolVersion,
 						);
 			if (!layer)
 				return {
 					...deny("invalid"),
 					reason: "Invalid session overlay",
-					fix: "Refresh the session assignments for this project and role using protocol v1.",
+					fix: `Refresh the session assignments for this project and role using protocol v${data.protocolVersion}.`,
 				};
-			assignments.session = layer;
+			assignments.session = layer.layer;
+			switches = layer;
 		}
 		const previous: Snapshot["previous"] = { personal: null, project: null };
 		let personal: PersonalDocument | null = null;
@@ -1282,7 +1414,15 @@ export function createOperations(
 				delete assignments.project;
 			}
 		}
-		if (mode === "launch" && personal?.version === 2 && personal.permanent)
+		if (switches.temporary?.kind === "named" && personal?.version !== 2)
+			return deny(personalError ?? "personalType");
+		if (
+			data.protocolVersion === 1 &&
+			mode !== "list" &&
+			(switches.temporary ||
+				switches.pause ||
+				(mode === "launch" && personal?.version === 2 && personal.permanent))
+		)
 			return {
 				...version,
 				kind: "denied",
@@ -1296,6 +1436,8 @@ export function createOperations(
 				personal,
 				personalError,
 				previous,
+				switches,
+				protocolVersion: data.protocolVersion,
 				sessionRevision: temporary?.revision ?? 0,
 				...(fileNotice ? { fileNotice } : {}),
 				verification:
@@ -1399,9 +1541,14 @@ export function createOperations(
 		options: Assignments,
 		group: string | null,
 	): Promise<Description> {
-		const result = await check(snapshot, role, select(options, role, group));
-		if ("reason" in result) return result;
-		return { model: result.model, thinking: result.thinking };
+		const { source } = libraryState(snapshot);
+		const description = await describeEditor(
+			snapshot,
+			role,
+			presetSelection(options, source, role, group),
+			!!source,
+		);
+		return { ...description, ...contextFor(snapshot) };
 	}
 	function list(raw: unknown, owner?: Ownership) {
 		return prepare(
@@ -1409,9 +1556,15 @@ export function createOperations(
 			"list",
 			async (snapshot): Promise<List> => {
 				const { assignments, malformed, conflicts, members } = snapshot;
-				const { activePreset } = libraryState(snapshot.personal);
+				const { activePreset } = libraryState(snapshot);
 				async function listEntry(role: string | null, group: string | null) {
-					if (activePreset) return presetRefusal();
+					if (
+						snapshot.protocolVersion === 1 &&
+						(activePreset ||
+							snapshot.switches.pause ||
+							snapshot.switches.temporary)
+					)
+						return presetRefusal();
 					const entry = await describe(snapshot, role, assignments, group);
 					// A field error may precede project verification in the launch
 					// diagnostic. In the list an unscoped field needs the read failure.
@@ -1442,7 +1595,8 @@ export function createOperations(
 					(a, b) => Number(a.name === null) - Number(b.name === null),
 				);
 				return {
-					...version,
+					packageVersion,
+					protocolVersion: snapshot.protocolVersion,
 					kind: "list",
 					...(activePreset ? { activePreset } : {}),
 					...(snapshot.fileNotice ? { fileNotice: snapshot.fileNotice } : {}),
@@ -1465,18 +1619,20 @@ export function createOperations(
 			async (snapshot, input): Promise<Selected> => {
 				const { role } = input;
 				const group = snapshot.members.get(role) ?? null;
-				const { activePreset } = libraryState(snapshot.personal);
-				if (activePreset)
+				const { activePreset } = libraryState(snapshot);
+				if (activePreset && input.protocolVersion === 1)
 					return {
 						group,
 						activePreset,
 						response: { ...version, kind: "denied", role, ...presetRefusal() },
 					};
 				return {
+					...(activePreset ? { activePreset } : {}),
 					group,
 					...(snapshot.fileNotice ? { fileNotice: snapshot.fileNotice } : {}),
 					response: {
-						...version,
+						packageVersion,
+						protocolVersion: input.protocolVersion,
 						kind: "preview",
 						role,
 						current: await describe(
@@ -1675,8 +1831,9 @@ export function createOperations(
 				const base = snapshot.assignments[scope] ?? {};
 				const options = { ...snapshot.assignments, [scope]: draft };
 				const levels: string[] = [];
-				const { activePreset, source } = libraryState(snapshot.personal);
-				const permanent = scope === "session" ? source : null;
+				const { activePreset, source } = libraryState(snapshot);
+				const permanent =
+					scope === "session" || snapshot.protocolVersion === 2 ? source : null;
 				async function projection(id: string | null, supported?: string[]) {
 					const resolve = (assignments: Assignments, levels?: string[]) =>
 						describeEditor(
@@ -1836,11 +1993,35 @@ export function createOperations(
 						fix: `${errors[snapshot.personalError][1]} ${destination}`,
 					};
 				if (!snapshot.location) return refuse("project");
-				const { presets, activePreset } = libraryState(snapshot.personal);
+				const { presets, activePreset } = libraryState(snapshot);
 				return {
 					kind: "library",
 					destination,
 					activePreset,
+					permanent: structuredClone(
+						snapshot.personal?.version === 2
+							? snapshot.personal.permanent
+							: null,
+					),
+					temporary: structuredClone(snapshot.switches.temporary),
+					pause: snapshot.switches.pause,
+					plan(change) {
+						const seed = structuredClone(change);
+						return prepare(
+							input,
+							"list",
+							async (fresh) => {
+								if (fresh.personalError) return refuse(fresh.personalError);
+								if (
+									fresh.previous.personal !== snapshot.previous.personal ||
+									fresh.sessionRevision !== snapshot.sessionRevision
+								)
+									return refuse("changed");
+								return plan(fresh, seed);
+							},
+							owner,
+						);
+					},
 					presets: Object.entries(presets).map(([id, preset]) => ({
 						id,
 						name: preset.name,
@@ -1860,6 +2041,170 @@ export function createOperations(
 			owner,
 		);
 
+		async function plan(
+			initial: Snapshot,
+			change: ActivationChange,
+		): Promise<Activation | Denied> {
+			const { presets, activePreset } = libraryState(initial);
+			const { scope } = change;
+			const chosen =
+				"id" in change && change.id !== null
+					? { kind: "named" as const, id: change.id }
+					: null;
+			if (chosen && !Object.hasOwn(presets, chosen.id))
+				return refuse("changed");
+			const previous = initial.previous.personal;
+			const confirm = fileRevision(store, owner, "personal", previous);
+			const revision = initial.sessionRevision;
+			const valid = () =>
+				owner.active() &&
+				(memory?.read(owner.project)?.revision ?? 0) === revision;
+			async function forecast(current: Snapshot) {
+				const switches: Switches = {
+					temporary:
+						scope === "reset"
+							? null
+							: scope === "session"
+								? chosen
+								: current.switches.temporary,
+					pause:
+						scope === "pause" ||
+						(scope !== "reset" && scope !== "resume" && current.switches.pause),
+				};
+				const layer =
+					scope === "reset" ? {} : (current.assignments.session ?? {});
+				const personal = current.personal;
+				const next: LibraryDocument = {
+					version: 2,
+					roles: personal?.roles ?? {},
+					groups: personal?.groups ?? {},
+					presets,
+					permanent: chosen,
+				};
+				const proposed = {
+					...current,
+					switches,
+					personal: scope === "personal" ? next : personal,
+					assignments: { ...current.assignments, session: layer },
+				};
+				const { activePreset: proposedPreset } = libraryState(proposed);
+				const rows = await Promise.all(
+					Array.from(current.members, async ([role, group]) => {
+						const before = await describe(
+							current,
+							role,
+							current.assignments,
+							group,
+						);
+						const after = await describe(
+							proposed,
+							role,
+							proposed.assignments,
+							group,
+						);
+						const changes = (["model", "thinking"] as const).filter(
+							(key) => before[key].value !== after[key].value,
+						);
+						return { role, group, current: before, proposed: after, changes };
+					}),
+				);
+				const exceptions = (key: Field) =>
+					rows.filter(
+						(r) =>
+							r.proposed[key].scope === "session" &&
+							!r.proposed[key].preset &&
+							proposedPreset?.scope === "personal",
+					).length;
+				const canSave = rows.every(
+					(r) => !r.changes.length || !r.proposed.reason,
+				);
+				const impact = {
+					total: rows.length,
+					changed: rows.filter((r) => r.changes.length).length,
+					model: rows.filter((r) => r.changes.includes("model")).length,
+					thinking: rows.filter((r) => r.changes.includes("thinking")).length,
+				};
+				return {
+					next,
+					layer,
+					exceptions: {
+						model: exceptions("model"),
+						thinking: exceptions("thinking"),
+					},
+					switches,
+					canSave,
+					impact,
+					rows,
+					proposedPreset,
+					stamp: JSON.stringify([
+						rows,
+						[...current.conflicts],
+						proposedPreset,
+						current.previous.project,
+					]),
+				};
+			}
+			const reviewed = await forecast(initial);
+			let busy = false;
+			return {
+				kind: "activation",
+				...structuredClone({
+					change,
+					activePreset,
+					proposedPreset: reviewed.proposedPreset,
+					rows: reviewed.rows,
+					exceptions: reviewed.exceptions,
+					impact: reviewed.impact,
+					canSave: reviewed.canSave,
+				}),
+				async save() {
+					if (busy || !valid() || !reviewed.canSave) return "changed";
+					busy = true;
+					try {
+						const commit = (install?: Install) =>
+							prepare(
+								input,
+								"list",
+								async (fresh): Promise<SaveStatus> => {
+									if (
+										fresh.personalError ||
+										fresh.previous.personal !== previous
+									)
+										return "changed";
+									const checked = await forecast(fresh);
+									if (
+										!valid() ||
+										reviewed.stamp !== checked.stamp ||
+										!checked.canSave
+									)
+										return "changed";
+									if (install) return install(checked.next, valid);
+									const latest = await store.read(destination);
+									if (
+										!valid() ||
+										(latest && "error" in latest) ||
+										(latest?.raw ?? null) !== previous
+									)
+										return "changed";
+									return memory?.replace(
+										owner.project,
+										revision,
+										checked.layer,
+										checked.switches,
+									)
+										? "saved"
+										: "changed";
+								},
+								owner,
+							);
+						return await (scope === "personal" ? confirm(commit) : commit());
+					} finally {
+						busy = false;
+					}
+				},
+			};
+		}
+
 		async function initialize(
 			initial: Snapshot,
 			start: PresetStart,
@@ -1868,7 +2213,7 @@ export function createOperations(
 			if (initial.personalError) return refuse(initial.personalError);
 			if (!initial.location) return refuse("project");
 			if (initial.previous.personal !== previous) return refuse("changed");
-			const { presets, activePreset, source } = libraryState(initial.personal);
+			const { presets, activePreset, source } = libraryState(initial);
 			if ("id" in start && !Object.hasOwn(presets, start.id))
 				return refuse("changed");
 			const editing = start.kind === "edit" || start.kind === "rename";
@@ -1903,6 +2248,12 @@ export function createOperations(
 			function stale(fresh: Snapshot) {
 				if (fresh.personalError) return fresh.personalError;
 				if (fresh.previous.personal !== previous) return "changed";
+				if (
+					fresh.switches.pause !== initial.switches.pause ||
+					JSON.stringify(fresh.switches.temporary) !==
+						JSON.stringify(initial.switches.temporary)
+				)
+					return "changed";
 				if (
 					!fresh.location ||
 					fresh.members.size !== initial.members.size ||
@@ -2102,10 +2453,16 @@ export function createOperations(
 			"launch",
 			async (snapshot, { role }): Promise<Launch> => {
 				const group = snapshot.members.get(role) ?? null;
+				const { source } = libraryState(snapshot);
+				const version = {
+					packageVersion,
+					protocolVersion: snapshot.protocolVersion,
+					...contextFor(snapshot),
+				};
 				const result = await check(
-					snapshot,
+					source ? { ...snapshot, fileNotice: undefined } : snapshot,
 					role,
-					select(snapshot.assignments, role, group),
+					presetSelection(snapshot.assignments, source, role, group),
 				);
 				if (memory?.signal.aborted)
 					return {
@@ -2194,17 +2551,22 @@ export function createOperations(
 			const target = await locate(raw, "launch", undefined, true);
 			if ("kind" in target) return target;
 			const {
-				data: { role },
+				data: { role, protocolVersion },
 				location,
 				membership,
 				deny,
 			} = target;
 			if (!live || live.signal.aborted || !location) return deny("project");
+			const switches = live.read(location) ?? defaults;
+			if (protocolVersion === 1 && (switches.temporary || switches.pause))
+				return deny("presetProtocol");
 			return packOverlay(
 				location.project,
 				live.read(location)?.layer ?? {},
 				role,
 				membership.members.get(role) ?? null,
+				protocolVersion,
+				switches,
 			);
 		},
 		list,

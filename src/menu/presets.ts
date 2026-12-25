@@ -1,4 +1,6 @@
 import {
+	type Activation,
+	type ActivationChange,
 	type EditorSession,
 	errors,
 	type ListInput,
@@ -63,6 +65,7 @@ type Picker = {
 	inherited: PresetRow;
 };
 type LibraryAction =
+	| { kind: "switch"; change: ActivationChange }
 	| { kind: "create" }
 	| { kind: "edit" | "more" | "copy" | "rename"; id: string };
 const { measure, ellipsize, pad, pair, wrap, wrapNotice } = listText;
@@ -136,11 +139,11 @@ function source(
 				: t.role
 			: "";
 	const scope =
-		f.scope === "personal" || (f.preset && preset)
+		f.scope === "personal" || (f.preset && preset?.scope === "personal")
 			? t.mine
 			: f.scope === "project"
 				? t.shared
-				: f.scope === "session"
+				: f.scope === "session" || (f.preset && preset?.scope === "session")
 					? t.temporary
 					: "";
 	const title =
@@ -179,13 +182,45 @@ function reported(t: Text, card: PresetEditor) {
 			}
 	return [...messages];
 }
-function actions(library: PresetLibrary, expanded?: string) {
+function switchLabel(t: Text, c: ActivationChange) {
+	switch (c.scope) {
+		case "personal":
+			return c.id === null ? t.disablePersonal : t.activate;
+		case "session":
+			return c.id === null ? t.disableHere : t.activateHere;
+		case "pause":
+			return t.pausePresets;
+		case "resume":
+			return t.resumePresets;
+		case "reset":
+			return t.resetSession;
+	}
+}
+function toggles(lib: PresetLibrary, id: string): ActivationChange[] {
+	return (["personal", "session"] as const).map((scope) => {
+		const chosen = scope === "personal" ? lib.permanent : lib.temporary;
+		return {
+			scope,
+			id: chosen?.kind === "named" && chosen.id === id ? null : id,
+		};
+	});
+}
+function controls(lib: PresetLibrary): ActivationChange[] {
+	return [{ scope: lib.pause ? "resume" : "pause" }, { scope: "reset" }];
+}
+function actions(library: PresetLibrary, v2: boolean, expanded?: string) {
 	const list: LibraryAction[] = [{ kind: "create" }];
 	for (const { id } of library.presets) {
 		list.push({ kind: "edit", id }, { kind: "more", id });
 		if (id === expanded)
 			list.push({ kind: "rename", id }, { kind: "copy", id });
+		if (v2)
+			for (const change of toggles(library, id))
+				list.push({ kind: "switch", change });
 	}
+	if (v2)
+		for (const change of controls(library))
+			list.push({ kind: "switch", change });
 	return list;
 }
 function options(d: Draft, item: Item, picker: Picker) {
@@ -217,6 +252,71 @@ export function presetMenu(
 	warning: (issue: Issue, full: boolean) => string[],
 	back: () => Promise<void>,
 ) {
+	const v2 = request.protocolVersion === 2;
+	let activation: Activation | undefined;
+	async function switchPreset(lib: PresetLibrary, change: ActivationChange) {
+		const result = await lib.plan(change);
+		if (result.kind === "denied") {
+			failure = result;
+			return;
+		}
+		activation = result;
+	}
+	function outcome(t: Text, plan: Activation, lib: PresetLibrary) {
+		const { change, proposedPreset } = plan;
+		const name =
+			"id" in change
+				? lib.presets.find((p) => p.id === change.id)?.name
+				: undefined;
+		const title = switchLabel(t, change) + (name ? " · " + safe(name) : "");
+		const effective = proposedPreset
+			? presetLabel(t, proposedPreset) +
+				" · " +
+				(proposedPreset.scope === "session" ? t.temporary : t.mine)
+			: t.ordinaryResult;
+		const hidden = change.scope === "personal" && change.id !== null;
+		const advice = [
+			...(hidden && proposedPreset?.scope === "session"
+				? [t.temporary + " → " + t.disableHere]
+				: []),
+			...(hidden && lib.pause
+				? [t.pausePresets + " → " + t.resumePresets]
+				: []),
+			...(change.scope === "reset" ? [t.resetEffect] : []),
+		];
+		return { title, effective, advice };
+	}
+	async function apply(plan: Activation) {
+		const previous = library;
+		const result = await plan.save();
+		activation = undefined;
+		await load();
+		if (result === "saved" && previous) {
+			receipt = (t) => {
+				const { title, effective, advice } = outcome(t, plan, previous);
+				return [
+					t.saved +
+						" · " +
+						title +
+						" · " +
+						(plan.change.scope === "personal" ? t.mine : t.temporary),
+					effective,
+					...advice,
+				];
+			};
+			return;
+		}
+		receipt = (t) =>
+			typeof result === "string"
+				? [
+						result === "conflict"
+							? t.collision
+							: result === "unstablePersonal"
+								? t.unstable
+								: t[result],
+					]
+				: readError(result);
+	}
 	let library: PresetLibrary | undefined, failure: Issue | undefined;
 	let cursor = 0,
 		expanded: string | undefined,
@@ -307,7 +407,7 @@ export function presetMenu(
 		if (result === "saved") {
 			receipt = (t) => [
 				`${t.saved} · ${t.mine}`,
-				`${safe(card.preset.name)} · ${active(card) ? `${t.active} ${t.mine}` : t.inactive}`,
+				`${safe(card.preset.name)} · ${active(card) ? `${t.active} ${card.proposedPreset?.scope === "session" ? t.temporary : t.mine}` : t.inactive}`,
 				...reported(t, card),
 			];
 			draft = undefined;
@@ -317,7 +417,7 @@ export function presetMenu(
 			if (library)
 				cursor = Math.max(
 					0,
-					actions(library).findIndex(
+					actions(library, v2).findIndex(
 						(a) => a.kind === "edit" && a.id === card.id,
 					),
 				);
@@ -518,6 +618,12 @@ export function presetMenu(
 		const away = page !== undefined;
 		page = undefined;
 		if (away && key === enter) return;
+		if (activation) {
+			if (key === esc) activation = undefined;
+			else if (key === enter && visible && activation.canSave)
+				return apply(activation);
+			return;
+		}
 		if (draft) return changeDraft(draft, key, visible);
 		const lib = library;
 		if (failure || !lib) {
@@ -543,7 +649,7 @@ export function presetMenu(
 			}
 			return;
 		}
-		const list = actions(lib, expanded);
+		const list = actions(lib, v2, expanded);
 		if (key === esc) {
 			if (!expanded) return back();
 			cursor = list.findIndex((a) => a.kind === "more" && a.id === expanded);
@@ -553,13 +659,14 @@ export function presetMenu(
 		cursor = move(key, cursor, list.length);
 		const selected = list[cursor];
 		if (key !== enter || !selected) return;
+		if (selected.kind === "switch") return switchPreset(lib, selected.change);
 		if (selected.kind === "create") {
 			start = 0;
 			return;
 		}
 		if (selected.kind === "more") {
 			expanded = expanded === selected.id ? undefined : selected.id;
-			cursor = actions(lib, expanded).findIndex(
+			cursor = actions(lib, v2, expanded).findIndex(
 				(a) =>
 					a.kind === (expanded ? "rename" : "more") && a.id === selected.id,
 			);
@@ -705,7 +812,8 @@ export function presetMenu(
 			let index = 1;
 			for (const { id, name } of lib.presets) {
 				const opened = id === expanded;
-				const selected = cursor >= index && cursor < index + (opened ? 4 : 2);
+				const selected =
+					cursor >= index && cursor < index + (opened ? 4 : 2) + (v2 ? 2 : 0);
 				const nameLabel = safe(name);
 				const top = body.length;
 				const label = ellipsize(nameLabel, w - 6);
@@ -732,8 +840,10 @@ export function presetMenu(
 					for (const s of wrap(nameLabel, w - 4)) cardLine("  " + s, "accent");
 				const state =
 					lib.activePreset?.kind === "named" && lib.activePreset.id === id
-						? `${t.active} ${t.mine}`
-						: t.inactive;
+						? `${t.active} ${lib.activePreset.scope === "session" ? t.temporary : t.mine}`
+						: v2 && lib.permanent?.kind === "named" && lib.permanent.id === id
+							? t.permanent + " " + t.mine
+							: t.inactive;
 				for (const s of wrapNotice(
 					`${t.personalPreset} · ${t.agentCount} ${total} · ${state} · ${t.presetAudience}`,
 					w - 4,
@@ -743,6 +853,7 @@ export function presetMenu(
 					t.edit,
 					opened ? t.actions : t.more,
 					...(opened ? [t.rename, t.copy] : []),
+					...(v2 ? toggles(lib, id).map((c) => switchLabel(t, c)) : []),
 				]) {
 					const on = index++ === cursor;
 					if (on) focus = body.length;
@@ -762,6 +873,9 @@ export function presetMenu(
 					}
 				}
 			}
+			if (v2)
+				for (const c of controls(lib))
+					action(switchLabel(t, c), index++ === cursor);
 		}
 		function startView(lib: PresetLibrary, choice: number) {
 			if (base !== undefined) {
@@ -926,7 +1040,7 @@ export function presetMenu(
 		function forecast(card: PresetEditor) {
 			body.push(divider);
 			write(t.savedLaunch, "accent");
-			if (card.activePreset) write(t.presetProtocol, "warn");
+			if (!v2 && card.activePreset) write(t.presetProtocol, "warn");
 			for (const group of card.groups)
 				for (const row of group.roles) {
 					write(row.role, "accent", "group");
@@ -976,7 +1090,9 @@ export function presetMenu(
 				...(!active(card) && !rename ? [t.inactiveSummary] : []),
 			];
 			if (chosen)
-				result.push(`${t.active} ${presetLabel(t, chosen)} · ${t.mine}`);
+				result.push(
+					`${t.active} ${presetLabel(t, chosen)} · ${chosen.scope === "session" ? t.temporary : t.mine}`,
+				);
 			if (!rename && (d.query || d.folded.size)) result.push(t.filteredPreset);
 			result.push(
 				`${t.savedLaunch} · ${changed ? `${t.willChange} ${changed} ${t.of} ${total}` : t.unchanged}`,
@@ -988,7 +1104,7 @@ export function presetMenu(
 						const exceptions = fields.filter(
 							(k) =>
 								r.masked.includes(k) ||
-								(r.proposed[k].scope !== "session" &&
+								(r.proposed[k].preset === "named" &&
 									r.proposed[k].source.startsWith("role") &&
 									g.header?.changes.includes(k) &&
 									!r.changes.includes(k)),
@@ -1075,7 +1191,7 @@ export function presetMenu(
 				if (!rename) {
 					const note = editing
 						? active(card)
-							? `${t.active} ${t.mine}. ${t.activeHint}`
+							? `${t.active} ${card.proposedPreset?.scope === "session" ? t.temporary : t.mine}. ${t.activeHint}`
 							: t.inactiveHint
 						: `${op === "copy" ? `${t.independent} ${d.source}.` : op === "current" ? t.snapshot : t.scratch} ${t.notActivated}`;
 					if (!d.directCopy) write(note, "sub");
@@ -1211,7 +1327,79 @@ export function presetMenu(
 			action(t.cancel, cursor === 3);
 			for (const msg of diagnostics(d.card)) write(msg, "warn");
 		}
-		if (discard !== undefined) {
+		if (activation && library) {
+			const { change, rows, impact, proposedPreset, canSave } = activation;
+			title(t.presets, t.forecast);
+			const summary = outcome(t, activation, library);
+			write(summary.title, "accent");
+			write(
+				change.scope === "personal"
+					? t.mine + " · " + t.scopeEffect
+					: t.temporary,
+				"sub",
+			);
+			write(t.savedLaunch + ": " + summary.effective);
+			for (const line of summary.advice) write(line, "warn");
+			write(
+				t.affected +
+					": " +
+					impact.changed +
+					"/" +
+					impact.total +
+					" · " +
+					t.model +
+					" " +
+					impact.model +
+					" · Thinking " +
+					impact.thinking,
+			);
+			const { exceptions } = activation;
+			if (exceptions.model || exceptions.thinking)
+				write(
+					t.temporary +
+						" · " +
+						t.model +
+						" " +
+						exceptions.model +
+						" · Thinking " +
+						exceptions.thinking,
+					"warn",
+				);
+			const blocked = rows.find((r) => r.changes.length && r.proposed.reason);
+			if (blocked) {
+				write(
+					blocked.role +
+						" · " +
+						(blocked.proposed.model.value ?? t.unknown) +
+						" · " +
+						(blocked.proposed.thinking.value ?? t.unknown),
+					"warn",
+				);
+				for (const msg of warning(blocked.proposed, true)) write(msg, "warn");
+			}
+			action(t.applyPreset, true, !canSave);
+			focus = 0;
+			confirm = canSave;
+			keys = canSave ? hint(t.applyPreset) : t.back;
+			for (const row of rows) {
+				write(row.role, "accent", "group");
+				for (const key of fields) {
+					const show = (
+						f: typeof row.current.model,
+						preset: Activation["activePreset"],
+					) => (f.value ?? t.unknown) + " · " + source(t, f, row.group, preset);
+					const before = show(row.current[key], activation.activePreset),
+						after = show(row.proposed[key], proposedPreset);
+					write(
+						(key === "model" ? t.model : "Thinking") +
+							": " +
+							(before === after ? "= " + after : before + " → " + after),
+						key === "model" ? "ink" : "violet",
+					);
+				}
+				for (const msg of warning(row.proposed, true)) write(msg, "warn");
+			}
+		} else if (discard !== undefined) {
 			title(t.exitQuestion);
 			write(t.exitHint);
 			action(t.stay, discard === 0);
@@ -1273,7 +1461,7 @@ export function presetMenu(
 		input,
 		render,
 		get listing() {
-			return !draft && start === undefined;
+			return !activation && !draft && start === undefined;
 		},
 		reset() {
 			page = undefined;

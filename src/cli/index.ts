@@ -1,4 +1,4 @@
-import type { Operations } from "../application/index.js";
+import { type Operations, parseMessage } from "../application/index.js";
 export function bindCli(operations: Operations) {
 	return async (
 		args: string[],
@@ -14,7 +14,7 @@ export function bindCli(operations: Operations) {
 			try {
 				let raw = "";
 				for await (const chunk of stdin) raw += chunk;
-				data = JSON.parse(raw);
+				data = parseMessage(raw);
 			} catch {
 				data = null;
 			}

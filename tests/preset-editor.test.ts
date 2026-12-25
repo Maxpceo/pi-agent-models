@@ -72,7 +72,10 @@ function populated(): LibraryDocument {
 	});
 }
 
-async function setup(initial: PersonalDocument | null = ordinary) {
+async function setup(
+	initial: PersonalDocument | null = ordinary,
+	locked = false,
+) {
 	const live = createLiveSession();
 	const state = {
 		raw: initial && JSON.stringify(initial),
@@ -105,7 +108,12 @@ async function setup(initial: PersonalDocument | null = ordinary) {
 					? actions.thinking.value
 					: state.defaults.thinking,
 			availability: "available",
-			supported: model === "demo/plain" ? ["off"] : ["off", "high", "max"],
+			supported:
+				model === "demo/plain"
+					? ["off"]
+					: model.startsWith("demo/")
+						? ["off", "high", "max"]
+						: ["off", "low", "medium", "high", "xhigh", "max"],
 		};
 	};
 	const newPresetId = vi.fn(() => "new");
@@ -150,7 +158,7 @@ async function setup(initial: PersonalDocument | null = ordinary) {
 					: path === project.personalFile && state.raw
 						? { raw: state.raw, document: JSON.parse(state.raw) }
 						: null,
-			lock: async (_, run) => run(),
+			lock: async (_, run) => (locked ? "permission" : run()),
 			replace,
 			newPresetId,
 		},
@@ -182,6 +190,308 @@ async function setup(initial: PersonalDocument | null = ordinary) {
 		disk: () => JSON.parse(state.raw ?? "null"),
 	};
 }
+test("the ten-agent forecast changes nine pairs and preserves the ungrouped Pi reviewer", async () => {
+	const codex = "openai-codex/gpt-5.3-codex",
+		opus = "anthropic/claude-opus-4-6",
+		sonnet = "anthropic/claude-sonnet-4-6";
+	const roles = {
+		"code-reviewer": { model: codex, thinking: "xhigh" },
+		"documentation-expert": { model: sonnet, thinking: "off" },
+	};
+	const deep = {
+		name: "Сложная задача",
+		roles: {},
+		groups: {
+			strong: { model: opus, thinking: "max" },
+			standard: { model: codex, thinking: "high" },
+			cheap: { model: sonnet, thinking: "medium" },
+		},
+	};
+	const { state, app, owner } = await setup({
+		version: 2,
+		groups: {},
+		roles,
+		presets: { deep },
+		permanent: null,
+	});
+	const catalog = {
+		architect: "strong",
+		detective: "standard",
+		"code-reviewer": "strong",
+		"code-simplifier": "standard",
+		"typescript-supervisor": "standard",
+		"test-supervisor": "cheap",
+		"documentation-expert": "cheap",
+		"plan-consistency-reviewer": "cheap",
+		"plan-dead-zone-reviewer": "cheap",
+		"plan-edge-reviewer": null,
+	};
+	state.defaults = { model: codex, thinking: "medium" };
+	const input = {
+		...request,
+		protocolVersion: 2 as const,
+		catalog,
+		assignments: {
+			project: {
+				groups: {
+					strong: { model: opus, thinking: "high" },
+					standard: { model: codex, thinking: "medium" },
+					cheap: { model: "google/gemini-3-flash", thinking: "low" },
+				},
+			},
+		},
+	};
+	const lib = await owner.library(input);
+	if (lib.kind !== "library") throw Error();
+	const plan = await lib.plan({ scope: "personal", id: "deep" });
+	if (plan.kind !== "activation") throw Error();
+	expect(plan.impact).toEqual({ total: 10, changed: 9, model: 4, thinking: 9 });
+	expect(plan.rows.at(-1)).toMatchObject({
+		role: "plan-edge-reviewer",
+		changes: [],
+		proposed: {
+			model: { source: "unset", value: codex, preset: "named" },
+			thinking: { source: "unset", value: "medium", preset: "named" },
+		},
+	});
+	expect(await plan.save()).toBe("saved");
+	for (const row of plan.rows) {
+		const raw = { ...input, role: row.role };
+		const answer = await app.resolveLaunch(raw);
+		expect(answer).toMatchObject({ kind: "allowed", ...row.proposed });
+		const lines: string[] = [];
+		expect(
+			await bindCli(app)(
+				["resolve-launch"],
+				(async function* () {
+					yield JSON.stringify(raw);
+				})(),
+				(line) => lines.push(line),
+				() => {},
+			),
+		).toBe(0);
+		expect(JSON.parse(lines.join(""))).toEqual(answer);
+	}
+});
+
+const v2 = { ...request, protocolVersion: 2 as const };
+test("an unreadable temporary preset never falls back to complete ordinary assignments", async () => {
+	const { app, state, live } = await setup(populated());
+	live.replace(
+		project,
+		0,
+		{ roles: { review: pair } },
+		{ temporary: { kind: "named", id: "p" }, pause: false },
+	);
+	const input = { ...v2, role: "review" };
+	state.readFailure = "personal";
+	expect(await app.resolveLaunch(input)).toMatchObject({
+		kind: "denied",
+		protocolVersion: 2,
+		activePreset: null,
+		model: { source: "unset" },
+	});
+	expect(await app.preview(input)).toMatchObject({
+		kind: "denied",
+		activePreset: null,
+	});
+	state.readFailure = null;
+	state.raw = JSON.stringify({ ...populated(), permanent: null, presets: {} });
+	expect(await app.resolveLaunch(input)).toMatchObject({
+		kind: "allowed",
+		activePreset: null,
+		model: { scope: "session" },
+	});
+});
+test("v2 list and paused v1 list reflect the actual launch protocol", async () => {
+	const { app, live } = await setup(populated());
+	live.replace(project, 0, {}, { temporary: null, pause: true });
+	expect(await app.list(v2)).toMatchObject({
+		kind: "list",
+		protocolVersion: 2,
+	});
+	const legacy = await app.list(request);
+	if (legacy.kind !== "list") throw Error();
+	expect(legacy.groups[0]?.roles[0]?.current.reason).toMatch(/preset/i);
+});
+test("fresh activation checks policy, conflicts, failed writes and target bytes before publication", async () => {
+	const { owner, state, replace, live } = await setup({
+		...populated(),
+		permanent: null,
+	});
+	const lib = await owner.library(v2);
+	if (lib.kind === "denied") throw Error();
+	const change = { scope: "personal", id: "p" } as const;
+	const review = async () => {
+		const plan = await lib.plan(change);
+		if (plan.kind === "denied") throw Error(plan.reason);
+		return plan;
+	};
+	state.deniedModels.push(pair.model);
+	expect((await review()).canSave).toBe(false);
+	state.deniedModels = [];
+	const pending = await review();
+	state.deniedModels.push(pair.model);
+	expect(await pending.save()).toBe("changed");
+	state.deniedModels = [];
+	state.fail = true;
+	expect(await pending.save()).toBe("backupFailed");
+	state.fail = false;
+	state.raw += " ";
+	expect(await pending.save()).toBe("changed");
+	expect(await lib.plan(change)).toMatchObject({ kind: "denied" });
+	expect(replace).toHaveBeenCalledTimes(1);
+	expect(live.read(project)).toBeUndefined();
+});
+test("session changes need no writer and reject stale session revisions", async () => {
+	const { owner, live } = await setup(populated(), true);
+	const library = await owner.library(v2);
+	if (library.kind === "denied") throw Error();
+	const pause = await library.plan({ scope: "pause" });
+	const reset = await library.plan({ scope: "reset" });
+	if (pause.kind === "denied" || reset.kind === "denied") throw Error();
+	expect(await pause.save()).toBe("saved");
+	expect(await reset.save()).toBe("changed");
+	expect(live.read(project)?.pause).toBe(true);
+});
+test("switches changed after opening invalidate an old preset editor", async () => {
+	const { open, live, replace } = await setup({
+		...populated(),
+		permanent: null,
+	});
+	const editor = await open({ kind: "edit", id: "p" });
+	live.replace(
+		project,
+		0,
+		{},
+		{ temporary: { kind: "named", id: "p" }, pause: false },
+	);
+	const changed = await editor.edit({
+		role: "review",
+		field: "model",
+		value: "demo/plain",
+	});
+	expect(changed.canSave).toBe(false);
+	expect(replace).not.toHaveBeenCalled();
+});
+
+test("confirm only the chosen scope, preserve pause and reset the entire session atomically", async () => {
+	const { app, owner, state, live, disk, replace } = await setup(populated());
+	const raw = { ...request, protocolVersion: 2 as const, role: "detective" };
+	const lib = async () => {
+		const l = await owner.library(v2);
+		if (l.kind === "denied") throw Error(l.reason);
+		return l;
+	};
+	async function switchTo(
+		change: Parameters<Awaited<ReturnType<typeof lib>>["plan"]>[0],
+	) {
+		const plan = await (await lib()).plan(change);
+		if (plan.kind === "denied") throw Error(plan.reason);
+		expect(plan.canSave).toBe(true);
+		expect(await plan.save()).toBe("saved");
+	}
+	const named = { kind: "named" as const, id: "p" };
+	live.replace(project, 0, { roles: { detective: { thinking: "off" } } });
+	await switchTo({ scope: "session", id: "p" });
+	expect(await app.resolveLaunch(raw)).toMatchObject({
+		kind: "allowed",
+		activePreset: { scope: "session" },
+		thinking: { value: "high", preset: "named" },
+	});
+	expect((await app.sessionOverlay({ ...raw, protocolVersion: 1 })).kind).toBe(
+		"denied",
+	);
+	await switchTo({ scope: "personal", id: null });
+	expect(disk().permanent).toBeNull();
+	expect(live.read(project)?.temporary).toEqual(named);
+	await switchTo({ scope: "personal", id: "p" });
+	await switchTo({ scope: "pause" });
+	await switchTo({ scope: "session", id: null });
+	expect(await app.resolveLaunch(raw)).toMatchObject({
+		activePreset: null,
+		model: { value: "demo/plain" },
+		thinking: { value: "off", scope: "session" },
+	});
+	const updated = populated();
+	updated.presets.p = { ...original, name: "New" };
+	state.raw = JSON.stringify(updated);
+	await switchTo({ scope: "resume" });
+	expect(await app.resolveLaunch(raw)).toMatchObject({
+		activePreset: { name: "New" },
+		thinking: { scope: "session" },
+	});
+	await switchTo({ scope: "session", id: "p" });
+	await switchTo({ scope: "pause" });
+	await switchTo({ scope: "reset" });
+	expect(await app.resolveLaunch(raw)).toMatchObject({
+		activePreset: { scope: "personal" },
+		thinking: { scope: "personal" },
+	});
+	expect(live.read(project)).toMatchObject({
+		pause: false,
+		temporary: null,
+		layer: {},
+	});
+	expect(replace).toHaveBeenCalledTimes(2);
+	expect(disk()).toEqual(updated);
+});
+
+test("v2 resolves a live preset, preserves session priority and fails closed on v1", async () => {
+	const { app, live, state } = await setup(populated());
+	const raw = { ...request, role: "detective", protocolVersion: 2 as const };
+	const activePreset = {
+		kind: "named",
+		id: "p",
+		scope: "personal",
+		name: "Atlas",
+	};
+	const api = bindApi(app);
+	expect(await api.resolveLaunch(raw)).toMatchObject({
+		kind: "allowed",
+		protocolVersion: 2,
+		activePreset,
+		model: { source: "group", preset: "named", value: pair.model },
+	});
+	expect(await api.resolveLaunch({ ...raw, protocolVersion: 1 })).toMatchObject(
+		{ kind: "denied", protocolVersion: 1 },
+	);
+	live.replace(project, 0, { roles: { detective: { model: "pi" } } });
+	state.defaults.model = "demo/beta";
+	expect(await api.preview({ ...raw, draft: {} })).toMatchObject({
+		kind: "preview",
+		current: {
+			activePreset,
+			model: { scope: "session", preset: null, value: "demo/beta" },
+			thinking: { source: "group", preset: "named" },
+		},
+		proposed: { activePreset, model: { value: pair.model } },
+	});
+	state.deniedModels.push("demo/beta");
+	expect(await api.resolveLaunch(raw)).toMatchObject({
+		kind: "denied",
+		activePreset,
+		model: { source: "role-pi" },
+	});
+});
+test("temporary selection replaces all ordinary fields including session overrides", () => {
+	const active = {
+		kind: "named",
+		scope: "session",
+		layer: { roles: { review: { model: "pi" } } },
+	} as const;
+	expect(
+		presetSelection({ session: ordinary }, active, "review", "strong"),
+	).toEqual({
+		model: {
+			source: "role-pi",
+			scope: "session",
+			preset: "named",
+			value: null,
+		},
+		thinking: { source: "unset", scope: null, preset: "named", value: null },
+	});
+});
 
 test("capture uses field choices before Pi values, preserving explicit inheritance and session overrides", () => {
 	const assignments = {

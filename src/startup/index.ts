@@ -3,8 +3,8 @@ import { wire } from "./wire.js";
 export type {
 	DiscoveryInput,
 	Input,
-	Launch,
-	Preview,
+	LaunchResponse as Launch,
 	PreviewInput,
+	PreviewResponse as Preview,
 } from "../application/index.js";
 export const { preview, resolveLaunch } = wire().api;

@@ -1094,6 +1094,36 @@ def verify_presets():
             ]
             key(esc, "›   architect")
             close()
+            # The host opts into preset-aware requests before opening the menu.
+            def protocol(version):
+                (home / "view.json").write_text(json.dumps({"request": dict(data, protocolVersion=version), "edit": True}))
+            protocol(2)
+            library()
+            key(down, "› Изменить" if ru else "› Edit")
+            key(down, "› ▸ Другие" if ru else "› ▸ More")
+            key(down, "› Включить" if ru else "› Activate")
+            confirm = "› Подтвердить" if ru else "› Confirm"
+            key(enter, confirm, "Atlas", mine, "Thinking")
+            capture("activate")
+            key(esc, "› Включить" if ru else "› Activate")
+            assert json.loads(path.read_text()) == final
+            key(enter, confirm)
+            key(enter, saved)
+            final["permanent"] = dict(kind="named", id=next(iter(final["presets"])))
+            assert json.loads(path.read_text()) == final
+            key(end, "› Отменить" if ru else "› Reset")
+            key(up, "› Без" if ru else "› Pause")
+            key(enter, confirm, "Thinking")
+            capture("pause")
+            key(enter, saved)
+            key(end, "› Отменить" if ru else "› Reset")
+            key(enter, confirm, "Atlas")
+            capture("reset")
+            key(enter, saved)
+            key(esc, "Atlas")
+            close()
+            assert json.loads(path.read_text()) == final
+            protocol(1)
     assert starts() == before
     print(mode, "RU/EN personal preset PTY frames, five sizes, pause, reopen, no menu launches")
 

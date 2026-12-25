@@ -198,7 +198,7 @@ test("invalid inputs never authorize or fall back", async () => {
 		{},
 		await example.api.preview(input),
 		{ ...input, draft: {} },
-		{ ...input, protocolVersion: 2 },
+		{ ...input, protocolVersion: 3 },
 		{ ...input, role: "absent" },
 		{ ...input, session: "" },
 		{
