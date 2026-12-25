@@ -938,6 +938,166 @@ def external_change(ru):
 sizes = [(38, 16), (66, 20), (83, 27), (104, 36), (160, 49)]
 
 
+def verify_presets():
+    root = Path.cwd().resolve()
+    digest = hashlib.sha256(str(root).encode()).hexdigest()
+    path = language_file.parent / "projects" / (digest + ".json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {k: v for k, v in request.items() if k != "role"}
+    (home / "view.json").write_text(json.dumps({"request": data, "edit": True}))
+    first = b"\x1b[H"
+    before = starts()
+    for language in ("en", "ru"):
+        set_language(language)
+        ru = language == "ru"
+        presets = "Пресеты" if ru else "Presets"
+        create = "＋ Создать пресет" if ru else "＋ Create preset"
+        save = "› Сохранить изменения" if ru else "› Save changes"
+        name = "Название пресета" if ru else "Preset name"
+        saved = "Сохранено" if ru else "Saved"
+        mine = "Мои настройки" if ru else "My settings"
+        inactive = "Сохранение не включает пресет" if ru else "Saving does not activate a preset"
+        cancel = "Отмена" if ru else "Cancel"
+        rename = "Переименовать" if ru else "Rename"
+        copy = "Создать копию" if ru else "Make a copy"
+        for w, h in sizes:
+            path.unlink(missing_ok=True)
+            resize(w, h)
+            def capture(step):
+                lines = frame(terminal)[0]
+                assert str(home) not in "".join(lines)
+                assert len(lines) == rows
+                if w == 38:
+                    assert "…" not in "".join(lines), (step, lines)
+                if os.environ.get("LAB_FRAMES"):
+                    print("Preset frame:", json.dumps(dict(mode=mode, language=language,
+                          width=cols, height=rows, step=step, lines=lines), ensure_ascii=False))
+
+            def library():
+                command("agent-models")
+                key(None, "›   architect", "demo/alpha", "high")
+                key(b"\t", "› Агенты" if ru else "› Agents")
+                key(down, "› " + presets)
+                key(enter, create)
+
+            library()
+            key(None, "Пресетов пока нет." if ru else "No presets yet.")
+            capture("empty")
+            key(enter, "Из текущих настроек" if ru else "From current settings",
+                "На основе другого пресета" if ru else "From another preset",
+                "С нуля" if ru else "From scratch", cancel)
+            capture("start")
+            key(down, "Пока нет доступных пресетов." if ru else "No presets are available yet.")
+            key(up, "› Из текущих настроек" if ru else "› From current settings")
+            key(enter, name, mine)
+            key(enter, "Enter Готово" if ru else "Enter Done")
+            key(enter, "Укажите имя пресета." if ru else "Enter a preset name.")
+            capture("blank")
+            key(b"Atlas", "Atlas▏")
+            key(enter, name, "Atlas", "↑↓")
+            key(end, "›   architect", "demo/alpha", "high")
+            capture("snapshot")
+            key(first, name, "› Atlas")
+            key(down, mine, save, "Atlas", inactive, "Enter " + save[2:])
+            capture("summary")
+            check_palette()
+            if w == 38:
+                for small in ((37, 16), (38, 15)):
+                    resize(*small)
+                    prompt = "Увеличьте панель" if ru else "Enlarge window"
+                    key(None, prompt)
+                    paused_input(enter, prompt)
+                    resize(w, h)
+                    key(None, save, "Atlas", inactive)
+                key(pgdn, "К выбору" if ru else "Show focus")
+                key(enter, save, inactive)
+            assert not path.exists()
+            key(enter, saved, "Atlas", mine)
+            capture("saved")
+            doc = json.loads(path.read_text())
+            assert doc["permanent"] is None and len(doc["presets"]) == 1
+            assert list(doc["presets"].values()) == [{"name": "Atlas", "groups": {},
+                     "roles": {"architect": {"model": "demo/alpha", "thinking": "high"}}}]
+            key(end, "› ▸")
+            key(enter, "Atlas", "›   " + rename, copy)
+            capture("actions")
+            key(end, "›   " + copy)
+            key(enter, copy, "Atlas", mine)
+            key(enter, "Enter Готово" if ru else "Enter Done")
+            key(b"Orion", "Orion▏")
+            key(enter, "Orion", "↑↓")
+            key(esc, "› Остаться" if ru else "› Stay")
+            key(esc, "Orion", "↑↓")
+            key(down, save, "Orion", inactive, "Enter " + save[2:])
+            key(enter, saved, "Orion")
+            assert len(json.loads(path.read_text())["presets"]) == 2
+            key(esc, "›   architect")
+            close()
+            library()
+            key(end, "Orion", "› ▸")
+            capture("reopened")
+            key(enter, "›   " + rename, copy)
+            key(enter, "Новое название" if ru else "New name", "Orion")
+            key(enter, "Orion▏")
+            key(b"Atlas", "Atlas▏")
+            key(enter, "Это имя уже занято." if ru else "Name in use.")
+            capture("taken")
+            key(b"\x15", "Enter Готово" if ru else "Enter Done")
+            key(b"Nova", "Nova▏")
+            key(enter, "Nova", "↑↓")
+            key(down, save, "Orion → Nova", mine, "Enter " + save[2:])
+            capture("rename")
+            key(enter, saved, "Nova")
+            key(first, "› " + create)
+            key(enter, "› Из текущих настроек" if ru else "› From current settings")
+            key(down, "› На основе другого пресета" if ru else "› From another preset")
+            key(enter, "› Atlas", "Nova")
+            capture("base")
+            key(esc, "› На основе другого пресета" if ru else "› From another preset")
+            key(down, "› С нуля" if ru else "› From scratch")
+            key(enter, name, mine)
+            key(enter, "Enter Готово" if ru else "Enter Done")
+            key(b"Delta", "Delta▏")
+            key(enter, "Delta", "↑↓")
+            key(end, "›   architect", "По умолчанию в Pi" if ru else "Pi default")
+            capture("scratch")
+            key(up, "› ▾ strong")
+            key(enter, "› Модель" if ru else "› Model")
+            key(enter, "› ✓ Снять" if ru else "› ✓ Remove", mine)
+            key(b"beta", "› demo/beta")
+            capture("pickModel")
+            key(enter, "› Модель" if ru else "› Model", "demo/beta")
+            key(end, "› " + cancel)
+            key(up, "› Применить к черновику" if ru else "› Apply to draft")
+            key(enter, "› ▾ strong", "demo/beta")
+            key(down, "›   architect", "demo/beta")
+            key(enter, "› Модель" if ru else "› Model")
+            key(down, "› Thinking")
+            key(enter, "› ✓", "demo/beta")
+            key(end, "› high")
+            capture("pickThinking")
+            key(enter, "› Thinking", "high")
+            key(end, "› " + cancel)
+            key(up, "› Применить к черновику" if ru else "› Apply to draft")
+            key(enter, "›   architect", "high ◆", "demo/beta")
+            capture("staged")
+            key(first, "› Delta")
+            key(down, save, "Delta", inactive, "Enter " + save[2:])
+            assert len(json.loads(path.read_text())["presets"]) == 2
+            key(enter, saved, "Delta")
+            final = json.loads(path.read_text())
+            assert final["permanent"] is None
+            assert list(final["presets"].values()) == [
+                *doc["presets"].values(),
+                {"name": "Nova", "groups": {}, "roles": {"architect": {"model": "demo/alpha", "thinking": "high"}}},
+                {"name": "Delta", "groups": {"strong": {"model": "demo/beta"}}, "roles": {"architect": {"thinking": "high"}}},
+            ]
+            key(esc, "›   architect")
+            close()
+    assert starts() == before
+    print(mode, "RU/EN personal preset PTY frames, five sizes, pause, reopen, no menu launches")
+
+
 def verify_effective_list():
     before = starts()
     root = Path.cwd()
@@ -982,7 +1142,7 @@ def verify_effective_list():
                 start = next(j for j, row in enumerate(first) if row.startswith(title))
                 header = first[start:start + 6]
                 assert header[0].endswith("Tab Разделы" if ru else "Tab Sections")
-                assert header[1] == ("[ Агенты 3 ]" if ru else "[ Agents 3 ]")
+                assert header[1] == ("[ Агенты 3 ]    Пресеты" if ru else "[ Agents 3 ]    Presets")
                 assert header[2].startswith("⌕ Найти агента" if ru else "⌕ Find an agent") and header[2].endswith("/")
                 assert set(header[3]) == {"─"} and header[4] == subtitle
                 assert header[5].lstrip().startswith("Группы и агенты" if ru else "Groups and agents")
@@ -1004,6 +1164,7 @@ def verify_effective_list():
             key(b"arch", "1 / 2", "›   architect", "demo/beta ◆", "high", mine, group)
             found = text()
             key(b"\t", "› Агенты" if ru else "› Agents")
+            key(down, "› Пресеты" if ru else "› Presets")
             key(down, "› Language / Язык")
             key(enter, "Auto — English", "✓ Русский" if ru else "✓ English")
             key(esc, "› Language / Язык")
@@ -1314,6 +1475,7 @@ def verify_language(peer):
     open_project(other_root, peer)
     other(None, title_bar(True))
     other(b"\t", "› Агенты")
+    other(down, "› Пресеты")
     other(down, "› Language / Язык")
     other(enter, "› ✓ Русский")
     other(esc, "› Language / Язык")
@@ -1396,6 +1558,7 @@ def verify_auto():
             for seq, expected in [
                 (None, title_bar(ru)),
                 (b"\t", "› Агенты" if ru else "› Agents"),
+                (down, "› Пресеты" if ru else "› Presets"),
                 (down, "› Language / Язык"),
                 (enter, "› ✓ Auto — " + ("Русский" if ru else "English")),
                 (esc, "› Language / Язык"),
@@ -1890,6 +2053,10 @@ try:
     )
     children.append(agent)
     unchanged()
+    if os.environ.get('LAB_PRESETS'):
+        verify_presets()
+        unchanged()
+        sys.exit(0)
     verify_menu()
     verify_catalog()
     unchanged()

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Create, copy, edit and rename [personal presets](README.md#personal-presets)
+  in the offline menu without activating them. The first confirmed preset save
+  upgrades the personal file to v2 and keeps existing assignments, including
+  supplied personal roles and groups when the file did not exist. Recheck
+  interrupted verification without discarding the draft. The menu explains
+  protocol 1 refusals for pre-existing permanent selections. Shared
+  files and protocol 1 stay on v1. Preset activation and deletion are unavailable.
+
 - When project discovery fails in a live session, preview and launch refusals
   no longer show a stale model or Thinking level from the request.
 
@@ -72,9 +80,9 @@
 - Edit and reset personal role and group assignments in the offline menu.
   Preview and launch now read the project file in the Pi profile for both
   protocol 1 inputs. Only absence uses supplied personal assignments; the
-  first save imports them and the final reset keeps an empty file. Saves
-  recheck compatibility and concurrent edits, back up the previous valid
-  version and replace it atomically. See [rollback](README.md#personal-settings).
+  assignment save imports them and the final reset clears those assignments.
+  Saves recheck compatibility and concurrent edits, back up the previous valid
+  version and replace it atomically. See [personal settings](README.md#personal-settings).
 
 - Contributor checks now verify the local compiled example, installed Git
   hooks, README instructions, dependency changes and separate selection and

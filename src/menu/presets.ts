@@ -1,0 +1,1286 @@
+import {
+	type EditorSession,
+	errors,
+	type ListInput,
+	type PresetEditor,
+	type PresetGroup,
+	type PresetLibrary,
+	type PresetRow,
+	type PresetStart,
+} from "../application/index.js";
+import type en from "./en.js";
+import {
+	agentUnit,
+	direction,
+	end,
+	enter,
+	esc,
+	graphemes,
+	home,
+	type ListLine,
+	left,
+	line,
+	listKeys,
+	listText,
+	matches,
+	move,
+	part,
+	pgDown,
+	pgUp,
+	right,
+	search,
+	type Tone,
+} from "./terminal.js";
+
+type Text = typeof en;
+type Issue = { reason?: string; fix?: string };
+type Field = keyof PresetRow["assignment"];
+const fields = ["model", "thinking"] as const;
+type Entry = {
+	group: PresetGroup;
+	row: PresetRow | null;
+	role?: string;
+	marks?: Field[];
+	found: number;
+	folded: boolean;
+};
+type Draft = {
+	card: PresetEditor;
+	cursor: number;
+	query: string;
+	searching: boolean;
+	previous: number;
+	folded: Set<string | null>;
+	filtered: Set<string | null>;
+	source: string;
+	directCopy: boolean;
+};
+type Item = { initial: PresetEditor; entry: Entry; cursor: number };
+type Picker = {
+	field: Field;
+	cursor: number;
+	query: string;
+	inherited: PresetRow;
+};
+type LibraryAction =
+	| { kind: "create" }
+	| { kind: "edit" | "more" | "copy" | "rename"; id: string };
+const { measure, ellipsize, pad, pair, wrap, wrapNotice } = listText;
+// Names are data, including names imported from a file, never terminal sequences.
+const safe = (name: string) =>
+	(name.trim() !== name ? `«${name}»` : name).replace(
+		/[\p{Cc}\p{Bidi_Control}\u2028\u2029\\]/gu,
+		(c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+	);
+function tail(value: string, width: number) {
+	if (measure(value) <= width) return value;
+	let result = "";
+	for (const c of Array.from(graphemes.segment(value)).reverse()) {
+		if (measure(c.segment + result) >= width) break;
+		result = c.segment + result;
+	}
+	return `…${result}`;
+}
+function entries(d: Draft) {
+	const result: Entry[] = [];
+	const match = matches(d.query);
+	for (const group of d.card.groups) {
+		const roles = group.roles.filter((r) => match(r.role));
+		if (!roles.length) continue;
+		const folded = (d.query ? d.filtered : d.folded).has(group.name);
+		const header = { group, found: roles.length, folded, row: group.header };
+		result.push(header);
+		if (!folded)
+			for (const row of roles)
+				result.push({ ...header, role: row.role, row, marks: row.differences });
+	}
+	return result;
+}
+function subject(e: Entry) {
+	if (e.role !== undefined) return { role: e.role };
+	if (e.group.name === null) throw Error("Ungrouped has no preset fields");
+	return { group: e.group.name };
+}
+function rowFor(card: PresetEditor, e: Entry) {
+	const group = card.groups.find((g) => g.name === e.group.name);
+	const row =
+		e.role === undefined
+			? group?.header
+			: group?.roles.find((r) => r.role === e.role);
+	if (!row) throw Error("Missing preset row");
+	return row;
+}
+function itemChanged(d: Draft, item: Item) {
+	const row = rowFor(d.card, item.entry);
+	return fields.some(
+		(field) => row.assignment[field] !== item.entry.row?.assignment[field],
+	);
+}
+function active(card: PresetEditor) {
+	return (
+		card.proposedPreset?.kind === "named" && card.proposedPreset.id === card.id
+	);
+}
+function source(
+	t: Text,
+	f: PresetRow["contents"][Field],
+	group: string | null,
+	preset?: PresetEditor["activePreset"],
+) {
+	const pi = f.source === "unset" || f.source.endsWith("-pi");
+	const owner = f.source.startsWith("group")
+		? `${f.preset ? t.presetGroup : t.group} · ${group}`
+		: f.source.startsWith("role")
+			? f.preset
+				? t.presetRole
+				: t.role
+			: "";
+	const scope =
+		f.scope === "personal" || (f.preset && preset)
+			? t.mine
+			: f.scope === "project"
+				? t.shared
+				: f.scope === "session"
+					? t.temporary
+					: "";
+	const title =
+		preset?.kind === "named" ? safe(preset.name) : preset ? t.allModel : "";
+	return [
+		pi ? t.piDefault : "",
+		owner,
+		preset && f.preset ? title : "",
+		preset === undefined ? "" : scope,
+	]
+		.filter(Boolean)
+		.join(" · ");
+}
+export function presetLabel(
+	t: Text,
+	preset: NonNullable<PresetEditor["activePreset"]>,
+) {
+	return preset.kind === "named"
+		? safe(preset.name)
+		: `${t.allModel} · ${preset.model} · ${preset.thinking ?? t.piDefault}`;
+}
+function reported(t: Text, card: PresetEditor) {
+	const messages = new Set<string>();
+	for (const g of card.groups)
+		for (const row of g.roles)
+			for (const field of row.masked) {
+				const value = row.proposed[field];
+				const owner = value.source.startsWith("group")
+					? `${t.group}: ${g.name}`
+					: `${t.card}: ${row.role}`;
+				messages.add(
+					t.removeSession
+						.replace("{owner}", () => owner)
+						.replace("{field}", field === "model" ? t.modelObject : "Thinking"),
+				);
+			}
+	return [...messages];
+}
+function actions(library: PresetLibrary, expanded?: string) {
+	const list: LibraryAction[] = [{ kind: "create" }];
+	for (const { id } of library.presets) {
+		list.push({ kind: "edit", id }, { kind: "more", id });
+		if (id === expanded)
+			list.push({ kind: "rename", id }, { kind: "copy", id });
+	}
+	return list;
+}
+function options(d: Draft, item: Item, picker: Picker) {
+	const row = rowFor(d.card, item.entry);
+	const value = row.assignment[picker.field];
+	const models = picker.field === "model";
+	const catalog = models
+		? d.card.models.map((m) => m.id)
+		: row.blocked && row.proposed.reason === errors.incompatible[0]
+			? row.supported
+			: row.levels;
+	const unavailable =
+		value !== undefined && value !== "pi" && !catalog.includes(value);
+	const values = picker.query
+		? catalog.filter(matches(picker.query))
+		: [...(unavailable ? [value] : []), "pi", undefined, ...catalog];
+	return values.map((v) => ({
+		value: v,
+		checked: v === value,
+		unavailable: unavailable && v === value,
+		issue: models ? d.card.models.find((m) => m.id === v)?.issue : null,
+	}));
+}
+
+export function presetMenu(
+	session: EditorSession,
+	request: ListInput,
+	translate: () => Text,
+	warning: (issue: Issue, full: boolean) => string[],
+	back: () => Promise<void>,
+) {
+	let library: PresetLibrary | undefined, failure: Issue | undefined;
+	let cursor = 0,
+		expanded: string | undefined,
+		start: number | undefined,
+		base: number | undefined;
+	let draft: Draft | undefined,
+		item: Item | undefined,
+		picker: Picker | undefined;
+	let name:
+		| { value: string; replace: boolean; issue: PresetEditor["nameIssue"] }
+		| undefined;
+	let discard: number | undefined,
+		notice: string[] = [],
+		receipt: ((text: Text) => string[]) | undefined;
+	let page: number | undefined,
+		origin = 0,
+		max = 0,
+		step = 1;
+	function readError(issue: Issue) {
+		if (issue.reason === errors.conflict[0]) return [translate().collision];
+		const code = (
+			[
+				"invalidPersonal",
+				"personalType",
+				"personalVersion",
+				"unreadablePersonal",
+			] as const
+		).find((k) => errors[k][0] === issue.reason);
+		const path = code
+			? issue.fix?.slice(errors[code][1].length).trim()
+			: undefined;
+		return [...warning(issue, true), ...(path ? [path] : [])];
+	}
+	async function load() {
+		const fresh = await session.library(request);
+		start = base = expanded = undefined;
+		if (fresh.kind === "denied") {
+			failure = fresh;
+			library = undefined;
+			return;
+		}
+		failure = undefined;
+		library = fresh;
+		cursor = 0;
+	}
+	async function open(lib: PresetLibrary, operation: PresetStart) {
+		const card = await lib.open(operation);
+		if (card.kind === "denied") {
+			failure = card;
+			start = base = undefined;
+			return;
+		}
+		const source =
+			"id" in operation
+				? lib.presets.find((p) => p.id === operation.id)?.name
+				: "";
+		draft = {
+			card,
+			cursor: card.operation === "edit" && card.groups.length ? 2 : 0,
+			query: "",
+			searching: false,
+			previous: 0,
+			folded: new Set(),
+			filtered: new Set(),
+			source: safe(source ?? ""),
+			directCopy: card.operation === "copy" && base === undefined,
+		};
+	}
+	function dismiss(d: Draft) {
+		discard = undefined;
+		notice = [];
+		if (item) {
+			d.card = item.initial;
+			item = undefined;
+			return;
+		}
+		d.card.cancel();
+		draft = undefined;
+	}
+	function leaving(d: Draft) {
+		if (item ? itemChanged(d, item) : d.card.changed) discard = 0;
+		else dismiss(d);
+	}
+	async function save(d: Draft) {
+		const t = translate(),
+			card = d.card;
+		const result = await card.save({ previewOnly: !card.canSave });
+		if (result === "saved") {
+			receipt = (t) => [
+				`${t.saved} · ${t.mine}`,
+				`${safe(card.preset.name)} · ${active(card) ? `${t.active} ${t.mine}` : t.inactive}`,
+				...reported(t, card),
+			];
+			draft = undefined;
+			library = undefined;
+			notice = [];
+			await load();
+			if (library)
+				cursor = Math.max(
+					0,
+					actions(library).findIndex(
+						(a) => a.kind === "edit" && a.id === card.id,
+					),
+				);
+		} else if (typeof result === "string")
+			notice = [
+				result === "conflict"
+					? t.collision
+					: result === "unstablePersonal"
+						? t.unstable
+						: t[result],
+			];
+		else if (result.kind === "denied") notice = readError(result);
+		else {
+			d.card = result;
+			notice = [t.review];
+		}
+	}
+	function typeName(d: Draft, key: string) {
+		if (!name) return;
+		if (key === esc) {
+			name = undefined;
+			return;
+		}
+		if (key === enter) {
+			const input = name;
+			return d.card.edit({ name: input.value }).then((card) => {
+				if (card.nameIssue) {
+					input.issue = card.nameIssue;
+					return;
+				}
+				d.card = card;
+				name = undefined;
+				notice = [];
+			});
+		}
+		if (
+			key === "\x15" ||
+			key === "\x7f" ||
+			key === "\b" ||
+			!/[\p{Cc}]/u.test(key)
+		) {
+			name.value = search(
+				name.replace && !/\p{Cc}/u.test(key) ? "" : name.value,
+				key,
+			);
+			name.replace = false;
+			name.issue = null;
+		}
+	}
+	function choose(d: Draft, editing: Item, p: Picker, key: string) {
+		const list = options(d, editing, p);
+		if (key === esc && !p.query) {
+			picker = undefined;
+			return;
+		}
+		if (key === enter && list.length) {
+			const option = list[p.cursor];
+			if (!option || option.unavailable || option.issue) return;
+			if (option.checked) {
+				picker = undefined;
+				return;
+			}
+			return d.card
+				.edit({
+					...subject(editing.entry),
+					field: p.field,
+					...(option.value === undefined ? {} : { value: option.value }),
+				})
+				.then((card) => {
+					d.card = card;
+					picker = undefined;
+					notice = [];
+				});
+		}
+		if (p.field === "model") {
+			const query =
+				key === esc || key === enter
+					? ""
+					: search(p.query, key === "/" && !p.query ? "" : key);
+			if (query !== p.query) {
+				p.query = query;
+				p.cursor = query
+					? 0
+					: options(d, editing, p).findIndex((o) => o.checked);
+				return;
+			}
+		}
+		p.cursor = move(key, p.cursor, Math.max(1, list.length));
+	}
+	function changeItem(d: Draft, editing: Item, key: string) {
+		if (picker) return choose(d, editing, picker, key);
+		editing.cursor = move(key, editing.cursor, 4);
+		if (key === esc || (key === enter && editing.cursor === 3)) {
+			leaving(d);
+			return;
+		}
+		if (key !== enter) return;
+		const field = fields[editing.cursor];
+		if (!field) {
+			if (itemChanged(d, editing)) item = undefined;
+			return;
+		}
+		return d.card.edit({ ...subject(editing.entry), field }).then((card) => {
+			const next = {
+				field,
+				cursor: 0,
+				query: "",
+				inherited: rowFor(card, editing.entry),
+			};
+			next.cursor = options(d, editing, next).findIndex((o) => o.checked);
+			picker = next;
+		});
+	}
+	function filter(d: Draft, query: string) {
+		if (!d.query) d.previous = d.cursor;
+		d.query = query;
+		d.filtered.clear();
+		d.searching = false;
+		d.cursor = query ? offset(d) + Number(entries(d).length > 0) : d.previous;
+	}
+	// V2 action order before the grid: optional name, Save changes, Cancel.
+	const offset = (d: Draft) => (d.card.operation === "edit" ? 2 : 3);
+	function changeDraft(d: Draft, key: string, visible: boolean) {
+		if (discard !== undefined) {
+			discard = move(key, discard, 2);
+			if (key === esc || (key === enter && discard === 0)) discard = undefined;
+			else if (key === enter && visible) dismiss(d);
+			return;
+		}
+		if (name) return typeName(d, key);
+		if (item) return changeItem(d, item, key);
+		const card = d.card,
+			rename = card.operation === "rename";
+		if (key === esc) {
+			if (d.query || d.searching) filter(d, "");
+			else leaving(d);
+			return;
+		}
+		const records = entries(d),
+			first = offset(d);
+		const count = first + (rename ? 0 : records.length || Number(!!d.query));
+		if (direction(key) || key === home || key === end) {
+			d.cursor = move(key, d.cursor, count);
+			return;
+		}
+		const entry = records[d.cursor - first];
+		if (
+			entry &&
+			(key === left || key === right || (key === enter && !entry.row))
+		) {
+			const folds = d.query ? d.filtered : d.folded;
+			if (key === left || (key === enter && !entry.folded))
+				folds.add(entry.group.name);
+			else folds.delete(entry.group.name);
+			d.cursor = first + records.findIndex((r) => r.group === entry.group);
+			return;
+		}
+		if (key === enter) {
+			if (d.cursor === first - 1) {
+				leaving(d);
+				return;
+			}
+			if (d.cursor === first - 2) {
+				if (card.nameIssue) {
+					d.cursor = 0;
+					name = {
+						value: card.preset.name,
+						replace: true,
+						issue: card.nameIssue,
+					};
+				} else if (card.canRecheck || (visible && card.canSave)) return save(d);
+			} else if (d.cursor === 0)
+				name = { value: card.preset.name, replace: true, issue: null };
+			else if (entry) item = { entry, initial: card, cursor: 0 };
+			else filter(d, "");
+			return;
+		}
+		if (!rename) {
+			if (key === "/" && !d.query) {
+				d.searching = true;
+				return;
+			}
+			const query = search(d.query, key);
+			if (query !== d.query) filter(d, query);
+		}
+	}
+	function input(key: string, visible: boolean) {
+		if (key === pgDown || key === pgUp) {
+			if (!name) {
+				const next = Math.max(
+					0,
+					Math.min(max, (page ?? origin) + (key === pgDown ? step : -step)),
+				);
+				page = next === origin ? undefined : next;
+			}
+			return;
+		}
+		const away = page !== undefined;
+		page = undefined;
+		if (away && key === enter) return;
+		if (draft) return changeDraft(draft, key, visible);
+		const lib = library;
+		if (failure || !lib) {
+			if (key === enter) return load();
+			if (key === esc) return back();
+			return;
+		}
+		receipt = undefined;
+		if (base !== undefined) {
+			base = move(key, base, lib.presets.length + 1);
+			const p = lib.presets[base];
+			if (key === esc || (key === enter && !p)) base = undefined;
+			else if (key === enter && p) return open(lib, { kind: "copy", id: p.id });
+			return;
+		}
+		if (start !== undefined) {
+			start = move(key, start, 4);
+			if (key === esc || (key === enter && start === 3)) start = undefined;
+			else if (key === enter) {
+				if (start !== 1)
+					return open(lib, { kind: start === 0 ? "current" : "empty" });
+				if (lib.presets.length) base = 0;
+			}
+			return;
+		}
+		const list = actions(lib, expanded);
+		if (key === esc) {
+			if (!expanded) return back();
+			cursor = list.findIndex((a) => a.kind === "more" && a.id === expanded);
+			expanded = undefined;
+			return;
+		}
+		cursor = move(key, cursor, list.length);
+		const selected = list[cursor];
+		if (key !== enter || !selected) return;
+		if (selected.kind === "create") {
+			start = 0;
+			return;
+		}
+		if (selected.kind === "more") {
+			expanded = expanded === selected.id ? undefined : selected.id;
+			cursor = actions(lib, expanded).findIndex(
+				(a) =>
+					a.kind === (expanded ? "rename" : "more") && a.id === selected.id,
+			);
+			return;
+		}
+		return open(lib, { kind: selected.kind, id: selected.id });
+	}
+	function render(
+		w: number,
+		h: number,
+		wide: boolean,
+		agents: string,
+		total: number,
+		languageNotice: string,
+	) {
+		const t = translate();
+		const head: ListLine[] = [],
+			body: ListLine[] = [];
+		const divider = line([part("─".repeat(w), "edge")]);
+		let focus = 0,
+			until = 0,
+			locked = false,
+			confirm = false;
+		const text = (
+			s: string,
+			tone: Tone = "ink",
+			bg: Tone = "bg",
+			bold = false,
+		) => line([part(s.replace(/\p{Cc}/gu, "?"), tone, bold)], bg);
+		const write = (s: string, tone: Tone = "ink", bg: Tone = "bg") => {
+			if (measure(s) <= w) {
+				body.push(text(s, tone, bg));
+				return;
+			}
+			const indent = s.startsWith("  ") ? "  " : "";
+			for (const row of wrapNotice(s.slice(indent.length), w - indent.length))
+				body.push(text(indent + row, tone, bg));
+		};
+		const title = (label: string, badge = "") =>
+			head.push(
+				line([
+					part(
+						pad(ellipsize(label, w - measure(badge) - 1), w - measure(badge)),
+						"accent",
+						true,
+					),
+					part(badge, badge === t.draft ? "warn" : "accent", true),
+				]),
+			);
+		const scope = () => {
+			write(t.mine, "accent");
+			write(t.audience, "sub");
+		};
+		function action(label: string, on: boolean, disabled = false) {
+			if (on) {
+				focus = body.length;
+				locked = disabled;
+			}
+			for (const [i, s] of (measure(label) <= w - 2
+				? [label]
+				: wrapNotice(label, w - 2)
+			).entries())
+				body.push(
+					line(
+						[
+							part(on && !i ? "› " : "  ", "accent", on),
+							part(s, disabled ? "sub" : on ? "accent" : "ink", on),
+						],
+						on ? "focus" : "bg",
+					),
+				);
+			if (on) until = body.length;
+		}
+		function query(value: string, placeholder: string, typing = false) {
+			let s = pair(ellipsize(placeholder, w - 5), "/", w - 2);
+			if (value || typing) {
+				s = `${tail(value, w - 4)}▏`;
+			}
+			head.push(
+				line(
+					[part("⌕ "), part(s, value || typing ? "accent" : "sub")],
+					"field",
+				),
+			);
+		}
+		const tagged = (label: string) => [
+			part(label.endsWith(" ◆") ? label.slice(0, -2) : label, "ink"),
+			...(label.endsWith(" ◆") ? [part(" ◆", "warn")] : []),
+		];
+		const hint = (label = t.select, clear = false) => {
+			const command = `Enter ${label}`;
+			const back = clear ? `Esc ${t.clear}` : t.back;
+			const full = `↑↓ ${wide ? `${t.move}  ` : ""}${command}  ${back}`;
+			if (measure(full) <= w) return full;
+			return measure(`${command}  ${back}`) <= w
+				? `${command}  ${back}`
+				: `${command}  Esc`;
+		};
+		let keys = hint();
+		function messages() {
+			for (const message of [...(receipt?.(t) ?? []), languageNotice])
+				if (message)
+					for (const row of wrapNotice(message, w))
+						(head.length < 5 ? head : body).push(text(row, "accent", "field"));
+		}
+		function libraryView(lib: PresetLibrary) {
+			title(t.presets, `Tab ${t.sections}`);
+			head.push(
+				wide
+					? line([
+							part(`${agents}    `, "sub"),
+							part(`[ ${t.presets} ]`, "accent", true),
+						])
+					: text(agents, "sub"),
+			);
+			messages();
+			const create = cursor === 0;
+			const label = `＋ ${t.createPreset}`;
+			if (measure(label + t.createSummary) + 6 <= w) {
+				focus = body.length;
+				body.push(
+					line(
+						[
+							part(create ? "› " : "  ", "accent", create),
+							part(
+								pad(label, w - measure(t.createSummary) - 4),
+								"accent",
+								true,
+							),
+							part(t.createSummary, "sub"),
+						],
+						create ? "focus" : "bg",
+					),
+				);
+				until = body.length;
+			} else {
+				action(label, create);
+				for (const s of wrapNotice(t.createSummary, w - 2))
+					write(`  ${s}`, "sub");
+			}
+			if (create) keys = hint(t.create);
+			if (!lib.presets.length) write(t.noPresets, "sub");
+			let index = 1;
+			for (const { id, name } of lib.presets) {
+				const opened = id === expanded;
+				const selected = cursor >= index && cursor < index + (opened ? 4 : 2);
+				const nameLabel = safe(name);
+				const top = body.length;
+				const label = ellipsize(nameLabel, w - 6);
+				body.push(
+					line([
+						part("╭─ ", "edge"),
+						part(label, "accent", true),
+						part(" " + "─".repeat(w - 5 - measure(label)) + "╮", "edge"),
+					]),
+				);
+				function cardLine(s: string, tone: Tone, on = false) {
+					body.push(
+						line(
+							[
+								part("│", "edge"),
+								part(pad(s, w - 2), tone, on),
+								part("│", "edge"),
+							],
+							on ? "focus" : "bg",
+						),
+					);
+				}
+				if (nameLabel !== label)
+					for (const s of wrap(nameLabel, w - 4)) cardLine("  " + s, "accent");
+				const state =
+					lib.activePreset?.kind === "named" && lib.activePreset.id === id
+						? `${t.active} ${t.mine}`
+						: t.inactive;
+				for (const s of wrapNotice(
+					`${t.personalPreset} · ${t.agentCount} ${total} · ${state} · ${t.presetAudience}`,
+					w - 4,
+				))
+					cardLine("  " + s, "sub");
+				for (const command of [
+					t.edit,
+					opened ? t.actions : t.more,
+					...(opened ? [t.rename, t.copy] : []),
+				]) {
+					const on = index++ === cursor;
+					if (on) focus = body.length;
+					const prefix =
+						(on ? "› " : "  ") +
+						(command === t.rename || command === t.copy ? "  " : "");
+					cardLine(prefix + command, on ? "accent" : "ink", on);
+				}
+				body.push(text("╰" + "─".repeat(w - 2) + "╯", "edge"));
+				if (selected) {
+					if (body.length - top <= h - head.length - 2) {
+						focus = top;
+						until = body.length;
+					} else {
+						until = focus + 1;
+						head.push(text(label, "accent"));
+					}
+				}
+			}
+		}
+		function startView(lib: PresetLibrary, choice: number) {
+			if (base !== undefined) {
+				title(t.chooseBase);
+				write(t.baseHint);
+				lib.presets.forEach((p, i) => {
+					action(safe(p.name), base === i);
+					write(`  ${t.personalPreset}`, "sub");
+				});
+				action(t.return, base === lib.presets.length);
+				return;
+			}
+			title(t.createPreset);
+			write(t.start);
+			const unavailable = !lib.presets.length;
+			[t.fromCurrent, t.fromCopy, t.fromScratch, t.cancel].forEach(
+				(label, i) => {
+					action(label, i === choice, i === 1 && unavailable);
+				},
+			);
+			const description = [
+				t.currentHint,
+				unavailable ? t.noBase : t.copyHint,
+				t.emptyHint,
+			][choice];
+			if (description) {
+				body.push(divider);
+				write(description, locked ? "warn" : "sub", "field");
+				until = body.length;
+			}
+		}
+		function grid(e: Entry, on: boolean) {
+			const { group, row, role } = e;
+			const groupRow = role === undefined;
+			const n = group.roles.length;
+			const count = draft?.query
+				? `${e.found} / ${n}`
+				: `${n} ${agentUnit(t, n)}`;
+			const label = groupRow
+				? `${e.folded ? "▸" : "▾"} ${group.name ?? t.ungrouped} · ${count}`
+				: `  ${role}`;
+			const bg = on ? "focus" : groupRow ? "group" : "bg";
+			const prefix = on ? "› " : "  ";
+			if (on) {
+				focus = body.length;
+				keys = hint(
+					!row
+						? e.folded
+							? t.expand
+							: t.collapse
+						: groupRow
+							? t.editGroup
+							: t.open,
+					!!draft?.query,
+				);
+				if (!wide && row && groupRow && keys.startsWith("↑↓ "))
+					keys = keys.slice(3);
+				const arrows = wide ? `←→ ${t.group}` : "←→";
+				if (measure(keys + arrows) < w) keys = pair(keys, arrows, w);
+			}
+			const col = Math.floor((w - 2) * 0.36) + 2,
+				m = Math.floor((w - 2) * 0.35);
+			const own = !wide || measure(label) + 2 >= col || !row;
+			if (own)
+				for (const [i, s] of wrap(label, w - 2).entries())
+					body.push(
+						text(
+							(i ? "  " : prefix) + s,
+							on || groupRow ? "accent" : "ink",
+							bg,
+							on || groupRow,
+						),
+					);
+			if (row) {
+				const value = (field: Field) =>
+					(row.contents[field].value ?? t.piDefault) +
+					(e.marks?.includes(field) ? " ◆" : "");
+				const model = value("model"),
+					level = value("thinking");
+				const left = source(t, row.contents.model, group.name),
+					right = source(t, row.contents.thinking, group.name);
+				if (wide) {
+					const columns = (a: string, b: string, values: boolean) => {
+						const l = wrapNotice(a, m - 1),
+							r = wrapNotice(b, w - col - m);
+						for (let i = 0; i < Math.max(l.length, r.length); i++) {
+							const first = values && !own && !i ? prefix + label : "",
+								a = l[i] ?? "",
+								b = r[i] ?? "";
+							const parts = values
+								? [
+										...tagged(a),
+										part(" ".repeat(m - measure(a))),
+										...tagged(b).map((p) =>
+											p.tone === "warn" ? p : part(p.text, "violet"),
+										),
+									]
+								: [part(pad(a, m) + b, "sub")];
+							body.push(
+								line(
+									[
+										part(
+											pad(first, col),
+											on || groupRow ? "accent" : "ink",
+											on || groupRow,
+										),
+										...parts,
+									],
+									bg,
+								),
+							);
+						}
+					};
+					columns(model, level, true);
+					columns(left, right, false);
+				} else {
+					if (measure(model + level) + 3 <= w)
+						body.push(
+							line(
+								[
+									part("  "),
+									...tagged(model),
+									part(" ".repeat(w - 2 - measure(model + level))),
+									...tagged(level).map((p) =>
+										p.tone === "warn" ? p : part(p.text, "violet"),
+									),
+								],
+								bg,
+							),
+						);
+					else {
+						write("  " + model, "ink", bg);
+						write("  " + level, "violet", bg);
+					}
+					write(`${pad(t.model, 10)}${left}`, "sub", bg);
+					write(`Thinking  ${right}`, "sub", bg);
+				}
+			}
+			if (on) until = body.length;
+		}
+		function diagnostics(card: PresetEditor) {
+			const problems: string[] = [];
+			if (card.assignmentIssue)
+				problems.push(...readError(card.assignmentIssue));
+			for (const g of card.groups)
+				for (const row of g.roles)
+					if (row.blocked) {
+						const after = row.proposed;
+						problems.push(
+							`${row.role} · ${after.model.value ?? t.unknown} · ${after.thinking.value ?? t.unknown}`,
+						);
+						if (after.reason === errors.incompatible[0])
+							problems.push(
+								t.incompatible,
+								`${t.supported}: ${row.supported.join(", ")}`,
+								`${t.model} / Thinking`,
+							);
+						else problems.push(...warning(after, true));
+					}
+			return problems;
+		}
+		function forecast(card: PresetEditor) {
+			body.push(divider);
+			write(t.savedLaunch, "accent");
+			if (card.activePreset) write(t.presetProtocol, "warn");
+			for (const group of card.groups)
+				for (const row of group.roles) {
+					write(row.role, "accent", "group");
+					for (const field of fields) {
+						const label = field === "model" ? t.model : "Thinking";
+						const before = row.current[field],
+							after = row.proposed[field];
+						const fieldText = (
+							value: typeof before,
+							preset: PresetEditor["activePreset"],
+						) =>
+							[
+								value.value,
+								card.fileNotice && value.source === "unset"
+									? t.unknown
+									: source(t, value, group.name, preset),
+							]
+								.filter(Boolean)
+								.join(" · ");
+						const a = fieldText(before, card.activePreset),
+							b = fieldText(after, card.proposedPreset);
+						const tone = field === "model" ? "ink" : "violet";
+						const cell = Math.floor((w - 14) / 2);
+						if (wide && measure(a) < cell && measure(b) <= cell) {
+							write(pad("", 14) + pad(t.current, cell) + t.forecast, "sub");
+							write(pad(label, 14) + pad(a, cell) + b, tone);
+						} else {
+							write(`${label} · ${t.current} → ${t.forecast}`, "sub");
+							write(`${a} → ${b}`, tone);
+						}
+					}
+					for (const msg of warning(row.proposed, true)) write(msg, "warn");
+				}
+		}
+		function summary(d: Draft, problems: string[]) {
+			const { card } = d,
+				rename = card.operation === "rename";
+			const { changed, total, model, thinking } = card.impact;
+			const chosen = card.proposedPreset;
+			const lines = [...notice, ...problems];
+			if (card.nameIssue) lines.push(t[card.nameIssue]);
+			else if (!card.changed) lines.push(t.noChanges);
+			const result = [
+				...(rename
+					? [`${d.source} → ${safe(card.preset.name)}`, t.renameSummary]
+					: [safe(card.preset.name) || t.noName]),
+				...(!active(card) && !rename ? [t.inactiveSummary] : []),
+			];
+			if (chosen)
+				result.push(`${t.active} ${presetLabel(t, chosen)} · ${t.mine}`);
+			if (!rename && (d.query || d.folded.size)) result.push(t.filteredPreset);
+			result.push(
+				`${t.savedLaunch} · ${changed ? `${t.willChange} ${changed} ${t.of} ${total}` : t.unchanged}`,
+			);
+			if (active(card) && !rename) {
+				result.push(`${t.model}: ${model} · Thinking: ${thinking}`);
+				for (const g of card.groups)
+					for (const r of g.roles) {
+						const exceptions = fields.filter(
+							(k) =>
+								r.masked.includes(k) ||
+								(r.proposed[k].scope !== "session" &&
+									r.proposed[k].source.startsWith("role") &&
+									g.header?.changes.includes(k) &&
+									!r.changes.includes(k)),
+						);
+						if (exceptions.length)
+							result.push(
+								`${r.role}: ${exceptions.map((k) => `${k === "model" ? t.model : "Thinking"} · ${source(t, r.proposed[k], g.name, card.proposedPreset)}`).join(" · ")}`,
+							);
+					}
+			}
+			for (const msg of lines) write(msg, "warn");
+			write(`${t.mine} · ${t.allSessions}`, "accent");
+			write(t.audience, "sub");
+			for (const s of result) write(s);
+			const command = card.canRecheck ? t.recheck : t.save;
+			keys = hint(command);
+			action(command, true, !card.canSave && !card.canRecheck);
+			if (!card.canSave) {
+				const end = body.length;
+				if (end > h - head.length - 2) {
+					const command = body.pop();
+					if (command) body.unshift(command);
+					focus = 0;
+					until = 1;
+				}
+				return;
+			}
+			confirm = true;
+			focus = 0;
+			until = body.length;
+		}
+		function draftView(d: Draft) {
+			const { card } = d,
+				op = card.operation,
+				rename = op === "rename",
+				editing = op === "edit",
+				creating = !rename && !editing;
+			const id = safe(card.preset.name),
+				first = offset(d);
+			title(
+				rename
+					? t.rename
+					: editing
+						? `${t.editPreset} · ${id}`
+						: d.directCopy
+							? t.copy
+							: t.createPreset,
+				card.changed || creating ? t.draft : "",
+			);
+			const problems = diagnostics(card);
+			const review = d.cursor === first - 2;
+			if (review) summary(d, problems);
+			else {
+				if (!rename) query(d.query, t.searchPreset, d.searching);
+				if (d.directCopy) write(`${t.personalPreset} · ${d.source}`);
+				scope();
+				if (rename) {
+					write(`${t.personalPreset} · ${d.source}`);
+					write(t.renameHint, "sub");
+				}
+				if (d.directCopy) write(t.independentCopy, "sub");
+				if (!editing) {
+					if (d.cursor === 0) focus = body.length;
+					write(rename || d.directCopy ? t.newName : t.presetName);
+					const full = name ? safe(name.value) : id;
+					const field = tail(full, w - 3);
+					body.push(
+						line(
+							[
+								part(d.cursor === 0 ? "› " : "  ", "accent"),
+								part(
+									field || (!name ? t.exampleName : ""),
+									field ? "ink" : "sub",
+								),
+								part(name ? "▏" : "", "accent"),
+							],
+							"field",
+						),
+					);
+					if (name?.issue) write(t[name.issue], "warn");
+					if (d.cursor === 0) until = body.length;
+				}
+				if (name) keys = `Enter ${t.done}  Esc ${t.cancel}`;
+				if (!rename) {
+					const note = editing
+						? active(card)
+							? `${t.active} ${t.mine}. ${t.activeHint}`
+							: t.inactiveHint
+						: `${op === "copy" ? `${t.independent} ${d.source}.` : op === "current" ? t.snapshot : t.scratch} ${t.notActivated}`;
+					if (!d.directCopy) write(note, "sub");
+					write(t.contents, "sub");
+				}
+				action(t.save, false, !card.canSave);
+				if (editing && !card.changed) write(`  ${t.noChanges}`, "sub");
+				action(
+					card.changed || creating ? t.cancel : t.return,
+					d.cursor === first - 1,
+				);
+				if (card.changed || creating) write(t.unsaved, "sub");
+				for (const message of [...notice, ...problems]) write(message, "warn");
+			}
+			if (rename) return;
+			if (!review) {
+				body.push(divider);
+				write(t.onlyPreset, "accent");
+				write(t.difference, "warn");
+			}
+
+			if (wide)
+				write(
+					pad("  " + t.heading, 2 + Math.floor((w - 2) * 0.36)) +
+						pad(t.model, Math.floor((w - 2) * 0.35)) +
+						"Thinking",
+					"sub",
+				);
+			const rows = entries(d);
+			if (!rows.length) {
+				if (d.query) {
+					write(t.noResults);
+					action(t.clearSearch, d.cursor === first);
+				} else {
+					write(t.empty);
+					write(t.hint, "sub");
+				}
+			}
+			rows.forEach((e, i) => {
+				grid(e, d.cursor === first + i);
+			});
+			if (review) write(t.difference, "warn");
+			forecast(card);
+		}
+		function pickerView(d: Draft, editing: Item, p: Picker) {
+			const { entry } = editing,
+				row = rowFor(d.card, entry),
+				model = p.field === "model";
+			const name = entry.role ?? entry.group.name;
+			title(`${name} · ${model ? t.chooseModelTitle : "Thinking"}`);
+			if (model) query(p.query, t.searchModel);
+			head.push(text(t.mine, "accent"));
+			for (const row of wrapNotice(t.audience, w)) head.push(text(row, "sub"));
+			if (!model) {
+				const levels = `${t.levels} ${(row.blocked && row.proposed.reason === errors.incompatible[0] ? row.proposed : row.contents).model.value ?? t.unknown}`;
+				head.push(text(ellipsize(levels, w), "sub"));
+				if (measure(levels) > w) write(levels, "sub");
+			}
+			const list = options(d, editing, p);
+			if (!list.length) {
+				write(t.noMatch);
+				action(t.clearSearch, true);
+				return;
+			}
+			for (const [i, option] of list.entries()) {
+				const { value: v, issue, checked, unavailable } = option,
+					on = i === p.cursor;
+				const inherited = p.inherited.contents[p.field];
+				const inherit = inherited.source.startsWith("group")
+					? model
+						? t.groupModel
+						: t.groupThinking
+					: model
+						? t.removeModel
+						: t.removeThinking;
+				const label = unavailable
+					? t.choiceUnavailable
+					: v === "pi"
+						? model
+							? t.piModel
+							: t.piThinking
+						: (v ?? inherit);
+				action(
+					(checked && !unavailable && !issue ? "✓ " : "") + label,
+					on,
+					unavailable || !!issue,
+				);
+				if (unavailable && v) write(`  ${v}`, "warn");
+				if (issue)
+					for (const message of warning(issue, true)) write(message, "warn");
+				if (v === undefined)
+					write(
+						`  ${[inherited.value, source(t, inherited, entry.group.name)].filter(Boolean).join(" · ")}`,
+						"sub",
+					);
+				if (v === "pi" || v === "off")
+					write(`  ${v === "pi" ? t.piHint : t.offHint}`, "sub");
+				if (on) until = body.length;
+			}
+			keys = hint(t.select, !!p.query);
+		}
+		function itemView(d: Draft, editing: Item) {
+			if (picker) return pickerView(d, editing, picker);
+			const { entry, cursor } = editing;
+			const row = rowFor(d.card, entry);
+			const changed = itemChanged(d, editing);
+			title(
+				entry.role ?? `${t.group} · ${entry.group.name}`,
+				changed ? t.draft : "",
+			);
+			scope();
+			write(
+				t.itemHint.replace(
+					"{name}",
+					() => safe(d.card.preset.name) || t.createPreset,
+				),
+				"sub",
+			);
+			for (const [i, key] of fields.entries()) {
+				const f = row.contents[key],
+					label = i ? "Thinking" : t.model;
+				const value = f.value ?? t.piDefault;
+				const inline = measure(value + label) + 3 <= w;
+				action(inline ? pair(label, value, w - 2) : label, cursor === i);
+				if (!inline) write(`  ${value}`, i ? "violet" : "ink");
+				write(`  ${source(t, f, entry.group.name)}`, "sub");
+				if (cursor === i) {
+					until = body.length;
+					keys = hint(t.edit);
+				}
+			}
+			action(t.applyDraft, cursor === 2, !changed);
+			action(t.cancel, cursor === 3);
+			for (const msg of diagnostics(d.card)) write(msg, "warn");
+		}
+		if (discard !== undefined) {
+			title(t.exitQuestion);
+			write(t.exitHint);
+			action(t.stay, discard === 0);
+			action(t.exit, discard === 1);
+			confirm = true;
+			focus = 0;
+			until = body.length;
+		} else if (draft) {
+			if (item) itemView(draft, item);
+			else draftView(draft);
+		} else if (failure) {
+			title(t.presets, `Tab ${t.sections}`);
+			messages();
+			for (const s of readError(failure)) write(s, "warn");
+			action(t.retryRead, true);
+			keys = t.back;
+			focus = 0;
+		} else if (!library) {
+			title(t.presets);
+			write(t.loadingPresets);
+		} else if (start !== undefined) startView(library, start);
+		else libraryView(library);
+		const room = h - head.length - 2;
+		max = Math.max(0, body.length - room);
+		step = room - 1;
+		origin = Math.min(focus, Math.max(0, until - room));
+		const offsetY = page ?? origin;
+		if (confirm && until > room)
+			return {
+				view: [text(w >= 118 && h >= 44 ? t.limit : t.enlarge, "warn")],
+				confirmed: false,
+			};
+		const range = `PgUp/PgDn ${offsetY + 1}–${Math.min(body.length, offsetY + room)}/${body.length}`;
+		head.push(
+			max
+				? text(
+						pair("─".repeat(Math.max(0, w - measure(range) - 1)), range, w),
+						"sub",
+					)
+				: divider,
+		);
+		const visible = body.slice(offsetY, offsetY + room);
+		// The complete summary must precede its command, even when details continue below.
+		if (confirm && draft && discard === undefined && page === undefined) {
+			const command = visible.splice(until - 1, 1)[0];
+			const rule = head.pop();
+			head.push(...visible.splice(0, until - 1), rule ?? divider);
+			if (command) visible.push(command);
+		}
+		if (page !== undefined) keys = `Enter ${t.focus}  ${t.back}`;
+		else if (locked) keys = `↑↓  ${t.back}`;
+		return {
+			view: [...head, ...visible, listKeys(keys)],
+			confirmed: confirm && page === undefined,
+		};
+	}
+	return {
+		load,
+		input,
+		render,
+		get listing() {
+			return !draft && start === undefined;
+		},
+		reset() {
+			page = undefined;
+		},
+		failed() {
+			if (draft) notice = [translate().writeFailed];
+			else failure = { reason: errors.failed[0] };
+		},
+	};
+}

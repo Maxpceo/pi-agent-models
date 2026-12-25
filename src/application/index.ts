@@ -4,15 +4,26 @@ import {
 	assess,
 	buildCatalog,
 	type CatalogEntry,
+	capturePreset,
 	changedAssignments,
 	differences,
 	type Field,
 	type Layer,
 	modelRestriction,
+	type PresetSelection,
+	type PresetSource,
+	presetSelection,
 	type Rules,
 	type Selection,
 	select,
 } from "../domain/index.js";
+import {
+	type PresetGroup,
+	type PresetRow,
+	presetForecast,
+} from "./preset-forecast.js";
+
+export type { PresetGroup, PresetRow } from "./preset-forecast.js";
 export type Context = {
 	project: string;
 	cwd: string;
@@ -142,6 +153,7 @@ export function createLiveSession() {
 }
 export type LiveSession = ReturnType<typeof createLiveSession>;
 export type List = Version & {
+	activePreset?: ActivePreset;
 	kind: "list";
 	fileNotice?: FileNotice;
 	groups: Group[];
@@ -152,6 +164,18 @@ type OpenResult = Editor | (Denied & { affected?: string[] });
 type SaveResult = SaveStatus | Editor | Denied;
 type LayerError = "changed" | "invalidJson" | "unreadable" | "version" | "type";
 type PersonalError = (typeof personalErrors)[LayerError];
+export type Preset = Required<Layer> & { name: string };
+type Permanent =
+	| null
+	| { kind: "named"; id: string }
+	| { kind: "forceAllModel"; model: string; thinking?: string };
+export type LibraryDocument = Required<Layer> & {
+	version: 2;
+	presets: Record<string, Preset>;
+	permanent: Permanent;
+};
+export type PersonalDocument =
+	(Required<Layer> & { version: 1 }) | LibraryDocument;
 type Read =
 	| { raw: string; document: unknown }
 	| { error: "changed" | "invalidJson" | "unreadable"; line?: number }
@@ -163,6 +187,7 @@ export type Publication = {
 	published: (raw: string) => void;
 };
 export type Storage = {
+	newPresetId: () => string;
 	acquireEditor: (
 		project: Project,
 	) => Promise<(() => void) | LockError | "editorBusy">;
@@ -181,7 +206,7 @@ export type Storage = {
 	replace: (
 		project: Project,
 		previous: string | null,
-		next: Required<Layer>,
+		next: PersonalDocument,
 		scope?: FileScope,
 		publication?: Publication,
 	) => Promise<
@@ -212,8 +237,8 @@ type Assignment = Partial<Record<Field, string>>;
 type Projection = {
 	before: Assignment;
 	assignment: Assignment;
-	current: Description;
-	proposed: Description;
+	current: PresetRow["current"];
+	proposed: PresetRow["proposed"];
 };
 function impact(card: Editor) {
 	function row(p: Projection) {
@@ -228,12 +253,14 @@ function impact(card: Editor) {
 	}
 	return JSON.stringify([
 		card.importsProject,
+		card.activePreset,
 		card.destination,
 		row(card),
 		card.members.map((m) => [m.role, row(m)]),
 	]);
 }
 export type Editor = Projection & {
+	activePreset?: ActivePreset;
 	scope: EditScope;
 	destination: string | null;
 	changed: boolean;
@@ -256,7 +283,50 @@ export type Editor = Projection & {
 	edit: (edit: Edit) => Promise<Editor>;
 	save: (options?: Review) => Promise<SaveResult>;
 };
+export type PresetStart =
+	| { kind: "current" | "empty" }
+	| { kind: "copy" | "edit" | "rename"; id: string };
+type ActivePreset =
+	| null
+	| (NonNullable<Permanent> & { scope: "personal" } & (
+				| { kind: "named"; name: string }
+				| { kind: "forceAllModel" }
+			));
+type Issue = { reason: string; fix: string };
+export type PresetLibrary = {
+	kind: "library";
+	destination: string;
+	presets: { id: string; name: string }[];
+	activePreset: ActivePreset;
+	open: (start: PresetStart) => Promise<PresetEditor | Denied>;
+};
+export type PresetEditor = {
+	kind: "preset";
+	operation: PresetStart["kind"];
+	scope: "personal";
+	destination: string;
+	id: string;
+	before: Preset;
+	preset: Preset;
+	nameIssue: "blank" | "taken" | null;
+	assignmentIssue?: Issue;
+	activePreset: ActivePreset;
+	proposedPreset: ActivePreset;
+	groups: PresetGroup[];
+	impact: { total: number; changed: number; model: number; thinking: number };
+	models: { id: string; issue: Issue | null }[];
+	changed: boolean;
+	canSave: boolean;
+	canRecheck: boolean;
+	fileNotice?: FileNotice;
+	edit: (
+		edit: { name: string } | (Subject & Omit<Edit, "member">),
+	) => Promise<PresetEditor>;
+	cancel: () => void;
+	save: (options?: Review) => Promise<SaveStatus | PresetEditor | Denied>;
+};
 type Selected = {
+	activePreset?: ActivePreset;
 	response: Preview | Denied;
 	group: string | null;
 	fileNotice?: FileNotice;
@@ -297,6 +367,7 @@ type MenuReader = {
 	selected: (input: unknown) => Promise<Selected>;
 };
 export type EditorSession = MenuReader & {
+	library: (input: ListInput) => Promise<PresetLibrary | Denied>;
 	git: boolean;
 	close: () => void;
 	language?: () => Promise<LanguageState>;
@@ -402,6 +473,7 @@ function valid<M extends Mode>(o: unknown, mode: M): o is Request<M> {
 	return text(o.project) && !custom && "catalog" in o;
 }
 type Snapshot = ReturnType<typeof buildCatalog> & {
+	personal: PersonalDocument | null;
 	location: Project | null;
 	previous: Record<FileScope, string | null>;
 	sessionRevision: number;
@@ -443,6 +515,10 @@ export const errors = {
 	invalidPersonal: [
 		"Invalid personal settings JSON",
 		"Repair the personal settings file.",
+	],
+	presetProtocol: [
+		"Protocol v1 cannot describe an active preset",
+		"Use a preset-compatible protocol and adapter.",
 	],
 	personalVersion: [
 		"Unsupported personal settings version",
@@ -502,13 +578,23 @@ export const errors = {
 		"Provide one catalog role and protocol v1 input. Use drafts only for preview.",
 	],
 } as const;
-const blockedByPersonal = ({ model, thinking }: Fields) =>
+const blockedByPersonal = ({
+	model,
+	thinking,
+}: Record<Field, PresetSelection>) =>
 	model.scope !== "session" || thinking.scope !== "session";
+function ordinaryFields(
+	fields: Record<Field, PresetSelection>,
+): fields is Fields {
+	return fields.model.preset === null && fields.thinking.preset === null;
+}
+const blockedByShared = ({ model, thinking }: Record<Field, PresetSelection>) =>
+	!model.scope || !thinking.scope;
 const modelId = (id: string) =>
 	/^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+$/.test(id);
 const level = (v: string) =>
 	["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(v);
-function action(field: Selection): Action {
+function action(field: Pick<Selection, "value">): Action {
 	return field.value === null
 		? { action: "omit" }
 		: { action: "send", value: field.value };
@@ -611,26 +697,128 @@ function packOverlay(
 			: undefined,
 	};
 }
-function loadLayer(
+function validMaps(
+	doc: Record<string, unknown>,
+): doc is Record<string, unknown> & Required<Layer> {
+	return (
+		record(doc.roles) &&
+		record(doc.groups) &&
+		validLayer({ roles: doc.roles, groups: doc.groups })
+	);
+}
+export function presetNameIssue(name: unknown, taken: ReadonlySet<string>) {
+	if (typeof name !== "string" || !name.trim()) return "blank";
+	return taken.has(name) ? "taken" : null;
+}
+function presetShape(value: unknown): value is Preset {
+	return (
+		record(value) &&
+		only(value, ["name", "roles", "groups"]) &&
+		typeof value.name === "string" &&
+		validMaps(value)
+	);
+}
+function validPresets(value: unknown): value is Record<string, Preset> {
+	if (!record(value)) return false;
+	const names = new Set<string>();
+	for (const [id, preset] of Object.entries(value)) {
+		if (
+			!text(id) ||
+			!presetShape(preset) ||
+			presetNameIssue(preset.name, names)
+		)
+			return false;
+		names.add(preset.name);
+	}
+	return true;
+}
+function validPermanent(
+	value: unknown,
+	presets: Record<string, Preset>,
+): value is Permanent {
+	if (value === null) return true;
+	if (!record(value)) return false;
+	if (value.kind === "named")
+		return (
+			only(value, ["kind", "id"]) &&
+			text(value.id) &&
+			Object.hasOwn(presets, value.id)
+		);
+	return (
+		value.kind === "forceAllModel" &&
+		only(value, ["kind", "model", "thinking"]) &&
+		typeof value.model === "string" &&
+		modelId(value.model) &&
+		(!("thinking" in value) ||
+			(typeof value.thinking === "string" && level(value.thinking)))
+	);
+}
+export function readSettings(
 	read: Read,
-	options: Assignments,
 	scope: FileScope,
-): LayerError | null {
+): PersonalDocument | LayerError | null {
 	if (read === null) return null;
 	if ("error" in read) return read.error;
 	const doc = read.document;
+	if (!record(doc)) return "type";
+	if (doc.version !== 1 && !(scope === "personal" && doc.version === 2))
+		return "version";
+	if (!validMaps(doc)) return "type";
+	const maps = { roles: doc.roles, groups: doc.groups };
+	if (doc.version === 1)
+		return only(doc, ["version", "roles", "groups"])
+			? { version: 1, ...maps }
+			: "type";
 	if (
-		!record(doc) ||
-		!only(doc, ["version", "roles", "groups"]) ||
-		!record(doc.roles) ||
-		!record(doc.groups)
+		!only(doc, ["version", "roles", "groups", "presets", "permanent"]) ||
+		!validPresets(doc.presets) ||
+		!validPermanent(doc.permanent, doc.presets)
 	)
 		return "type";
-	if (doc.version !== 1) return "version";
-	const data = { roles: doc.roles, groups: doc.groups };
-	if (!validLayer(data)) return "type";
-	options[scope] = data;
-	return null;
+	return {
+		version: 2,
+		...maps,
+		presets: doc.presets,
+		permanent: doc.permanent,
+	};
+}
+export type PresetChange =
+	| { kind: "create" | "edit"; id: string; preset: Preset }
+	| { kind: "rename"; id: string; name: string };
+// Only a confirmed preset change upgrades a v1 document. Never derive identity from the name.
+export function changePreset(
+	base: PersonalDocument | null,
+	change: PresetChange,
+): LibraryDocument | "type" | "changed" | "blank" | "taken" {
+	const { id } = change;
+	if (!text(id)) return "type";
+	const presets = base?.version === 2 ? base.presets : {};
+	if (Object.hasOwn(presets, id) !== (change.kind !== "create"))
+		return "changed";
+	const current = presets[id];
+	const preset =
+		change.kind === "rename"
+			? { ...current, name: change.name }
+			: change.preset;
+	if (!presetShape(preset)) return "type";
+	const names = new Set(
+		Object.entries(presets)
+			.filter(([key]) => key !== id)
+			.map(([, item]) => item.name),
+	);
+	const issue = presetNameIssue(preset.name, names);
+	if (issue) return issue;
+	const previous = structuredClone(base);
+	return {
+		version: 2,
+		roles: previous?.roles ?? {},
+		groups: previous?.groups ?? {},
+		presets: {
+			...(previous?.version === 2 ? previous.presets : {}),
+			[id]: structuredClone(preset),
+		},
+		permanent: previous?.version === 2 ? previous.permanent : null,
+	};
 }
 const personalErrors = {
 	changed: "changed",
@@ -646,9 +834,72 @@ const sharedErrors = {
 	type: "sharedType",
 	version: "sharedVersion",
 } as const;
+function presetRefusal() {
+	return { ...select({}, null, null), ...diagnostic("presetProtocol") };
+}
+const transient = [
+	"failed",
+	"untrusted",
+	"unverified",
+	"offline",
+	"unavailable",
+	"invalidRules",
+	"unreadableRules",
+] as const;
 function diagnostic(issue: keyof typeof errors | FileNotice) {
 	const [reason, fix] = errors[typeof issue === "string" ? issue : issue.code];
 	return { reason, fix: typeof issue === "string" ? fix : fix + issue.address };
+}
+function libraryState(personal: PersonalDocument | null) {
+	const presets = personal?.version === 2 ? personal.presets : {};
+	const permanent = personal?.version === 2 ? personal.permanent : null;
+	let activePreset: ActivePreset = null;
+	let source: PresetSource | null = null;
+	if (permanent?.kind === "named") {
+		const layer = presets[permanent.id];
+		if (!layer) throw Error("Missing validated preset");
+		activePreset = { ...permanent, scope: "personal", name: layer.name };
+		source = { kind: "named", layer };
+	} else if (permanent) {
+		activePreset = { ...permanent, scope: "personal" };
+		source = permanent;
+	}
+	return { presets, source, activePreset };
+}
+function editedMap(
+	draft: Layer,
+	before: Layer,
+	kind: keyof Layer,
+	key: string,
+	{ field, value, undo }: Edit,
+) {
+	if (undo && Object.hasOwn(before[kind] ?? {}, key))
+		return { ...draft[kind], [key]: { ...before[kind]?.[key] } };
+	const pair = { ...draft[kind]?.[key] };
+	if (field) {
+		if (value === undefined) delete pair[field];
+		else pair[field] = value;
+	}
+	const map = { ...draft[kind], [key]: pair };
+	if (!field || !Object.keys(pair).length) delete map[key];
+	return map;
+}
+function presetEdit(
+	draft: Preset,
+	before: Preset,
+	edit: Parameters<PresetEditor["edit"]>[0],
+	snapshot: Snapshot,
+) {
+	if ("name" in edit) return { ...draft, name: edit.name };
+	const kind = "role" in edit ? "roles" : "groups";
+	const key = "role" in edit ? edit.role : edit.group;
+	if (
+		"role" in edit
+			? !snapshot.members.has(key)
+			: ![...snapshot.members.values()].includes(key)
+	)
+		throw Error("Unknown preset subject");
+	return { ...draft, [kind]: editedMap(draft, before, kind, key, edit) };
 }
 function sourceError(snapshot: Snapshot) {
 	const notice = snapshot.fileNotice;
@@ -672,7 +923,7 @@ function sameProject(a: Project, b: Project) {
 		a.taskRoot === b.taskRoot
 	);
 }
-function ownership(
+export function ownership(
 	project: Project,
 	release: () => void,
 	signal?: AbortSignal,
@@ -738,6 +989,55 @@ function receipt(owner: Ownership, read: () => Promise<Read>) {
 			}),
 	};
 }
+type Install = (
+	next: PersonalDocument,
+	valid?: () => boolean,
+) => ReturnType<Storage["replace"]>;
+// One receipt per reviewed revision: a retry verifies an acknowledged rename instead of writing again.
+export function fileRevision(
+	store: Storage,
+	owner: Ownership,
+	scope: FileScope,
+	previous: string | null,
+) {
+	const project = owner.project;
+	const file =
+		scope === "personal" ? project.personalFile : store.sharedFile(project);
+	const proof = receipt(owner, () => store.read(file));
+	return async function confirm<T>(recheck: (install: Install) => Promise<T>) {
+		if (!owner.active()) return "writeFailed" as const;
+		try {
+			return await store.lock(
+				project,
+				async () => {
+					if (!owner.active()) return "writeFailed" as const;
+					if (proof.pending()) return proof.verify();
+					return recheck((next, valid) =>
+						proof.write((publication) =>
+							store.replace(
+								project,
+								previous,
+								next,
+								scope,
+								valid
+									? {
+											active: () => publication.active() && valid(),
+											begin: () => valid() && publication.begin(),
+											published: publication.published,
+										}
+									: publication,
+							),
+						),
+					);
+				},
+				owner.active,
+			);
+		} catch {
+			return proof.verify();
+		}
+	};
+}
+
 function languageMode(data: Read): LanguageMode | null {
 	if (data === null) return "auto";
 	if ("error" in data) return null;
@@ -935,6 +1235,7 @@ export function createOperations(
 			assignments.session = layer;
 		}
 		const previous: Snapshot["previous"] = { personal: null, project: null };
+		let personal: PersonalDocument | null = null;
 		let personalError: PersonalError | null = null;
 		let fileNotice: FileNotice | undefined;
 		if (location && storage) {
@@ -943,18 +1244,30 @@ export function createOperations(
 				storage.read(location.personalFile),
 				storage.read(path),
 			]);
-			const mineIssue = loadLayer(mine, assignments, "personal");
-			if (mineIssue) personalError = personalErrors[mineIssue];
-			if (mine && "raw" in mine) previous.personal = mine.raw;
-			const issue = loadLayer(shared, assignments, "project");
-			if (issue) {
+			const document = readSettings(mine, "personal");
+			if (typeof document === "string")
+				personalError = personalErrors[document];
+			else if (document) {
+				personal = document;
+				assignments.personal = {
+					roles: document.roles,
+					groups: document.groups,
+				};
+				if (mine && "raw" in mine) previous.personal = mine.raw;
+			}
+			const sharedDocument = readSettings(shared, "project");
+			if (typeof sharedDocument === "string") {
 				delete assignments.project;
 				const line = shared && "error" in shared ? shared.line : undefined;
 				fileNotice = {
-					code: sharedErrors[issue],
+					code: sharedErrors[sharedDocument],
 					address: line ? `${path}:${line}` : path,
 				};
-			} else if (shared && "raw" in shared) {
+			} else if (sharedDocument && shared && "raw" in shared) {
+				assignments.project = {
+					roles: sharedDocument.roles,
+					groups: sharedDocument.groups,
+				};
 				previous.project = shared.raw;
 				const copy = await storage
 					.remember(location, shared.raw, owner?.active)
@@ -969,10 +1282,18 @@ export function createOperations(
 				delete assignments.project;
 			}
 		}
+		if (mode === "launch" && personal?.version === 2 && personal.permanent)
+			return {
+				...version,
+				kind: "denied",
+				role: role ?? null,
+				...presetRefusal(),
+			};
 		const result = await run(
 			{
 				...membership,
 				location,
+				personal,
 				personalError,
 				previous,
 				sessionRevision: temporary?.revision ?? 0,
@@ -1001,10 +1322,10 @@ export function createOperations(
 			return deny("project");
 		return result;
 	}
-	async function check(
+	async function check<S extends PresetSelection>(
 		snapshot: Snapshot,
 		role: string | null,
-		fields: Fields,
+		fields: Record<Field, S>,
 		levels?: string[],
 	) {
 		const deny = (code: keyof typeof errors, known = fields, suffix = "") => ({
@@ -1016,7 +1337,7 @@ export function createOperations(
 		if (snapshot.personalError && blockedByPersonal(fields))
 			return deny(snapshot.personalError);
 		const problemFile = sourceError(snapshot);
-		if (problemFile && (!model.scope || !thinking.scope))
+		if (problemFile && blockedByShared(fields))
 			return { ...fields, ...diagnostic(problemFile) };
 		if (model.value !== null && !modelId(model.value))
 			return deny("invalidModel");
@@ -1055,6 +1376,23 @@ export function createOperations(
 			actions,
 		};
 	}
+	async function describeEditor(
+		snapshot: Snapshot,
+		role: string | null,
+		fields: Record<Field, PresetSelection>,
+		isolated: boolean,
+		levels?: string[],
+	): Promise<Projection["proposed"]> {
+		const result = await check(
+			isolated ? { ...snapshot, fileNotice: undefined } : snapshot,
+			role,
+			fields,
+			levels,
+		);
+		return "reason" in result
+			? result
+			: { model: result.model, thinking: result.thinking };
+	}
 	async function describe(
 		snapshot: Snapshot,
 		role: string | null,
@@ -1071,7 +1409,9 @@ export function createOperations(
 			"list",
 			async (snapshot): Promise<List> => {
 				const { assignments, malformed, conflicts, members } = snapshot;
+				const { activePreset } = libraryState(snapshot.personal);
 				async function listEntry(role: string | null, group: string | null) {
+					if (activePreset) return presetRefusal();
 					const entry = await describe(snapshot, role, assignments, group);
 					// A field error may precede project verification in the launch
 					// diagnostic. In the list an unscoped field needs the read failure.
@@ -1104,6 +1444,7 @@ export function createOperations(
 				return {
 					...version,
 					kind: "list",
+					...(activePreset ? { activePreset } : {}),
 					...(snapshot.fileNotice ? { fileNotice: snapshot.fileNotice } : {}),
 					groups,
 					malformed,
@@ -1124,6 +1465,13 @@ export function createOperations(
 			async (snapshot, input): Promise<Selected> => {
 				const { role } = input;
 				const group = snapshot.members.get(role) ?? null;
+				const { activePreset } = libraryState(snapshot.personal);
+				if (activePreset)
+					return {
+						group,
+						activePreset,
+						response: { ...version, kind: "denied", role, ...presetRefusal() },
+					};
 				return {
 					group,
 					...(snapshot.fileNotice ? { fileNotice: snapshot.fileNotice } : {}),
@@ -1215,21 +1563,19 @@ export function createOperations(
 				revision: number;
 				previous: string | null;
 				changed: boolean;
-				proof: ReturnType<typeof receipt> | null;
+				confirm: ReturnType<typeof fileRevision> | null;
 			};
 			async function save(
 				pending: PendingSave,
 				review: Review,
 			): Promise<SaveResult> {
-				if (!owner.active()) return "writeFailed";
-				async function recheck(): Promise<SaveResult> {
+				async function recheck(install?: Install): Promise<SaveResult> {
 					if (!owner.active()) return "writeFailed";
-					if (pending.proof?.pending()) return pending.proof.verify();
 					for (let attempt = 1; ; attempt++) {
 						const result = await prepare(
 							input,
 							"list",
-							(fresh) => commit(fresh, pending, review),
+							(fresh) => commit(fresh, pending, review, install),
 							owner,
 						);
 						if (
@@ -1241,19 +1587,15 @@ export function createOperations(
 							return result;
 					}
 				}
-				try {
-					// The file write lock prepares personal storage. Session revisions use an in-memory compare-and-replace instead.
-					return scope === "session"
-						? await recheck()
-						: await store.lock<SaveResult>(project, recheck, owner.active);
-				} catch {
-					return pending.proof?.verify() ?? "writeFailed";
-				}
+				if (pending.confirm) return pending.confirm(recheck);
+				// In-memory session revisions never acquire the file lock.
+				return recheck().catch(() => "writeFailed" as const);
 			}
 			async function commit(
 				fresh: Snapshot,
 				pending: PendingSave,
 				review: Review,
+				install?: Install,
 			): Promise<SaveResult> {
 				if ("error" in fresh.verification)
 					return refuse(fresh.verification.error);
@@ -1282,15 +1624,6 @@ export function createOperations(
 					: pending.draft;
 				if (!validLayer(draft)) return refuse(invalid);
 				const checked = await forecast(fresh, draft);
-				const transient = [
-					"failed",
-					"untrusted",
-					"unverified",
-					"offline",
-					"unavailable",
-					"invalidRules",
-					"unreadableRules",
-				] as const;
 				let retry: Denied | undefined;
 				for (const row of [
 					{ role, proposed: checked.proposed },
@@ -1308,7 +1641,7 @@ export function createOperations(
 					if (!code) return checked;
 					retry ??= {
 						...refuse(code),
-						...row.proposed,
+						...(ordinaryFields(row.proposed) ? row.proposed : {}),
 						role: row.role,
 					};
 				}
@@ -1325,19 +1658,14 @@ export function createOperations(
 						? "saved"
 						: "changed";
 				}
-				if (!pending.proof) return "writeFailed";
-				return pending.proof.write((publication) =>
-					store.replace(
-						project,
-						pending.previous,
-						{
-							roles: draft.roles ?? {},
-							groups: draft.groups ?? {},
-						},
-						scope,
-						publication,
-					),
-				);
+				if (!install) return "writeFailed";
+				return install({
+					...(scope === "personal" && fresh.personal?.version === 2
+						? fresh.personal
+						: { version: 1 as const }),
+					roles: draft.roles ?? {},
+					groups: draft.groups ?? {},
+				});
 			}
 			async function forecast(
 				snapshot: Snapshot,
@@ -1347,39 +1675,46 @@ export function createOperations(
 				const base = snapshot.assignments[scope] ?? {};
 				const options = { ...snapshot.assignments, [scope]: draft };
 				const levels: string[] = [];
-				const current = await describe(
-					snapshot,
-					role,
-					snapshot.assignments,
-					group,
-				);
-				const result = await check(
-					snapshot,
-					role,
-					select(options, role, group),
-					levels,
-				);
-				const proposed: Description =
-					"reason" in result
-						? result
-						: { model: result.model, thinking: result.thinking };
+				const { activePreset, source } = libraryState(snapshot.personal);
+				const permanent = scope === "session" ? source : null;
+				async function projection(id: string | null, supported?: string[]) {
+					const resolve = (assignments: Assignments, levels?: string[]) =>
+						describeEditor(
+							snapshot,
+							id,
+							presetSelection(assignments, permanent, id, group),
+							!!permanent,
+							levels,
+						);
+					const current = await resolve(snapshot.assignments);
+					const proposed = await resolve(options, supported);
+					// With a permanent preset only changed role pairs can introduce an incompatibility.
+					if (
+						permanent &&
+						proposed.reason === errors.incompatible[0] &&
+						(id === null ||
+							(current.model.value === proposed.model.value &&
+								current.thinking.value === proposed.thinking.value))
+					) {
+						return {
+							current,
+							proposed: { model: proposed.model, thinking: proposed.thinking },
+						};
+					}
+					return { current, proposed };
+				}
+				const { current, proposed } = await projection(role, levels);
 				const members =
 					role === null
 						? await Promise.all(
 								membership.map(async ([id]) => {
-									const member = await describe(snapshot, id, options, group);
+									const member = await projection(id);
 									return {
 										role: id,
 										before: { ...base.roles?.[id] },
 										assignment: { ...draft.roles?.[id] },
-										current: await describe(
-											snapshot,
-											id,
-											snapshot.assignments,
-											group,
-										),
-										proposed: member,
-										differences: differences(member, proposed),
+										...member,
+										differences: differences(member.proposed, proposed),
 										...(scope === "project" &&
 										(base.roles?.[id] || draft.roles?.[id])
 											? {
@@ -1423,12 +1758,13 @@ export function createOperations(
 					revision: snapshot.sessionRevision,
 					previous: scope === "session" ? null : snapshot.previous[scope],
 					changed,
-					proof:
-						destination === null
+					confirm:
+						scope === "session"
 							? null
-							: receipt(owner, () => store.read(destination)),
+							: fileRevision(store, owner, scope, snapshot.previous[scope]),
 				};
 				const card: Editor = {
+					activePreset,
 					name,
 					scope,
 					before: { ...base[kind]?.[name] },
@@ -1448,7 +1784,8 @@ export function createOperations(
 					levels,
 					models: ids,
 					canSave: valid && changed,
-					async edit({ member, field, value, undo }) {
+					async edit(edit) {
+						const { member, field } = edit;
 						if (
 							member !== undefined &&
 							!members.some((row) => row.role === member)
@@ -1456,16 +1793,7 @@ export function createOperations(
 							throw Error("Unknown group member");
 						const kind = role !== null || member ? "roles" : "groups";
 						const id = member ?? name;
-						const pair = { ...draft[kind]?.[id] };
-						if (field) {
-							if (value === undefined) delete pair[field];
-							else pair[field] = value;
-						}
-						const map = { ...draft[kind], [id]: pair };
-						if (!field || !Object.keys(pair).length) delete map[id];
-
-						if (undo && Object.hasOwn(base[kind] ?? {}, id))
-							map[id] = { ...base[kind]?.[id] };
+						const map = editedMap(draft, base, kind, id, edit);
 						return forecast(
 							snapshot,
 							{ ...draft, [kind]: map },
@@ -1481,6 +1809,291 @@ export function createOperations(
 				return card;
 			}
 			return forecast(initial, initial.assignments[scope] ?? {});
+		}
+	}
+	function library(
+		raw: ListInput,
+		store: Storage,
+		choices: Models,
+		owner: Ownership,
+	) {
+		const input = structuredClone(raw);
+		const destination = owner.project.personalFile;
+		const refuse = (issue: keyof typeof errors | FileNotice): Denied => ({
+			...version,
+			kind: "denied",
+			role: null,
+			...select({}, null, null),
+			...diagnostic(issue),
+		});
+		return prepare(
+			input,
+			"list",
+			async (snapshot): Promise<PresetLibrary | Denied> => {
+				if (snapshot.personalError)
+					return {
+						...refuse(snapshot.personalError),
+						fix: `${errors[snapshot.personalError][1]} ${destination}`,
+					};
+				if (!snapshot.location) return refuse("project");
+				const { presets, activePreset } = libraryState(snapshot.personal);
+				return {
+					kind: "library",
+					destination,
+					activePreset,
+					presets: Object.entries(presets).map(([id, preset]) => ({
+						id,
+						name: preset.name,
+					})),
+					open(start) {
+						const seed = structuredClone(start);
+						return prepare(
+							input,
+							"list",
+							(initial) =>
+								initialize(initial, seed, snapshot.previous.personal),
+							owner,
+						);
+					},
+				};
+			},
+			owner,
+		);
+
+		async function initialize(
+			initial: Snapshot,
+			start: PresetStart,
+			previous: string | null,
+		): Promise<PresetEditor | Denied> {
+			if (initial.personalError) return refuse(initial.personalError);
+			if (!initial.location) return refuse("project");
+			if (initial.previous.personal !== previous) return refuse("changed");
+			const { presets, activePreset, source } = libraryState(initial.personal);
+			if ("id" in start && !Object.hasOwn(presets, start.id))
+				return refuse("changed");
+			const editing = start.kind === "edit" || start.kind === "rename";
+			const id = editing ? start.id : store.newPresetId();
+			if (!text(id) || (!editing && Object.hasOwn(presets, id)))
+				return refuse("changed");
+			const editingActive =
+				activePreset?.kind === "named" && activePreset.id === id;
+			const issue = sourceError(initial);
+			if (start.kind === "current" && !source && issue) {
+				for (const [role, group] of initial.members) {
+					if (blockedByShared(select(initial.assignments, role, group)))
+						return refuse(issue);
+				}
+			}
+			const seed = "id" in start ? presets[start.id] : undefined;
+			const before: Preset = {
+				...(start.kind === "current"
+					? capturePreset(initial.assignments, source, initial.members)
+					: structuredClone(seed ?? { roles: {}, groups: {} })),
+				name: editing && seed ? seed.name : "",
+			};
+			if (!presetShape(before)) return refuse("personalType");
+			let ids: string[];
+			try {
+				ids = (await choices()).filter((id) => text(id) && modelId(id));
+			} catch {
+				return refuse("failed");
+			}
+			let ended = false;
+			let saving = false;
+			function stale(fresh: Snapshot) {
+				if (fresh.personalError) return fresh.personalError;
+				if (fresh.previous.personal !== previous) return "changed";
+				if (
+					!fresh.location ||
+					fresh.members.size !== initial.members.size ||
+					[...initial.members].some(
+						([name, group]) => fresh.members.get(name) !== group,
+					)
+				)
+					return "conflict";
+				return null;
+			}
+			async function review(
+				snapshot: Snapshot,
+				draft: Preset,
+				outdated?: { issue: Issue; retryRead: boolean },
+			) {
+				const change: PresetChange =
+					start.kind === "rename"
+						? { kind: "rename", id, name: draft.name }
+						: { kind: editing ? "edit" : "create", id, preset: draft };
+				const supplied = snapshot.assignments.personal ?? {};
+				// With no file, the supplied personal layer is the ordinary settings baseline.
+				const base = snapshot.personal ?? {
+					version: 1,
+					roles: supplied.roles ?? {},
+					groups: supplied.groups ?? {},
+				};
+				const next =
+					snapshot.personal || validLayer(supplied)
+						? changePreset(base, change)
+						: "type";
+				const nameIssue = next === "blank" || next === "taken" ? next : null;
+				const changed =
+					before.name !== draft.name || changedAssignments(before, draft);
+				const proposedPreset = editingActive
+					? { ...activePreset, name: draft.name }
+					: activePreset;
+				const restriction = (model: string) => {
+					const verification = snapshot.verification;
+					const issue =
+						"error" in verification
+							? verification.error
+							: modelRestriction(model, verification.rules);
+					return issue ? diagnostic(issue) : null;
+				};
+				const models = ids.map((id) => ({ id, issue: restriction(id) }));
+				let assignmentIssue: Issue | null =
+					outdated?.issue ??
+					(next === "type" ? diagnostic("personalType") : null);
+				for (const kind of ["roles", "groups"] as const) {
+					for (const [key, { model }] of Object.entries(draft[kind])) {
+						if (model && model !== "pi" && model !== before[kind][key]?.model)
+							assignmentIssue ??= restriction(model);
+					}
+				}
+				const { groups, impact } = await presetForecast(
+					snapshot.members,
+					snapshot.assignments,
+					source,
+					draft,
+					editingActive,
+					async (role, fields, isolated) => {
+						const levels: string[] = [];
+						const description = await describeEditor(
+							snapshot,
+							role,
+							fields,
+							isolated,
+							levels,
+						);
+						return { description, levels };
+					},
+				);
+				const blocked = groups.flatMap((group) =>
+					group.roles.filter((row) => row.blocked),
+				);
+				const validDraft = changed && typeof next !== "string";
+				const canSave = validDraft && !assignmentIssue && !blocked.length;
+				const retryable = (issue: Partial<Issue>) =>
+					transient.some((code) => issue.reason === errors[code][0]);
+				const canRecheck =
+					validDraft &&
+					!canSave &&
+					(!assignmentIssue ||
+						outdated?.retryRead ||
+						retryable(assignmentIssue)) &&
+					blocked.every((row) => retryable(row.proposed));
+				const fileNotice = activePreset ? undefined : sourceError(snapshot);
+				const stamp = JSON.stringify([
+					snapshot.sessionRevision,
+					groups,
+					assignmentIssue,
+				]);
+				const confirm = fileRevision(store, owner, "personal", previous);
+				async function commit(
+					fresh: Snapshot,
+					install: Install,
+					previewOnly: boolean,
+				): Promise<SaveStatus | PresetEditor> {
+					const issue = stale(fresh);
+					if (issue)
+						return fresh.personalError === "changed"
+							? "unstablePersonal"
+							: issue;
+					const checked = await review(fresh, draft);
+					if (
+						previewOnly ||
+						!checked.editor.canSave ||
+						stamp !== checked.stamp ||
+						typeof checked.next === "string"
+					)
+						return checked.editor;
+					const valid = () =>
+						!ended &&
+						(memory?.read(owner.project)?.revision ?? 0) ===
+							fresh.sessionRevision;
+					return valid() ? install(checked.next, valid) : "changed";
+				}
+				const editor: PresetEditor = {
+					kind: "preset",
+					operation: start.kind,
+					scope: "personal",
+					destination,
+					id,
+					changed,
+					canSave,
+					canRecheck,
+					...(fileNotice ? { fileNotice } : {}),
+					nameIssue,
+					...structuredClone({
+						before,
+						preset: draft,
+						activePreset,
+						proposedPreset,
+					}),
+					...(assignmentIssue ? { assignmentIssue } : {}),
+					groups,
+					impact,
+					models,
+					async edit(edit) {
+						if (start.kind === "rename" && !("name" in edit))
+							throw Error("Rename only");
+						const updated = presetEdit(draft, before, edit, snapshot);
+						const refreshed = await prepare(
+							input,
+							"list",
+							async (fresh) => {
+								const issue = stale(fresh);
+								if (!issue) return (await review(fresh, updated)).editor;
+								return (
+									await review(snapshot, updated, {
+										issue: diagnostic(issue),
+										retryRead: !!fresh.personalError,
+									})
+								).editor;
+							},
+							owner,
+						);
+						if (refreshed.kind === "preset") return refreshed;
+						const { reason, fix } = refreshed;
+						return (
+							await review(snapshot, updated, {
+								issue: { reason, fix },
+								retryRead: true,
+							})
+						).editor;
+					},
+					cancel() {
+						ended = true;
+					},
+					async save({ previewOnly = false } = {}) {
+						if (ended || saving || (!canSave && !previewOnly)) return "changed";
+						saving = true;
+						try {
+							const result = await confirm((install) =>
+								prepare(
+									input,
+									"list",
+									(fresh) => commit(fresh, install, previewOnly),
+									owner,
+								),
+							);
+							if (result === "saved") ended = true;
+							return result;
+						} finally {
+							saving = false;
+						}
+					},
+				};
+				return { editor, next, stamp };
+			}
+			return (await review(initial, before)).editor;
 		}
 	}
 	function launch(raw: unknown, transport?: { overlay: string | undefined }) {
@@ -1559,6 +2172,7 @@ export function createOperations(
 							close: owner.close,
 							list: (raw) => list(raw, owner),
 							selected: (raw) => selected(raw, owner),
+							library: (input) => library(input, storage, models, owner),
 							open: (input, subject, scope, menu) =>
 								open(input, subject, storage, models, owner, scope, menu),
 							...(languages

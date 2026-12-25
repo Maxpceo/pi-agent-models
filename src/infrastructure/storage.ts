@@ -312,7 +312,7 @@ export function createStorage(
 		const backup = `${file}.bak`;
 		const temps: string[] = [];
 		try {
-			const text = `${JSON.stringify({ version: 1, ...next }, null, 2)}\n`;
+			const text = `${JSON.stringify(next, null, 2)}\n`;
 			const staged = await stage(staging, text, temps).catch(() => null);
 			if (!staged) return "stageFailed";
 			if (!shared && previous !== null) {
@@ -324,6 +324,7 @@ export function createStorage(
 						return match === "unstable" ? "unstable" : "changed";
 					if (publication && !publication.active()) return "writeFailed";
 					await rename(copy, backup);
+					if ((await matches(backup, previous)) !== true) return "backupFailed";
 				} catch {
 					return "backupFailed";
 				}
@@ -353,6 +354,7 @@ export function createStorage(
 	return {
 		read,
 		sharedFile,
+		newPresetId: randomUUID,
 		async acquireEditor(project) {
 			const locks = lockDirectory();
 			try {
@@ -393,7 +395,7 @@ export function createStorage(
 				return write(
 					file,
 					previous,
-					{ language },
+					{ version: 1, language },
 					dirname(file),
 					false,
 					false,
@@ -412,6 +414,7 @@ export function createStorage(
 		},
 		async replace(project, previous, next, scope = "personal", publication) {
 			const shared = scope === "project";
+			if (shared && next.version !== 1) return "writeFailed";
 			const file = shared ? sharedFile(project) : project.personalFile;
 			const dir = dirname(file);
 			let staging = dir;

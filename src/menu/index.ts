@@ -21,134 +21,36 @@ import {
 	rulePath,
 } from "../application/index.js";
 import en from "./en.js";
+import { presetLabel, presetMenu } from "./presets.js";
 import ru from "./ru.js";
+import {
+	agentUnit,
+	appendLines,
+	direction,
+	editorText,
+	end,
+	enter,
+	esc,
+	graphemes,
+	home,
+	type ListLine,
+	left,
+	line,
+	listKeys,
+	listText,
+	matches,
+	move,
+	type Part,
+	palette,
+	part,
+	pgDown,
+	pgUp,
+	right,
+	search,
+	type Tone,
+} from "./terminal.js";
 
-const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-// Pi is type-only. Unicode East_Asian_Width W/F outside emoji presentation,
-// and the spacing marks that Pi counts as cells even within one grapheme.
-const wideBmp =
-	/[\u1100-\u115f\u2329-\u232a\u2630-\u2637\u268a-\u268f\u2e80-\u2e99\u2e9b-\u2ef3\u2f00-\u2fd5\u2ff0-\u303e\u3041-\u3096\u3099-\u30ff\u3105-\u312f\u3131-\u318e\u3190-\u31e5\u31ef-\u321e\u3220-\u3247\u3250-\ua48c\ua490-\ua4c6\ua960-\ua97c\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe52\ufe54-\ufe66\ufe68-\ufe6b\uff01-\uff60\uffe0-\uffe6]/u;
-const wideSupplement =
-	/[\u{16fe0}-\u{16fe4}\u{16ff0}-\u{16ff6}\u{17000}-\u{18cd5}\u{18cff}-\u{18d1e}\u{18d80}-\u{18df2}\u{1aff0}-\u{1aff3}\u{1aff5}-\u{1affb}\u{1affd}-\u{1affe}\u{1b000}-\u{1b122}\u{1b132}\u{1b150}-\u{1b152}\u{1b155}\u{1b164}-\u{1b167}\u{1b170}-\u{1b2fb}\u{1d300}-\u{1d356}\u{1d360}-\u{1d376}\u{1f200}\u{1f202}\u{1f210}-\u{1f219}\u{1f21b}-\u{1f22e}\u{1f230}-\u{1f231}\u{1f237}\u{1f23b}\u{1f240}-\u{1f248}\u{1f260}-\u{1f265}\u{20000}-\u{2fffd}\u{30000}-\u{3fffd}]/u;
-const spacingMark =
-	/[\p{Spacing_Mark}--[\u1734\u302e\u302f]]|[\u065f\u0f7f\u102b\u102c\u1031\u1033-\u1035\u1038\u103a-\u103e]/v;
-function listCells(segment: string) {
-	if (/^[ -~]$/.test(segment)) return 1;
-	// Pi recognizes emoji on the original cluster, before stripping a format prefix.
-	if (/^\p{RGI_Emoji}$/v.test(segment)) return 2;
-	const base = segment.replace(
-		/^[\p{Mark}\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\p{Cs}]+/u,
-		"",
-	);
-	if (!base) {
-		const points = [...segment];
-		return points.every((c) => spacingMark.test(c)) ? points.length : 0;
-	}
-	let width = 0,
-		afterMark = false;
-	for (const char of base) {
-		if (spacingMark.test(char)) width++;
-		else if (/\p{Mark}/u.test(char)) {
-			afterMark = true;
-			continue;
-		} else if (
-			/[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\p{Cs}]/u.test(char)
-		)
-			continue;
-		else if (!width || afterMark || /[\uff00-\uffef]/u.test(char)) {
-			if (!width && /\p{Regional_Indicator}/u.test(char)) return 2;
-			width +=
-				wideBmp.test(char) ||
-				wideSupplement.test(char) ||
-				/\p{Emoji_Presentation}/u.test(char)
-					? 2
-					: 1;
-		} else if (/[\u0e33\u0eb3]/u.test(char)) width++;
-		afterMark = false;
-	}
-	return width;
-}
-// Keep the editor's conservative wrapping: a lossy review must still refuse Save.
-const editorText = typography((segment) => {
-	if (
-		/^[ -~\u00a0-\u04ff’“”›↑↓←→◆…▾▸▴✓⚙─—–−╭╮╰╯│▏⌕][\u0300-\u036f]*$/u.test(
-			segment,
-		)
-	)
-		return 1;
-	return /^\p{RGI_Emoji}$/v.test(segment) ? 2 : 2 * [...segment].length;
-});
-const listText = typography(listCells);
 const { pad, ellipsize, wrapNotice } = editorText;
-// Catalog names and source strings have no length limit. Avoid the JS call
-// argument limit when collecting their wrapped lines.
-function appendLines(target: string[], rows: string[]) {
-	for (const row of rows) target.push(row);
-}
-function typography(cells: (segment: string) => number) {
-	// Pi strips ANSI before segmenting. Each list row and column follows at
-	// least one space (frame inset, indent or gap), which can become the
-	// base of a leading cluster. Include that neighbour, not its own cell.
-	const inset = cells === listCells ? " " : "";
-	function measure(text: string) {
-		let used = -inset.length;
-		for (const { segment } of graphemes.segment(inset + text))
-			used += cells(segment);
-		return used;
-	}
-	function wrap(line: string, width: number, preserveSpaces = false) {
-		const lines: string[] = [];
-		let text = "",
-			used = 0;
-		function append(segment: string, split = false) {
-			let size = cells(segment);
-			if (used + size > width && text) {
-				// A trailing space is indistinguishable from the frame's right padding.
-				const row = preserveSpaces ? text.trimEnd() || text : text;
-				lines.push(row);
-				text = text.slice(row.length);
-				used = text ? measure(text) : 0;
-			}
-			if (!text && inset) size = measure(segment);
-			// Only split a cluster if it cannot fit even on its own list row.
-			if (size > width && inset && !split) {
-				for (const point of segment) append(point, true);
-				return;
-			}
-			text += size > width ? "?" : segment;
-			used += size > width ? 1 : size;
-		}
-		for (const { segment } of graphemes.segment(line.replace(/\p{Cc}/gu, "?")))
-			append(segment);
-		return [...lines, text];
-	}
-	function wrapNotice(text: string, width: number) {
-		const result: string[] = [];
-		for (const word of text.split(" ")) {
-			const last = result.at(-1);
-			if (last && measure(`${last} ${word}`) <= width)
-				result[result.length - 1] = `${last} ${word}`;
-			else appendLines(result, wrap(word, width));
-		}
-		return result;
-	}
-	function ellipsize(text: string, width?: number, suffix = "") {
-		text = text.replace(/\p{Cc}/gu, "?");
-		if (width !== undefined && width <= 0) return "";
-		if (width === undefined || measure(text + suffix) <= width)
-			return text + suffix;
-		const room = width - measure(suffix) - 1;
-		if (room < 0) return ellipsize(text + suffix, width);
-		if (!room) return `…${suffix}`;
-		const [prefix] = wrap(text, room);
-		return `${prefix}…${suffix}`;
-	}
-	const pad = (text: string, n: number) =>
-		text + " ".repeat(Math.max(0, n - measure(text)));
-	const pair = (a: string, b: string, width: number) =>
-		pad(a, width - measure(b)) + b;
-	return { cells, measure, wrap, wrapNotice, ellipsize, pad, pair };
-}
 
 // Normalize legacy, application-cursor, Kitty and modifyOtherKeys sequences
 // once. Modified keys and release events must not trigger plain actions.
@@ -188,31 +90,6 @@ function decodeKey(data: string) {
 	if (n <= 0x10ffff && !(n >= 0xd800 && n <= 0xf8ff))
 		return String.fromCodePoint(n);
 }
-const home = "\x1b[H",
-	end = "\x1b[F",
-	pgUp = "\x1b[5~",
-	pgDown = "\x1b[6~",
-	esc = "\x1b",
-	enter = "\r",
-	left = "\x1b[D",
-	right = "\x1b[C";
-const direction = (key: string) =>
-	key === "\x1b[A" ? -1 : key === "\x1b[B" ? 1 : 0;
-function search(query: string, key: string) {
-	if (key === "\x15") return "";
-	if (key === "\x7f" || key === "\b")
-		return query.slice(
-			0,
-			graphemes.segment(query).containing(query.length - 1)?.index,
-		);
-	if (!/\p{Cc}/u.test(key)) return query + key;
-	return query;
-}
-function matches(query: string) {
-	const parts = query.toLowerCase().split(/[\s._/-]+/u);
-	return (name: string) =>
-		parts.every((part) => name.toLowerCase().includes(part));
-}
 function filter(groups: Group[], query: string, collapsed: Set<string | null>) {
 	const match = matches(query);
 	return groups.flatMap((group) => {
@@ -236,29 +113,6 @@ function translations(state: LanguageState | undefined, fallback?: Language) {
 	return language === "ru" ? ru : en;
 }
 
-function move(key: string, at: number, length: number) {
-	return Math.max(
-		0,
-		Math.min(
-			length - 1,
-			key === home ? 0 : key === end ? length - 1 : at + direction(key),
-		),
-	);
-}
-const palette = {
-	bg: "19;23;32",
-	edge: "55;65;87",
-	ink: "242;244;251",
-	sub: "165;175;195",
-	accent: "120;234;208",
-	focus: "26;59;61",
-	group: "32;41;56",
-	warn: "255;210;138",
-	violet: "197;186;255",
-	field: "24;32;45",
-	black: "11;14;20",
-};
-type Tone = keyof typeof palette;
 const paused = (width: number, height: number) => width < 38 || height < 16;
 function pauseFrame(
 	width: number,
@@ -275,18 +129,6 @@ function pauseFrame(
 			: row;
 	});
 }
-// Keep the list's column colours and row backgrounds independent of its text.
-type Part = { text: string; tone: Tone; bold: boolean };
-type ListLine = { parts: Part[]; background: Tone };
-const part = (text: string, tone: Tone = "ink", bold = false): Part => ({
-	text,
-	tone,
-	bold,
-});
-const line = (parts: Part[], background: Tone = "bg"): ListLine => ({
-	parts,
-	background,
-});
 // Keep the browsed record across reflow. Physical rows are only for display.
 // Details belong to the selection; moving or filtering clears the anchor.
 type Continuation = {
@@ -528,6 +370,7 @@ const sourceReadErrors = new Set<string>(
 		errors.git,
 		errors.main,
 		errors.changed,
+		errors.presetProtocol,
 		errors.invalidPersonal,
 		errors.unreadablePersonal,
 		errors.personalType,
@@ -577,6 +420,8 @@ export function bindMenu(operations: Operations) {
 			return {
 				response,
 				group: null,
+				activePreset:
+					response.kind === "list" ? response.activePreset : undefined,
 				fileNotice: response.kind === "list" ? response.fileNotice : undefined,
 			};
 		};
@@ -584,7 +429,12 @@ export function bindMenu(operations: Operations) {
 			const result = await operations.begin?.(request, signal);
 			if (result && "kind" in result)
 				return {
-					initial: { response: result, group: null, fileNotice: undefined },
+					initial: {
+						response: result,
+						group: null,
+						fileNotice: undefined,
+						activePreset: undefined,
+					},
 					initialLanguage: undefined,
 					locale: await operations.locale?.(),
 				};
@@ -635,6 +485,7 @@ export function bindMenu(operations: Operations) {
 						`${t.supported}: ${fix.slice(errors.incompatible[1].length)}`,
 					];
 				const warnings: Record<string, string[]> = {
+					[errors.presetProtocol[0]]: [t.presetProtocol, t.presetAdapter],
 					[errors.invalidPersonal[0]]: [t.invalidPersonal, t.repairPersonal],
 					[errors.personalType[0]]: [t.personalType, t.repairPersonal],
 					[errors.personalVersion[0]]: [t.personalVersion, t.repairPersonal],
@@ -693,7 +544,7 @@ export function bindMenu(operations: Operations) {
 				`${session?.git ? t.git : t.projectFile} ${card.destination}`;
 
 			function fieldLabels(
-				fields: Description,
+				fields: Editor["proposed"],
 				name: string | null,
 				differences?: (keyof Fields)[] | null,
 				list = false,
@@ -715,7 +566,11 @@ export function bindMenu(operations: Operations) {
 								? t.unknown
 								: t.piDefault
 							: `${f.source.endsWith("-pi") ? t.piDefault + " · " : ""}${place}${group ? " · " + name : ""}`
-						: (f.scope === null ? t.unset : `${t[f.scope]} · ${owner}`) +
+						: (f.scope === null
+								? fields.reason === errors.presetProtocol[0]
+									? t.unknown
+									: t.unset
+								: `${t[f.scope]} · ${owner}`) +
 							(f.source.endsWith("-pi") ? " · Pi" : "");
 					const mark = differences?.includes(key) ? " ◆" : "";
 					const raw = f.value ?? t.unknown;
@@ -730,7 +585,7 @@ export function bindMenu(operations: Operations) {
 				}
 				return [field("model"), field("thinking")] as const;
 			}
-			let { response, group, fileNotice } = initial,
+			let { response, group, fileNotice, activePreset } = initial,
 				profile = initialLanguage;
 			let listStart: ListAnchor | undefined,
 				listHeight: number | undefined,
@@ -800,7 +655,7 @@ export function bindMenu(operations: Operations) {
 			let choice = 0,
 				modelQuery = "",
 				forecast: Editor | undefined,
-				inherited: Description | undefined,
+				inherited: Editor["proposed"] | undefined,
 				generation = 0;
 			let settings: "menu" | "language" | undefined,
 				setting = 0,
@@ -835,6 +690,14 @@ export function bindMenu(operations: Operations) {
 					: languageName[mode];
 			const fieldName = (field: Field) =>
 				field === "model" ? t.model : "Thinking";
+			function ordinaryNotice(card: Editor) {
+				return card.activePreset
+					? [t.presetProtocol, permanent(card.activePreset), t.ordinary]
+					: [];
+			}
+			function permanent(preset: NonNullable<Editor["activePreset"]>) {
+				return `${t.permanent} ${presetLabel(t, preset)}`;
+			}
 			const display = (value?: string) =>
 				value === "pi" ? t.follow : (value ?? t.resetField);
 			function sessionMasks(card: Editor) {
@@ -868,6 +731,13 @@ export function bindMenu(operations: Operations) {
 				card.members.length ? { group: card.name } : { role: card.name };
 			const identity = (card: Editor) =>
 				`${card.members.length ? t.group : t.card}: ${card.name}`;
+			let presets: ReturnType<typeof presetMenu> | undefined;
+			const hasLibrary = () =>
+				!!session?.library && !editor && !details && !("role" in input);
+			function leavePresets() {
+				presets = undefined;
+				return reload();
+			}
 			function configure(key: string, visible: boolean) {
 				if (!profile) return;
 				resetView();
@@ -877,11 +747,24 @@ export function bindMenu(operations: Operations) {
 					return;
 				}
 				if (settings === "menu") {
-					setting = move(key, setting, 2);
+					setting = move(key, setting, hasLibrary() ? 3 : 2);
 					if (key !== enter) return;
 					if (!setting && !editor) {
 						settings = undefined;
+						if (presets) return leavePresets();
 						return;
+					}
+					if (setting === 1 && session && hasLibrary()) {
+						settings = undefined;
+						if (presets) return;
+						presets = presetMenu(
+							session,
+							request,
+							() => t,
+							warning,
+							leavePresets,
+						);
+						return presets.load();
 					}
 					if (setting && editor) {
 						settings = undefined;
@@ -924,10 +807,10 @@ export function bindMenu(operations: Operations) {
 				affected = [];
 				if (!session && operations.begin) {
 					const state = await initialize();
-					({ response, group, fileNotice } = state.initial);
+					({ response, group, fileNotice, activePreset } = state.initial);
 					profile = state.initialLanguage;
 					t = translations(profile, language ?? state.locale);
-				} else ({ response, group, fileNotice } = await load());
+				} else ({ response, group, fileNotice, activePreset } = await load());
 				restore(pos);
 				reread = false;
 				if (!group) previewGroup = false;
@@ -1444,6 +1327,7 @@ export function bindMenu(operations: Operations) {
 				if (paused(width, H)) return pauseFrame(width, H, t.pause, !!theme);
 				if (size !== `${width}/${H}`) {
 					size = `${width}/${H}`;
+					presets?.reset();
 					resetView();
 				}
 				hidden = false;
@@ -1454,7 +1338,7 @@ export function bindMenu(operations: Operations) {
 				return paint(view, width, H, !!theme, undefined, layoutText());
 			}
 			function layoutText() {
-				if (settings === "language") return listText;
+				if (settings === "language" || (presets && !settings)) return listText;
 				return !editor && !details && !settings && response.kind === "list"
 					? listText
 					: editorText;
@@ -1501,6 +1385,8 @@ export function bindMenu(operations: Operations) {
 				for (const text of status?.(w) ?? (stale ? [t[stale]] : []))
 					messages.push(["status", text]);
 				const info = messages.map(([, text]) => text);
+				if (response.kind === "list" && !editor && activePreset)
+					messages.unshift(["notice", permanent(activePreset)]);
 				const file = editor ? editor.fileNotice : fileNotice;
 				if (file)
 					messages.push(
@@ -1508,7 +1394,7 @@ export function bindMenu(operations: Operations) {
 						["fileAddress", file.address],
 					);
 				const diagnostics = messages.map(([, text]) => text);
-				const labels = (d: Description, name: string | null) =>
+				const labels = (d: Editor["proposed"], name: string | null) =>
 					fieldLabels(d, name).map((f) => `${f.label} · ${f.source}`);
 				const impact = (card: Editor) =>
 					`${card.members.filter(differs).length} ${t.of} ${card.members.length}`;
@@ -1545,15 +1431,6 @@ export function bindMenu(operations: Operations) {
 						...(Array(Math.max(0, n - body.length)).fill("") as string[]),
 						...foot.slice(-h),
 					];
-				}
-				function listKeys(keys: string) {
-					return line(
-						keys
-							.split(/(↑↓ |Enter |Esc |←→)/)
-							.map((text, i) =>
-								part(text, i % 2 ? "accent" : "ink", i % 2 === 1),
-							),
-					);
 				}
 				function viewport(
 					head: string[],
@@ -1760,6 +1637,27 @@ export function bindMenu(operations: Operations) {
 						...heading,
 						...lines(...consequences, ...effects),
 					];
+					if (card.activePreset) {
+						const members = card.members.flatMap((m) =>
+							fields
+								.filter((k) => m.assignment[k] !== m.before[k])
+								.map(
+									(k) =>
+										`${m.role} · ${fieldName(k)}: ${display(m.assignment[k])}`,
+								),
+						);
+						const rows = exactRows(
+							...ordinaryNotice(card),
+							...changes.map((c) => `${c.label}: ${c.value}`),
+							...members,
+						);
+						return rows
+							? decision(
+									[...header, ...rows, `› ${t.save}`],
+									`Enter ${t.save}  Esc`,
+								)
+							: enlarge();
+					}
 					const sections: Section[] = [
 						{ label: card.members.length ? t.group : t.card, value: card.name },
 					];
@@ -1939,6 +1837,17 @@ export function bindMenu(operations: Operations) {
 							scopeName(card.scope),
 							...lines(title),
 						];
+					if (card.activePreset) {
+						const rows = exactRows(
+							title,
+							scopeName(card.scope),
+							...ordinaryNotice(card),
+							...fields.map(
+								(k) => `${fieldName(k)}: ${display(next.assignment[k])}`,
+							),
+						);
+						return rows ? decision(rows, selectHint) : enlarge();
+					}
 					const after = next.proposed;
 					const id = `${t.card} ${choice + 1}/${card.members.length}`;
 					const sections = [
@@ -2025,8 +1934,9 @@ export function bindMenu(operations: Operations) {
 							line([part(`${t.sections} · ${settingsTitle}`, "accent", true)]),
 							line([part(bar, "edge")]),
 							action(agentsLabel(), 0),
+							...(hasLibrary() ? [action(t.presets, 1)] : []),
 							line([part(settingsTitle, "accent")]),
-							action("Language / Язык", 1),
+							action("Language / Язык", hasLibrary() ? 2 : 1),
 							...(busy ? [] : [listKeys(hint)]),
 						];
 					}
@@ -2059,7 +1969,10 @@ export function bindMenu(operations: Operations) {
 					const model = field === "model";
 					const issue = prohibited();
 					const title = model ? t.chooseModelTitle : "Thinking";
-					const receipt = parent ? lines(...info) : [];
+					const receipt = [
+						...(card.activePreset ? [t.presetProtocol, t.ordinary] : []),
+						...(parent ? lines(...info) : []),
+					];
 					const head = [
 						`${ellipsize(card.name, w - measure(title) - 3)} · ${title}`,
 						...(model ? [queryBar(modelQuery, t.searchModel)] : []),
@@ -2134,6 +2047,7 @@ export function bindMenu(operations: Operations) {
 							(v === "pi" || v === "off") &&
 							choice === i &&
 							forecast &&
+							!card.activePreset &&
 							forecast.proposed[field].scope !== card.scope
 						) {
 							const f = fieldLabels(forecast.proposed, card.group)[
@@ -2159,7 +2073,7 @@ export function bindMenu(operations: Operations) {
 							body.push(...result.map((text) => `  ${text}`));
 							focusEnd ??= body.length;
 						}
-						if (v === undefined && inherited) {
+						if (v === undefined && inherited && !card.activePreset) {
 							const f = fieldLabels(inherited, card.group)[model ? 0 : 1];
 							body.push(...lines(`  ${f.label} · ${f.source}`));
 						}
@@ -2325,7 +2239,9 @@ export function bindMenu(operations: Operations) {
 						retryRefresh &&
 						typeof focus === "string" &&
 						focus.startsWith("reset:");
-					const notices = resetBlocked ? [] : lines(...diagnostics);
+					const notices = resetBlocked
+						? []
+						: lines(...ordinaryNotice(card), ...diagnostics);
 					const badge = card.changed
 						? wide
 							? `${t.draft}   ${t.settings}`
@@ -2346,6 +2262,12 @@ export function bindMenu(operations: Operations) {
 					if (retryRefresh) {
 						add("m", t.model);
 						add("t", "Thinking");
+					} else if (card.activePreset) {
+						for (const k of fields)
+							add(
+								k === "model" ? "m" : "t",
+								`${fieldName(k)}: ${card.assignment[k] === undefined ? "—" : display(card.assignment[k])}`,
+							);
 					} else {
 						const after = card.changed ? t.forecast : t.selection;
 						const cell = Math.floor((w - 14) / 2);
@@ -2399,7 +2321,18 @@ export function bindMenu(operations: Operations) {
 					const reason = blocked?.proposed ?? problem;
 					const inlineRows = new Set<number>();
 					let explanation: string[] = [];
-					const addIssue = (issue: Pick<Description, "reason" | "fix">) => {
+					const addIssue = (
+						issue: Editor["proposed"] | NonNullable<Editor["assignmentIssue"]>,
+					) => {
+						if (
+							card.activePreset &&
+							card.scope === "session" &&
+							"model" in issue &&
+							issue.reason === errors.incompatible[0]
+						)
+							body.push(
+								...lines(`${issue.model.value} · ${issue.thinking.value}`),
+							);
 						const message = lines(
 							...warning(issue, true).flatMap((x) =>
 								!wide && x.startsWith(t.supported)
@@ -2419,7 +2352,7 @@ export function bindMenu(operations: Operations) {
 								wrapNotice(message, w),
 							),
 						);
-					if (card.changed)
+					if (card.changed && !card.activePreset)
 						body.push(
 							...lines(
 								card.members.length
@@ -2429,7 +2362,13 @@ export function bindMenu(operations: Operations) {
 						);
 					card.members.forEach((m, i) => {
 						if (retryRefresh) add(i, m.role);
-						else {
+						else if (card.activePreset) {
+							add(i, m.role);
+							body.push(
+								...lines(...memberData(card, m).overrides.map((x) => x.value)),
+							);
+							addIssue(m.proposed);
+						} else {
 							const data = memberData(card, m);
 							add(
 								i,
@@ -2651,6 +2590,9 @@ export function bindMenu(operations: Operations) {
 									: warning(response, true);
 						const data = lines(
 							...info,
+							...(activePreset && response.reason === errors.presetProtocol[0]
+								? [permanent(activePreset), `${t.card}: ${response.role}`]
+								: []),
 							...what,
 							...(affected.length
 								? [`${t.affected}: ${affected.join(", ")}`]
@@ -2661,14 +2603,18 @@ export function bindMenu(operations: Operations) {
 							[],
 							data,
 							0,
-							response.reason === errors.invalid[0]
-								? t.dismiss
-								: `${t.retryRead}  ${t.dismiss}`,
+							response.reason === errors.presetProtocol[0] && session?.open
+								? t.editKeys
+								: response.reason === errors.invalid[0]
+									? t.dismiss
+									: `${t.retryRead}  ${t.dismiss}`,
 						);
 					}
 					if (response.kind === "preview")
 						return detailsView(response.current, response.role, group);
 					const active = rows[cursor];
+					if (!active && activePreset)
+						messages.unshift(["notice", t.presetProtocol]);
 					const issues: Message[] = [];
 					for (const role of response.conflicts)
 						issues.push([`conflict:${role}`, `${t.conflict}: ${role}`]);
@@ -2709,7 +2655,12 @@ export function bindMenu(operations: Operations) {
 					const title = busy ? (wide ? t.title : agentsLabel()) : tabs;
 					const head = [line([part(title, "accent", true)])];
 					if (wide)
-						head.push(line([part(`[ ${agentsLabel()} ]`, "accent", true)]));
+						head.push(
+							line([
+								part(`[ ${agentsLabel()} ]`, "accent", true),
+								...(hasLibrary() ? [part(`    ${t.presets}`, "sub")] : []),
+							]),
+						);
 					if (active || query)
 						head.push(
 							line(
@@ -2871,7 +2822,13 @@ export function bindMenu(operations: Operations) {
 								))
 									overflow.push(row);
 						}
-						const notices = d ? warning(d, false) : [];
+						const notices = activePreset
+							? wide
+								? []
+								: [t.presetProtocol]
+							: d
+								? warning(d, false)
+								: [];
 						let messages = lines(...notices);
 						if (messages.length > capacity - 3) {
 							more("notice", messages);
@@ -3091,18 +3048,7 @@ export function bindMenu(operations: Operations) {
 						const { group: g, folded } = row;
 						if (g !== rows[i - 1]?.group) {
 							const n = g.roles.length;
-							const unit =
-								t === en
-									? n === 1
-										? t.agentOne
-										: t.agentMany
-									: n % 100 >= 11 && n % 100 <= 14
-										? t.agentMany
-										: n % 10 === 1
-											? t.agentOne
-											: n % 10 >= 2 && n % 10 <= 4
-												? t.agentFew
-												: t.agentMany;
+							const unit = agentUnit(t, n);
 							const count = query ? `${row.found} / ${n}` : `${n} ${unit}`;
 							record(
 								`${folded ? "▸" : "▾"} ${g.name ?? t.ungrouped}`,
@@ -3204,7 +3150,9 @@ export function bindMenu(operations: Operations) {
 							: line([part(bar, "edge")]),
 					);
 					if (wide) {
-						head.push(line([part(t.subtitle, "sub")]));
+						head.push(
+							line([part(activePreset ? t.presetProtocol : t.subtitle, "sub")]),
+						);
 						head.push(line([part(heading, "sub")]));
 					}
 					const room = available - head.length;
@@ -3241,7 +3189,9 @@ export function bindMenu(operations: Operations) {
 								? detailOwner
 								: wide
 									? ""
-									: t.nextLaunch;
+									: activePreset
+										? t.presets
+										: t.nextLaunch;
 						const context = ellipsize(label, w - measure(range) - 1);
 						head[divider] = line([
 							part(
@@ -3275,6 +3225,25 @@ export function bindMenu(operations: Operations) {
 						measure(hint + arrows) < w ? pair(hint, arrows, w) : cut(hint);
 					if (!busy) foot.push(listKeys(keys));
 					return [...head, ...visible, ...foot];
+				}
+				if (presets && !settings) {
+					const count =
+						response.kind === "list"
+							? response.groups.reduce((n, g) => n + g.roles.length, 0)
+							: 0;
+					const frame = presets.render(
+						w,
+						h,
+						wide,
+						agentsLabel(),
+						count,
+						languageNotice,
+					);
+					confirmed = !busy && frame.confirmed;
+					return {
+						view: busy ? footer(frame.view.slice(0, -1), [t.busy]) : frame.view,
+						range,
+					};
 				}
 				const view =
 					typeof busy === "object"
@@ -3350,7 +3319,11 @@ export function bindMenu(operations: Operations) {
 				if (busy && !(key === esc && retryingEditor())) return;
 				const visible = confirmed;
 				const listing =
-					!editor && !details && !settings && response.kind === "list";
+					!presets &&
+					!editor &&
+					!details &&
+					!settings &&
+					response.kind === "list";
 				// Multiple keys may arrive between Pi redraws. Resolve the same window
 				// render would show now, never the offset of a previous frame.
 				if (
@@ -3383,7 +3356,7 @@ export function bindMenu(operations: Operations) {
 						return;
 					}
 				}
-				if (key === pgUp || key === pgDown) {
+				if ((!presets || settings) && (key === pgUp || key === pgDown)) {
 					page = Math.max(0, Math.min(total, page + (key === pgDown ? 1 : -1)));
 					confirmed = false;
 					redraw();
@@ -3409,12 +3382,18 @@ export function bindMenu(operations: Operations) {
 				let progress: true | "loading" = true;
 				const prediction = dialog === "model" || dialog === "thinking";
 				if (settings) task = configure(key, visible);
-				else if (key === "\t" && !dialog && profile) {
+				else if (
+					key === "\t" &&
+					!dialog &&
+					profile &&
+					(!presets || presets.listing)
+				) {
 					resetView();
 					settings = "menu";
-					setting = 0;
+					setting = presets ? 1 : 0;
 					languageNotice = "";
-				} else if (editor) task = change(editor, key, visible);
+				} else if (presets) task = presets.input(key, visible);
+				else if (editor) task = change(editor, key, visible);
 				else if (key === esc) {
 					if (details) details = false;
 					else if (response.kind === "list" && (query || searching)) {
@@ -3427,7 +3406,14 @@ export function bindMenu(operations: Operations) {
 				} else if (details) return;
 				else if (response.kind === "denied") {
 					if (response.reason === errors.invalid[0]) return;
-					if (key === enter) {
+					if (
+						key === enter &&
+						response.reason === errors.presetProtocol[0] &&
+						response.role &&
+						session?.open
+					)
+						task = open({ role: response.role });
+					else if (key === enter) {
 						if (!("role" in input)) progress = "loading";
 						task = reload();
 					}
@@ -3470,7 +3456,8 @@ export function bindMenu(operations: Operations) {
 					redraw();
 					return task
 						.catch(() => {
-							status = () => [t.writeFailed];
+							if (presets) presets.failed();
+							else status = () => [t.writeFailed];
 						})
 						.finally(() => {
 							if (!prediction) busy = false;

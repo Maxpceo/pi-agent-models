@@ -21,6 +21,13 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test, vi } from "vitest";
 import pkg from "../package.json" with { type: "json" };
+import { createOperations } from "../src/application/index.js";
+import {
+	findProject,
+	readCatalog,
+	readRules,
+	storage,
+} from "../src/infrastructure/index.js";
 import type { DiscoveryInput, Input } from "../src/startup/index.js";
 import { wire } from "../src/startup/wire.js";
 import { fixtureFacts, fixtureModels } from "./facts.js";
@@ -588,6 +595,49 @@ test("Bash rejects malformed, ambiguous or unsuccessful responses before executi
 		t.cleanup();
 	}
 }, 15000);
+
+test.each(["regular", "fullscreen"] as const)(
+	"%s Pi personal preset keyboard and visible frames in RU/EN at five sizes",
+	(mode) => {
+		const t = lab();
+		try {
+			const before = t.settings();
+			t.write("request.json", JSON.stringify(t.data));
+			const result = spawnSync(
+				"python3",
+				[
+					"-B",
+					resolve("tests/terminal.py"),
+					mode,
+					"83",
+					resolve("tests/extension.mjs"),
+					resolve("tests/launch.sh"),
+					...service,
+				],
+				{
+					cwd: t.cwd,
+					env: {
+						...t.env,
+						LAB_PRESETS: "1",
+						LAB_FRAMES: process.env.LAB_FRAMES,
+					},
+					encoding: "utf8",
+					timeout: 120000,
+					maxBuffer: 16000000,
+				},
+			);
+			expect(result.error).toBeUndefined();
+			expect(result.status, result.stderr).toBe(0);
+			expect(t.read("requests")).toBe("");
+			expect(t.settings()).toEqual(before);
+			expect(JSON.parse(t.read("menu-build")).version).toBe(pkg.version);
+			console.log(result.stdout.trim());
+		} finally {
+			t.cleanup();
+		}
+	},
+	125000,
+);
 
 test.each([
 	["regular", 38],
@@ -1726,6 +1776,116 @@ async function assignmentLaunch(
 	expect(t.read("requests")).toBe("");
 }
 
+test.each([".", "src"])(
+	"after a first preset save in %s, named forecasts match API, CLI, actual Pi argv and refusals",
+	async (folder) => {
+		const t = lab();
+		try {
+			const cwd = join(t.cwd, folder);
+			mkdirSync(cwd, { recursive: true });
+			t.env.EXPECTED_PROJECT = digest(t.cwd);
+			const facts = fixtureFacts(cwd, t.env);
+			const app = createOperations(
+				pkg.version,
+				facts,
+				{ findProject, readCatalog, readRules },
+				storage,
+				fixtureModels,
+			);
+			const input = {
+				protocolVersion: 1,
+				discovery: true,
+				user: "demo",
+				session: "sample",
+				cwd,
+				catalog: { architect: "strong", "code-reviewer": "strong" },
+				assignments: {
+					personal: {
+						roles: {
+							architect: { model: "pi" },
+							"code-reviewer": { thinking: "pi" },
+						},
+						groups: { strong: { model: beta, thinking: "off" } },
+					},
+				},
+			} as const;
+			const owner = await app.begin?.(input);
+			if (!owner || "kind" in owner) throw Error("No session");
+			try {
+				const library = await owner.library(input);
+				if (library.kind === "denied") throw Error(library.reason);
+				const draft = await library.open({ kind: "current" });
+				if (draft.kind === "denied") throw Error(draft.reason);
+				const ready = await draft.edit({ name: "Snapshot" });
+				const rows = ready.groups.flatMap((group) => group.roles);
+				expect(rows.map((row) => row.role)).toEqual([
+					"architect",
+					"code-reviewer",
+				]);
+				expect(await ready.save()).toBe("saved");
+				const { api } = wire(facts);
+				for (const row of rows) {
+					const attempt = { ...input, role: row.role };
+					expect(await api.preview(attempt)).toMatchObject({
+						kind: "preview",
+						current: row.proposed,
+					});
+					if (row.role === "architect")
+						await assignmentLaunch(
+							t,
+							attempt,
+							expectedField(alpha, "role-pi"),
+							expectedField("off", "group"),
+							["--thinking", "off"],
+						);
+					else
+						await assignmentLaunch(
+							t,
+							attempt,
+							expectedField(beta, "group"),
+							expectedField("low", "role-pi"),
+							["--model", beta],
+						);
+				}
+				t.write(
+					"project/.pi/agent-models.rules.json",
+					JSON.stringify({
+						version: 1,
+						deniedModels: [beta],
+						deniedProviders: [],
+					}),
+				);
+				const fresh = await owner.library(input);
+				if (fresh.kind === "denied") throw Error(fresh.reason);
+				const reopened = await fresh.open({ kind: "edit", id: ready.id });
+				if (reopened.kind === "denied") throw Error(reopened.reason);
+				const attempt = { ...input, role: "code-reviewer" };
+				const forecast = reopened.groups[0]?.roles[1]?.proposed;
+				expect(forecast).toMatchObject({
+					reason: expect.stringContaining("Model denied"),
+					model: expectedField(beta, "group"),
+					thinking: expectedField("low", "role-pi"),
+				});
+				const before = counts(t);
+				const preview = await api.preview(attempt);
+				expect(preview).toMatchObject({ kind: "preview", current: forecast });
+				expect(JSON.parse(t.preview(attempt).stdout)).toEqual(preview);
+				const { answer, child } = await t.launch(api, attempt);
+				expect(answer).toMatchObject({ kind: "denied", ...forecast });
+				expect(child).toBeNull();
+				expect(t.bash(attempt, cwd).status).toBe(1);
+				expect(JSON.parse(t.read("reply"))).toEqual(answer);
+				expect(counts(t)).toEqual(before);
+			} finally {
+				owner.close();
+			}
+		} finally {
+			t.cleanup();
+		}
+	},
+	30000,
+);
+
 test("discovered architect: cancel max, reread a model-only save, then remove it from a subdirectory", async () => {
 	const t = lab(false);
 	try {
@@ -2528,7 +2688,7 @@ test("language uses the profile and environment, never changes child arguments o
 		const panel = (await app.menu(list)).component(vi.fn(), vi.fn());
 		t.editor.dispose = panel.dispose;
 		expect(panel.render(38).join("")).toMatch(/Агенты 1 +Tab Разделы/);
-		for (const key of ["\t", down, enter, down, enter]) {
+		for (const key of ["\t", down, down, enter, down, enter]) {
 			await panel.handleInput(key);
 			panel.render(38);
 		}

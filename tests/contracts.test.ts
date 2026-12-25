@@ -417,7 +417,7 @@ test.each(["ru", "en"] as const)(
 		);
 		expect(visibleWidth(wide[0] ?? "")).toBe(73);
 		expect(wide.slice(1, 5)).toEqual([
-			ru ? "[ Агенты 3 ]" : "[ Agents 3 ]",
+			ru ? "[ Агенты 3 ]    Пресеты" : "[ Agents 3 ]    Presets",
 			expect.stringMatching(
 				ru ? /^⌕ Найти агента +\/$/ : /^⌕ Find an agent +\/$/,
 			),
@@ -2429,7 +2429,7 @@ test("direct language confirmation expires on paused input even without a repain
 		33,
 	);
 	const path = join(profile, "agent-models/settings.json");
-	const summary = await press("\t", down, enter, down);
+	const summary = await press("\t", down, down, enter, down);
 	expect(summary).toContain("Auto — English → English");
 	size.height = 15;
 	await panel.handleInput(enter);
@@ -2651,6 +2651,19 @@ test("bad personal data stops dependent fields only, never seeds, authorizes or 
 		["{", "Invalid personal settings JSON"],
 		[
 			JSON.stringify({ ...emptyPersonal, version: 2 }),
+			"Invalid personal assignment",
+		],
+		[
+			JSON.stringify({
+				...emptyPersonal,
+				version: 2,
+				presets: {},
+				permanent: { kind: "named", id: "missing" },
+			}),
+			"Invalid personal assignment",
+		],
+		[
+			JSON.stringify({ ...emptyPersonal, version: 3 }),
 			"Unsupported personal settings version",
 		],
 		[
@@ -4082,7 +4095,7 @@ test("English and Russian have a complete matching dictionary", async () => {
 		expect(Object.values(table).every((value) => value.trim())).toBe(true);
 });
 
-const configureKeys = ["\t", "\x1b[B", "\r"];
+const configureKeys = ["\t", "\x1b[F", "\r"];
 const nextOption = "\x1b[B",
 	previousOption = "\x1b[A";
 test("language selection and refusal must be rendered after movement and remain visible", async () => {
@@ -8371,7 +8384,7 @@ test.each(["ru", "en"] as const)(
 			}
 		};
 		await pause();
-		expect(await press("\x1b[9u", down)).toContain("› Language / Язык");
+		expect(await press("\x1b[9u", down, down)).toContain("› Language / Язык");
 		expect(await press(enter)).toContain(
 			lang === "ru" ? "Auto — Русский" : "Auto — English",
 		);
@@ -8547,7 +8560,7 @@ test("a filtered nonzero offset survives sections, the language dialog, saving a
 	);
 	const page = await press("mem", pgDown);
 	expect(page).toContain("Enter Show focus");
-	expect(await press("\t", down, enter, esc, esc)).toBe(page);
+	expect(await press("\t", down, down, enter, esc, esc)).toBe(page);
 	const path = join(profile, "agent-models/settings.json");
 	expect(existsSync(path)).toBe(false);
 	const range = page.match(/PgUp\/PgDn \d+–\d+\/\d+/)?.[0];
@@ -8560,7 +8573,9 @@ test("a filtered nonzero offset survives sections, the language dialog, saving a
 	expect(frame()).toContain("⌕ mem▏");
 	const first = (text: string) => text.match(/│ +(member\d+) +│/)?.[1];
 	expect(first(page)).toBeDefined();
-	expect(first(await press("\t", down, enter, down, enter))).toBe(first(page));
+	expect(first(await press("\t", down, down, enter, down, enter))).toBe(
+		first(page),
+	);
 	expect(frame()).toContain("Enter Show focus");
 	expect(JSON.parse(readFileSync(path, "utf8")).language).toBe("en");
 });
@@ -9346,7 +9361,7 @@ test("paused list and changed language keep the top agent when records reflow", 
 	expect(frame().trim()).toBe("Enlarge window");
 	size.width = 65;
 	expect(top(frame())).toBe(top(page));
-	const russian = await press("\t", down, enter, down, down, enter);
+	const russian = await press("\t", down, down, enter, down, down, enter);
 	expect(russian).toContain("Tab Разделы");
 	expect(top(russian)).toBe(top(page));
 	expect(
@@ -9466,7 +9481,7 @@ test("sections hide disabled keys while rereading an unreadable language profile
 	writeFileSync(path, "{");
 	const { role: _, ...list } = input;
 	const { frame, panel, press } = terminal(await app.menu(list, "en"));
-	const sections = await press("\t", down);
+	const sections = await press("\t", down, down);
 	expect(sections).toContain("Enter Select");
 	const { languageStorage } = await import("../src/infrastructure/index.js");
 	const resume = Promise.withResolvers<void>();
@@ -10200,7 +10215,10 @@ test.each(["personal", "shared"])(
 		const { storage } = await import("../src/infrastructure/index.js");
 		for (const [failure, mine, shared] of [
 			[
-				{ raw: "{}", document: { ...emptyPersonal, version: 2 } },
+				{
+					raw: "{}",
+					document: { ...emptyPersonal, version: layer === "personal" ? 3 : 2 },
+				},
 				"Unsupported personal settings version",
 				"Unsupported project settings version",
 			],
@@ -10550,7 +10568,7 @@ test("masked group receipt lists member removals and translates distinct same-na
 	expect(saved).toContain("Group: architect · Model: demo/beta");
 	expect(saved).toContain("Agent: architect · Model: Remove override");
 	expect(saved).toContain("Agent: architect · Thinking: Remove override");
-	const translated = await press("\t", down, enter, endKey, enter);
+	const translated = await press("\t", down, down, enter, endKey, enter);
 	expect(translated).toContain("Снимите модель для «Группа: architect»");
 	expect(translated).toContain("Снимите модель для «Агент: architect»");
 	expect(translated).toContain("Агент: architect · Модель: Снять назначение");
