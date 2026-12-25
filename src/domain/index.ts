@@ -93,10 +93,71 @@ export function assess(
 }
 
 export type Layer = NonNullable<Assignments[Scope]>;
-export function differences(
-	fields: Record<Field, Selection>,
-	header: Record<Field, Selection> | null,
-) {
+export type PresetSource =
+	| { kind: "named"; layer: Layer }
+	| { kind: "forceAllModel"; model: string; thinking?: string };
+export type PresetSelection = Pick<Selection, "value" | "scope"> & {
+	source: Selection["source"] | "forceAllModel";
+	preset: PresetSource["kind"] | null;
+};
+
+// A stored selection replaces the entire personal and project fallback, not the session.
+export function presetSelection(
+	assignments: Assignments,
+	active: PresetSource | null,
+	role: string | null,
+	group: string | null,
+): Record<Field, PresetSelection> {
+	if (!active) return select(assignments, role, group);
+	const fields = select(
+		{
+			session: assignments.session ?? {},
+			personal: active.kind === "named" ? active.layer : {},
+		},
+		role,
+		group,
+	);
+	const field = (key: Field): PresetSelection => {
+		const selected = fields[key];
+		if (selected.scope === "session") return selected;
+		const preset = active.kind;
+		if (active.kind === "forceAllModel" && active[key] !== undefined)
+			return {
+				value: active[key],
+				source: "forceAllModel",
+				scope: "personal",
+				preset,
+			};
+		return { ...selected, preset };
+	};
+	return { model: field("model"), thinking: field("thinking") };
+}
+
+// Capture choices, never the values supplied later by a particular child profile.
+export function capturePreset(
+	assignments: Assignments,
+	active: PresetSource | null,
+	members: ReadonlyMap<string, string | null>,
+): Required<Layer> {
+	const roles = Object.fromEntries(
+		Array.from(members, ([role, group]) => {
+			const { model, thinking } = presetSelection(
+				assignments,
+				active,
+				role,
+				group,
+			);
+			return [
+				role,
+				{ model: model.value ?? "pi", thinking: thinking.value ?? "pi" },
+			];
+		}),
+	);
+	return { roles, groups: {} };
+}
+
+type Values = Record<Field, Pick<Selection, "value">>;
+export function differences(fields: Values, header: Values | null) {
 	return (["model", "thinking"] as const).filter((key) => {
 		const base = header?.[key].value;
 		return (

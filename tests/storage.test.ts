@@ -15,7 +15,15 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { Project } from "../src/application/index.js";
+import {
+	changePreset,
+	fileRevision,
+	type LibraryDocument,
+	ownership,
+	type PresetChange,
+	type Project,
+	readSettings,
+} from "../src/application/index.js";
 import {
 	checkMutation,
 	findProject,
@@ -23,8 +31,12 @@ import {
 } from "../src/infrastructure/index.js";
 
 let home: string, project: Project, file: string;
-const data = { roles: { architect: { thinking: "high" } }, groups: {} };
-const raw = `${JSON.stringify({ ...data, version: 1 }, null, 2)}\n`;
+const data = {
+	roles: { architect: { thinking: "high" } },
+	groups: {},
+	version: 1 as const,
+};
+const raw = `${JSON.stringify(data, null, 2)}\n`;
 beforeEach(async () => {
 	home = realpathSync(mkdtempSync(join(tmpdir(), "store-")));
 	vi.stubEnv("HOME", home);
@@ -51,7 +63,7 @@ test("only absence seeds personal settings; preserve exact previous bytes and re
 	expect(await change(raw)).toBe("saved");
 	expect(readFileSync(`${file}.bak`, "utf8")).toBe(raw);
 	expect(await storage.read(file)).toMatchObject({
-		document: { version: 1, ...data },
+		document: data,
 	});
 });
 test("writes neither personal nor service files into a Git checkout", async () => {
@@ -220,7 +232,7 @@ test.each(["backup", "install", "acknowledge"])(
  const {storage}=await import('./dist/infrastructure/index.js');
  const old=await fs.readFile(file,'utf8');
  setTimeout(()=>process.exit(2),10000);
- await storage.lock(project,()=>storage.replace(project,old,{roles:{},groups:{strong:{model:'pi'}}}));
+ await storage.lock(project,()=>storage.replace(project,old,{version:1,roles:{},groups:{strong:{model:'pi'}}}));
  `,
 				JSON.stringify([project, point]),
 			],
@@ -564,10 +576,7 @@ test("shared first creation, replacement and deletion preflight respect file and
 	const save = (old: string | null) =>
 		storage.lock(project, () => storage.replace(project, old, data, "project"));
 	expect(await save(null)).toBe("saved");
-	expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
-		version: 1,
-		...data,
-	});
+	expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(data);
 	expect(existsSync(file)).toBe(false);
 	writeFileSync(path, raw);
 	const inode = statSync(path).ino;
@@ -621,48 +630,54 @@ test("a redirected or open staging directory and a failed atomic rename never ov
 	expect(await fs.readdir(dir)).toEqual([]);
 });
 
+function testWorktrees() {
+	const main = project.sharedRoot,
+		linked = join(home, "task copy");
+	const git = (cwd: string, ...args: string[]) =>
+		execFileSync("git", args, {
+			cwd,
+			encoding: "utf8",
+			env: {
+				HOME: home,
+				PATH: process.env.PATH,
+				GIT_CONFIG_NOSYSTEM: "1",
+				GIT_OPTIONAL_LOCKS: "0",
+				GIT_ALLOW_PROTOCOL: "file",
+			},
+		});
+	git(main, "init", "-q", "-b", "primary");
+	const path = storage.sharedFile(project);
+	writeFileSync(path, raw);
+	writeFileSync(join(main, ".gitignore"), "ignored\n*.tmp\n");
+	const rules = join(main, ".pi/agent-models.rules.json");
+	writeFileSync(
+		rules,
+		JSON.stringify({
+			version: 1,
+			deniedModels: [],
+			deniedProviders: ["blocked"],
+		}),
+	);
+	git(main, "add", ".");
+	git(
+		main,
+		"-c",
+		"user.name=Synthetic",
+		"-c",
+		"user.email=test@example.invalid",
+		"commit",
+		"-qm",
+		"Initial",
+	);
+	git(main, "worktree", "add", "-q", "--detach", linked);
+	return { main, linked, git, path };
+}
+
 test.each(["prepare", "install", "acknowledge"])(
 	"shared writer SIGKILL during %s leaves no temp in either tree, Git metadata or index",
 	async (point) => {
 		const { readdirSync, statSync } = await import("node:fs");
-		const main = project.sharedRoot,
-			linked = join(home, "task copy");
-		const git = (cwd: string, ...args: string[]) =>
-			execFileSync("git", args, {
-				cwd,
-				encoding: "utf8",
-				env: {
-					HOME: home,
-					PATH: process.env.PATH,
-					GIT_CONFIG_NOSYSTEM: "1",
-					GIT_OPTIONAL_LOCKS: "0",
-				},
-			});
-		git(main, "init", "-q", "-b", "primary");
-		const path = storage.sharedFile(project);
-		writeFileSync(path, raw);
-		writeFileSync(join(main, ".gitignore"), "ignored\n*.tmp\n");
-		const rules = join(main, ".pi/agent-models.rules.json");
-		writeFileSync(
-			rules,
-			JSON.stringify({
-				version: 1,
-				deniedModels: [],
-				deniedProviders: ["blocked"],
-			}),
-		);
-		git(main, "add", ".");
-		git(
-			main,
-			"-c",
-			"user.name=Synthetic",
-			"-c",
-			"user.email=test@example.invalid",
-			"commit",
-			"-qm",
-			"Initial",
-		);
-		git(main, "worktree", "add", "-q", "--detach", linked);
+		const { main, linked, git, path } = testWorktrees();
 		writeFileSync(
 			join(linked, ".pi/agent-models.json"),
 			raw.replace("high", "low"),
@@ -694,7 +709,11 @@ test.each(["prepare", "install", "acknowledge"])(
 			}));
 		const before = snapshot();
 		expect(await storage.remember(location, raw)).toBe(true);
-		const next = { roles: { architect: { thinking: "off" } }, groups: {} };
+		const next = {
+			version: 1,
+			roles: { architect: { thinking: "off" } },
+			groups: {},
+		};
 		const retry = await pendingSave(cwd, true);
 		const child = spawn(
 			process.execPath,
@@ -758,7 +777,7 @@ test.each(["prepare", "install", "acknowledge"])(
 				"utf8",
 			),
 		).toBe(raw);
-		const bytes = `${JSON.stringify({ version: 1, ...next }, null, 2)}\n`;
+		const bytes = `${JSON.stringify(next, null, 2)}\n`;
 		expect(readFileSync(path, "utf8")).toBe(installed ? bytes : raw);
 		await retry(installed);
 		expect(readFileSync(path, "utf8")).toBe(bytes);
@@ -1065,6 +1084,538 @@ async function draftFor(scope: "project" | "personal" | "session") {
 	const draft = await card.edit({ field: "model", value: "demo/beta" });
 	return { owner, draft };
 }
+
+const preset = {
+	name: "Ревью",
+	roles: { detective: { model: "pi", thinking: "off" } },
+	groups: { strong: { model: "demo/alpha", thinking: "pi" } },
+};
+const library = {
+	...data,
+	version: 2 as const,
+	presets: { p1: preset, p2: { name: "Other", roles: {}, groups: {} } },
+	permanent: { kind: "named" as const, id: "p1" },
+};
+async function presetRevision(change: PresetChange, target = project) {
+	const release = await storage.acquireEditor(target);
+	if (typeof release !== "function") throw Error(release);
+	const owner = ownership(target, release);
+	try {
+		const before = await storage.read(target.personalFile);
+		const base = readSettings(before, "personal");
+		if (typeof base === "string") throw Error(base);
+		const next = changePreset(base, change);
+		if (typeof next === "string") throw Error(next);
+		const previous = before && "raw" in before ? before.raw : null;
+		const confirm = fileRevision(storage, owner, "personal", previous);
+		return {
+			close: owner.close,
+			save: () => confirm((install) => install(next)),
+		};
+	} catch (error) {
+		owner.close();
+		throw error;
+	}
+}
+test("first preset migrates only on publication and reads back once after failure or lost acknowledgement", async () => {
+	mkdirSync(dirname(file), { recursive: true });
+	writeFileSync(file, raw);
+	const id = storage.newPresetId();
+	expect(storage.newPresetId()).not.toBe(id);
+	const change = { kind: "create", id, preset } as const;
+	const cancelled = await presetRevision(change);
+	cancelled.close();
+	expect(await cancelled.save()).toBe("writeFailed");
+	expect(readFileSync(file, "utf8")).toBe(raw);
+	expect(existsSync(`${file}.bak`)).toBe(false);
+	const draft = await presetRevision(change);
+	const replace = storage.replace;
+	const writes = vi.spyOn(storage, "replace");
+	try {
+		mkdirSync(`${file}.bak`);
+		expect(await draft.save()).toBe("backupFailed");
+		expect(readFileSync(file, "utf8")).toBe(raw);
+		rmSync(`${file}.bak`, { recursive: true });
+		writes.mockImplementationOnce(async (...args) => {
+			await replace(...args);
+			throw Error("lost acknowledgement");
+		});
+		expect(await draft.save()).toBe("saved");
+		expect(await draft.save()).toBe("saved");
+		expect(writes).toHaveBeenCalledTimes(2);
+		expect(readFileSync(`${file}.bak`, "utf8")).toBe(raw);
+		expect(readSettings(await storage.read(file), "personal")).toEqual({
+			...data,
+			version: 2,
+			presets: { [id]: preset },
+			permanent: null,
+		});
+	} finally {
+		writes.mockRestore();
+		draft.close();
+	}
+});
+test("stale preset revisions cannot merge even a byte-only change or rotate a good backup", async () => {
+	mkdirSync(dirname(file), { recursive: true });
+	const original = JSON.stringify(library);
+	writeFileSync(file, original);
+	writeFileSync(`${file}.bak`, raw);
+	const draft = await presetRevision({ kind: "rename", id: "p1", name: "New" });
+	try {
+		writeFileSync(file, `${original}\n`);
+		expect(await draft.save()).toBe("changed");
+		expect(readFileSync(file, "utf8")).toBe(`${original}\n`);
+		expect(readFileSync(`${file}.bak`, "utf8")).toBe(raw);
+	} finally {
+		draft.close();
+	}
+});
+test("one preset changes at a time; stable reference and own keys survive rename and copy", async () => {
+	mkdirSync(dirname(file), { recursive: true });
+	writeFileSync(file, JSON.stringify(library));
+	const changed = {
+		...preset,
+		name: " New ",
+		roles: { detective: { thinking: "pi" } },
+	};
+	const copy = { ...changed, name: "Copy" };
+	let expected: LibraryDocument = library;
+	for (const change of [
+		{ kind: "rename", id: "p1", name: " New " },
+		{ kind: "edit", id: "p1", preset: changed },
+		{ kind: "create", id: "__proto__", preset: copy },
+	] as const) {
+		const before = readFileSync(file, "utf8");
+		const draft = await presetRevision(change);
+		try {
+			expect(await draft.save()).toBe("saved");
+		} finally {
+			draft.close();
+		}
+		expect(readFileSync(`${file}.bak`, "utf8")).toBe(before);
+		expected = {
+			...expected,
+			presets: {
+				...expected.presets,
+				[change.id]:
+					change.kind === "rename"
+						? { ...preset, name: change.name }
+						: change.preset,
+			},
+		};
+		expect(readSettings(await storage.read(file), "personal")).toEqual(
+			expected,
+		);
+	}
+});
+test("a copied preset owns its role and group maps even when seeded from the same document", () => {
+	const next = changePreset(library, {
+		kind: "create",
+		id: "p3",
+		preset: { ...library.presets.p1, name: "Copy" },
+	});
+	if (typeof next === "string") throw Error(next);
+	expect(next.presets.p3?.roles.detective).not.toBe(
+		next.presets.p1?.roles.detective,
+	);
+	expect(next.presets.p3?.groups.strong).not.toBe(
+		next.presets.p1?.groups.strong,
+	);
+});
+test("create never overwrites, edit never inserts and invalid changes have no document", () => {
+	expect(changePreset(library, { kind: "create", id: "p1", preset })).toBe(
+		"changed",
+	);
+	expect(changePreset(library, { kind: "edit", id: "missing", preset })).toBe(
+		"changed",
+	);
+	expect(
+		changePreset(library, { kind: "rename", id: "p1", name: "Other" }),
+	).toBe("taken");
+	expect(changePreset(library, { kind: "rename", id: "p1", name: "\t" })).toBe(
+		"blank",
+	);
+	expect(changePreset(null, { kind: "create", id: "\n", preset })).toBe("type");
+	expect(
+		changePreset(null, {
+			kind: "create",
+			id: "p",
+			preset: { ...preset, roles: { x: { model: "bad" } } },
+		}),
+	).toBe("type");
+	const source = structuredClone(preset);
+	const document = changePreset(null, {
+		kind: "create",
+		id: "p",
+		preset: source,
+	});
+	source.roles.detective.model = "demo/beta";
+	expect(document).toEqual({
+		version: 2,
+		roles: {},
+		groups: {},
+		permanent: null,
+		presets: { p: preset },
+	});
+});
+test("strict personal schema: required maps, exact keys, unique names, IDs, values and local references", async () => {
+	const parse = (document: unknown) =>
+		readSettings({ document, raw: JSON.stringify(document) }, "personal");
+	expect(parse(library)).toEqual(library);
+	expect(parse({ ...library, presets: {}, permanent: null })).toEqual({
+		...library,
+		presets: {},
+		permanent: null,
+	});
+	expect(parse({ ...library, version: 3 })).toBe("version");
+	expect(
+		readSettings(
+			{ raw: JSON.stringify(library), document: library },
+			"project",
+		),
+	).toBe("version");
+	expect(
+		await storage.lock(project, () =>
+			storage.replace(project, null, library, "project"),
+		),
+	).toBe("writeFailed");
+	expect(existsSync(storage.sharedFile(project))).toBe(false);
+	for (const invalid of [
+		{ ...library, version: 1 },
+		{ ...library, temporary: null },
+		{ ...library, groups: [] },
+		{ ...library, roles: { x: { model: "bad" } } },
+		{ ...library, roles: { x: { thinking: "never" } } },
+		...Object.keys(library).map((key) =>
+			Object.fromEntries(
+				Object.entries(library).filter(([name]) => name !== key),
+			),
+		),
+		...[
+			null,
+			[],
+			{ " ": preset },
+			{ "p\u0080": preset },
+			{ p1: preset, p2: preset },
+			{ p1: { ...preset, name: "  " } },
+			{ p1: { ...preset, name: 1 } },
+			{ p1: { ...preset, more: 0 } },
+			{ p1: { name: "p", roles: {} } },
+			{ p1: { name: "p", groups: {} } },
+			{ p1: { ...preset, roles: { " ": {} } } },
+			{ p1: { ...preset, groups: { x: { thinking: "none" } } } },
+			{ p1: { ...preset, roles: { x: { model: "incomplete" } } } },
+		].map((presets) => ({ ...library, presets, permanent: null })),
+		...[
+			false,
+			"p1",
+			{},
+			{ kind: "named" },
+			{ kind: "named", id: "toString" },
+			{ kind: "named", id: "other" },
+			{ kind: "named", id: "p1", name: "Replaced" },
+			{ kind: "forceAllModel" },
+			{ kind: "forceAllModel", model: "pi" },
+			{ kind: "forceAllModel", model: "demo/a", thinking: "pi" },
+			{ kind: "forceAllModel", model: "demo/a", id: "p1" },
+		].map((permanent) => ({ ...library, permanent })),
+	])
+		expect(typeof parse(invalid), JSON.stringify(invalid)).toBe("string");
+	mkdirSync(dirname(file), { recursive: true });
+	writeFileSync(
+		file,
+		JSON.stringify(library).replace('"p1":', '"p\\u0031":{},"p1":'),
+	);
+	expect(readSettings(await storage.read(file), "personal")).toBe(
+		"invalidJson",
+	);
+});
+test("v1 preview and launch refuse a permanent preset; no fallback to ordinary assignments or a good copy", async () => {
+	const { wire } = await import("../src/startup/wire.js");
+	const { mockFacts } = await import("./facts.js");
+	const facts = vi.fn(mockFacts({ model: "demo/alpha", thinking: "high" }));
+	const app = wire(facts);
+	const request = {
+		protocolVersion: 1,
+		discovery: true,
+		cwd: project.taskRoot,
+		user: "demo",
+		session: "probe",
+		catalog: { architect: null },
+		role: "architect",
+		assignments: {},
+	} as const;
+	mkdirSync(dirname(file), { recursive: true });
+	writeFileSync(`${file}.bak`, raw);
+	for (const permanent of [
+		library.permanent,
+		{ kind: "forceAllModel", model: "demo/alpha" },
+		{ kind: "named", id: "missing" },
+	]) {
+		const original = JSON.stringify({ ...library, permanent });
+		writeFileSync(file, original);
+		const reason =
+			permanent.id === "missing"
+				? "Invalid personal assignment or file structure"
+				: "Protocol v1 cannot describe an active preset";
+		if (permanent.id !== "missing")
+			expect(await app.api.preview(request)).toMatchObject({
+				kind: "denied",
+				reason,
+			});
+		expect(await app.api.resolveLaunch(request)).toMatchObject({
+			kind: "denied",
+			reason,
+		});
+		expect(facts).not.toHaveBeenCalled();
+		expect(readFileSync(file, "utf8")).toBe(original);
+		expect(readFileSync(`${file}.bak`, "utf8")).toBe(raw);
+	}
+	writeFileSync(file, JSON.stringify({ ...library, permanent: null }));
+	expect(await app.api.resolveLaunch(request)).toMatchObject({
+		kind: "allowed",
+		actions: {
+			model: { action: "omit" },
+			thinking: { action: "send", value: "high" },
+		},
+	});
+});
+test("linked roots and subdirectories see one private library; another profile and local clone do not", async () => {
+	const { readdirSync } = await import("node:fs");
+	const { main, linked, git } = testWorktrees();
+	const clone = join(home, "clone");
+	git(home, "clone", "-q", "--local", main, clone);
+	const locate = async (cwd: string) => {
+		const found = await findProject({ cwd });
+		if ("error" in found) throw Error(found.error);
+		return found;
+	};
+	const tree = () =>
+		[main, linked, clone].map((root) => ({
+			status: git(
+				root,
+				"status",
+				"--porcelain",
+				"--ignored",
+				"--untracked-files=all",
+			),
+			files: readdirSync(root, { recursive: true, encoding: "utf8" }).sort(),
+		}));
+	for (const root of [main, linked, clone]) mkdirSync(join(root, "sub"));
+	const before = tree();
+	const location = await locate(join(linked, "sub"));
+	const draft = await presetRevision(
+		{ kind: "create", id: "p1", preset },
+		location,
+	);
+	try {
+		expect(await draft.save()).toBe("saved");
+	} finally {
+		draft.close();
+	}
+	const rename = await presetRevision(
+		{ kind: "rename", id: "p1", name: "Renamed" },
+		await locate(main),
+	);
+	try {
+		expect(await rename.save()).toBe("saved");
+	} finally {
+		rename.close();
+	}
+	for (const root of [main, linked, clone])
+		for (const cwd of [root, join(root, "sub")]) {
+			const { personalFile } = await locate(cwd);
+			const document = readSettings(
+				await storage.read(personalFile),
+				"personal",
+			);
+			if (root === clone) expect(document).toBeNull();
+			else
+				expect(document).toEqual({
+					version: 2,
+					roles: {},
+					groups: {},
+					permanent: null,
+					presets: { p1: { ...preset, name: "Renamed" } },
+				});
+		}
+	vi.stubEnv("PI_CODING_AGENT_DIR", join(home, "other"));
+	expect(await storage.read((await locate(linked)).personalFile)).toBeNull();
+	expect(tree()).toEqual(before);
+}, 12000);
+test("SIGKILL at the final preset publication boundary preserves both complete v2 files and releases the writer", async () => {
+	const { spawnSync } = await import("node:child_process");
+	mkdirSync(dirname(file), { recursive: true });
+	const original = JSON.stringify(library);
+	writeFileSync(file, original);
+	const child = spawnSync(
+		process.execPath,
+		[
+			"--input-type=module",
+			"-e",
+			`
+        import {storage} from './dist/infrastructure/index.js';
+        import {changePreset, readSettings, fileRevision, ownership} from './dist/application/index.js';
+        const project=JSON.parse(process.argv[1]);
+        const owner=ownership(project,await storage.acquireEditor(project));
+        const read=await storage.read(project.personalFile);
+        const next=changePreset(readSettings(read,'personal'),{kind:'rename',id:'p1',name:'Interrupted'});
+        const replace=storage.replace;
+        storage.replace=(project,raw,next,scope,pub)=>replace(project,raw,next,scope,{...pub,begin(){
+            if (pub.begin()) process.kill(process.pid,'SIGKILL');
+            return false;
+        }});
+        await fileRevision(storage,owner,'personal',read.raw)(install=>install(next));
+    `,
+			JSON.stringify(project),
+		],
+		{ env: { PATH: process.env.PATH, HOME: home }, timeout: 5000 },
+	);
+	expect(child.signal, child.stderr.toString()).toBe("SIGKILL");
+	expect(await storage.lock(project, () => storage.read(file))).toEqual({
+		raw: original,
+		document: library,
+	});
+	expect(readFileSync(`${file}.bak`, "utf8")).toBe(original);
+	const release = await storage.acquireEditor(project);
+	if (typeof release !== "function") throw Error(release);
+	release();
+});
+test("an unverifiable installed backup stops the preset replacement; retry rotates it from the intact target", async () => {
+	mkdirSync(dirname(file), { recursive: true });
+	writeFileSync(file, raw);
+	const draft = await presetRevision({ kind: "create", id: "p1", preset });
+	const fs = await import("node:fs/promises");
+	const rename = fs.rename;
+	const spy = vi
+		.spyOn(fs, "rename")
+		.mockImplementationOnce(async (from, to) => {
+			await rename(from, to);
+			if (to === `${file}.bak`) writeFileSync(to, "truncated");
+		});
+	try {
+		expect(await draft.save()).toBe("backupFailed");
+		expect(readFileSync(file, "utf8")).toBe(raw);
+		expect(await draft.save()).toBe("saved");
+		expect(readFileSync(`${file}.bak`, "utf8")).toBe(raw);
+	} finally {
+		spy.mockRestore();
+		draft.close();
+	}
+});
+
+// Synthetic recovery only. The reader models an active reference that a damaged target cannot enumerate.
+test("recovery requires exclusive access without waiting, unchanged damage and the exact confirmed valid copy", async () => {
+	const { DatabaseSync } = await import("node:sqlite");
+	const { renameSync } = await import("node:fs");
+	const copy = `${file}.bak`;
+	const damaged = '{"version":2,';
+	const good = JSON.stringify(library);
+	mkdirSync(dirname(file), { recursive: true });
+	writeFileSync(file, good);
+	const draft = await presetRevision({
+		kind: "create",
+		id: "in-use",
+		preset: { ...preset, name: "Active elsewhere" },
+	});
+	try {
+		expect(await draft.save()).toBe("saved");
+	} finally {
+		draft.close();
+	}
+	expect(readFileSync(copy, "utf8")).toBe(good);
+	const gate = join(home, "library.sqlite");
+	const reader = new DatabaseSync(gate);
+	reader.exec("BEGIN; SELECT * FROM sqlite_schema");
+	writeFileSync(file, damaged);
+	const restore = (confirmed: string) =>
+		storage.lock(project, async () => {
+			const exclusive = new DatabaseSync(gate, { timeout: 0 });
+			const staged = `${file}.restore`;
+			try {
+				try {
+					exclusive.exec("BEGIN EXCLUSIVE");
+				} catch (error) {
+					if ((error as { errcode: number }).errcode === 5) return "busy";
+					throw error;
+				}
+				const backup = await storage.read(copy);
+				const valid = readSettings(backup, "personal");
+				if (
+					!valid ||
+					typeof valid === "string" ||
+					!backup ||
+					!("raw" in backup) ||
+					backup.raw !== confirmed
+				)
+					return "unsafeCopy";
+				writeFileSync(staged, confirmed, { mode: 0o600, flag: "wx" });
+				await checkMutation(file);
+				if (
+					readSettings(await storage.read(file), "personal") !==
+						"invalidJson" ||
+					readFileSync(file, "utf8") !== damaged
+				)
+					return "changed";
+				if (
+					readFileSync(copy, "utf8") !== confirmed ||
+					readFileSync(staged, "utf8") !== confirmed
+				)
+					return "unsafeCopy";
+				renameSync(staged, file);
+				return "restored";
+			} finally {
+				exclusive.close();
+				rmSync(staged, { force: true });
+			}
+		});
+	try {
+		expect(await restore(good)).toBe("busy");
+		expect(readFileSync(file, "utf8")).toBe(damaged);
+		expect(readFileSync(copy, "utf8")).toBe(good);
+	} finally {
+		reader.close();
+	}
+	expect(await restore(raw)).toBe("unsafeCopy");
+	const broken = JSON.stringify({
+		...library,
+		permanent: { kind: "named", id: "missing" },
+	});
+	writeFileSync(copy, broken);
+	expect(await restore(broken)).toBe("unsafeCopy");
+	expect(readFileSync(file, "utf8")).toBe(damaged);
+	writeFileSync(copy, good);
+	writeFileSync(file, `${damaged} `);
+	expect(await restore(good)).toBe("changed");
+	expect(readFileSync(file, "utf8")).toBe(`${damaged} `);
+	writeFileSync(file, damaged);
+	expect(await restore(good)).toBe("restored");
+	expect(readSettings(await storage.read(file), "personal")).toEqual(library);
+	expect(readFileSync(copy, "utf8")).toBe(good);
+});
+test.each([
+	null,
+	library.permanent,
+	{ kind: "forceAllModel", model: "demo/alpha" },
+	{ kind: "forceAllModel", model: "demo/alpha", thinking: "off" },
+])("ordinary edit preserves the entire library and %j", async (permanent) => {
+	const original = { ...library, permanent };
+	const before = JSON.stringify(original);
+	mkdirSync(dirname(file), { recursive: true });
+	writeFileSync(file, before);
+	const { owner, draft } = await draftFor("personal");
+	try {
+		expect(readFileSync(file, "utf8")).toBe(before);
+		expect(await draft.save()).toBe("saved");
+		expect(readFileSync(`${file}.bak`, "utf8")).toBe(before);
+		expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+			...original,
+			roles: { architect: { model: "demo/beta", thinking: "high" } },
+		});
+	} finally {
+		owner.close();
+	}
+});
 
 test.each(["personal", "project"] as const)(
 	"%s rename retains the writer and editor until publication finishes, even during close",

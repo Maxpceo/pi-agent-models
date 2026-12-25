@@ -12,7 +12,7 @@ the menu shows “Enlarge window” and ignores keys. Resize to resume.
 
 ```text
 Agent models                                                Tab Sections
-[ Agents 2 ]
+[ Agents 2 ]    Presets
 ⌕ Find an agent                                                        /
 ────────────────────────────────────────────────────────────────────────
 Next launch · sources are shown below each value
@@ -33,7 +33,7 @@ settings. It doesn't intercept launches or change the main chat or running agent
 Agent discovery is opt-in. No consumer checkout or credentials
 are needed. The planned profile loader would expose the menu only in connected
 projects. A compatible launcher adapter would still be required. There is no
-installer or preset support in this checkout.
+installer. The offline menu includes a personal preset library.
 
 ## Try it
 
@@ -162,9 +162,9 @@ resumed child launches or atomicity between the check and Pi reading its setting
 
 ## Menu language
 
-Press Tab in the list for **Sections · Settings**, then ↓ and Enter on
-**Language / Язык**. From a card use Tab, Enter. Choose a mode with ↑/↓
-and review the current → future mode and profile scope. Enter applies it
+Press Tab in the list for **Sections · Settings**, then End and Enter on
+**Language / Язык**. From an agent or group card use Tab, Enter. Choose a mode
+with ↑/↓ and review the current → future mode and profile scope. Enter applies it
 immediately, without another dialog. Esc backs out one level. Changing language
 never saves the assignment draft. Tab leaves a model or Thinking picker alone.
 
@@ -251,15 +251,17 @@ Both protocol inputs locate `agent-models/projects/<id>.json` under the Pi
 profile (`PI_CODING_AGENT_DIR`, normally `~/.pi/agent`) using `cwd`, not the
 supplied project label. A different profile, independent clone or moved Git
 common directory does not inherit the file. The old file is not moved.
-The UTF-8 JSON has exactly these three keys, with sparse pairs, for example:
+The UTF-8 v1 file has exactly three keys. Fields can be omitted from a pair:
 
 ```json
 {"version":1,"roles":{"architect":{"thinking":"off"}},"groups":{"strong":{"model":"pi"}}}
 ```
 
-Only an absent file uses `assignments.personal`. The first save carries over
-untouched explicit assignments. Thereafter the file replaces that entire layer,
-even when both maps are empty. A preview `draft` still replaces all layers for
+Only an absent file uses `assignments.personal`. The first save of a personal
+assignment or preset keeps both supplied personal maps, including untouched
+roles and groups. It does not import session or project assignments into these
+maps. Once present, the file replaces that entire layer, even when both maps
+are empty. A preview `draft` still replaces all layers for
 `proposed` only. Unreadable or invalid data, including hidden entries, prevents
 personal saves and dependent launches; a session supplying both fields does not
 need this layer. There is no automatic recovery.
@@ -268,10 +270,41 @@ Keep the profile and `~/.pi/agent-models-locks/` outside Git. Saves on a local
 filesystem recheck changes under a project lock, preserve the previous valid
 bytes in `<id>.json.bak` before replacement, and rename a complete file.
 If a save reply is lost, the editor rechecks the published bytes. Retry
-from the card if the result could not be read. To roll
-back, stop all editors, keep the current file separately and restore the checked
-backup for the same project and profile. To return to input-only behavior, move
-the file aside instead; old input overrides will apply again.
+from the card if the result could not be read. The backup covers the whole
+file. Replacing it with an older copy can lose presets and assignments.
+
+## Personal presets
+
+From the editable **Agents** list, press Tab → ↓ → Enter for **Presets**.
+Linked worktrees share your library for this project and Pi profile.
+Choose **Create preset**:
+
+- **From current settings** captures each agent’s effective model and Thinking,
+  including session choices. A Pi default stays linked to Pi; an explicit
+  value stays fixed even if it matches Pi today.
+- **From another preset** makes an independent copy. The original stays intact.
+- **From scratch** starts with no group or agent assignments.
+
+Press Enter on the name field, type a unique, nonblank name and press Enter.
+For each group or agent you change, choose **Apply to draft**. Move to
+**Save changes** to compare the draft with the next-launch forecast. If a
+newly incompatible pair blocks saving, change the model or Thinking here.
+Press Enter on the visible summary to save the entire preset, even when
+filtered. Esc lets you discard the draft. After a write error, fix the cause
+and retry the same draft. If verification was interrupted, choose **Recheck**,
+then review the new summary before saving. Conflicting edits are not merged.
+
+Use **Edit** to change a saved preset. **More actions** offers **Rename** and
+**Make a copy**. Saving does not activate a preset. This menu cannot activate
+or delete presets, and launches do not apply them.
+
+Only the first confirmed preset save upgrades the personal file from v1 to v2,
+adding `presets` and `permanent` alongside the saved assignments. Viewing the
+library does not rewrite it. Later saves preserve all other assignments, presets and
+the permanent selection. Protocol 1 is unchanged: if the file already has a
+permanent selection, preview and launch return `denied` rather than ignoring it.
+The menu shows the refusal. You can still edit ordinary assignments separately
+from the preset forecast.
 
 ## This session only
 
@@ -282,11 +315,12 @@ Switching does not copy or save values. Esc or reselecting `✓` keeps the draft
 If switching would lose edits, only **Discard changes and switch** proceeds.
 
 Confirm **Save changes** to apply a model or Thinking to new launches in this
-live Pi session, project and profile. Closing the menu keeps confirmed choices,
-not drafts. They are never saved in files or chat history. Reloading Pi,
-switching sessions, quitting or reopening a chat clears them. No migration is
-needed. The standalone CLI ignores `PI_AGENT_MODELS_SESSION_OVERLAY` and
-does not share the menu's memory.
+live Pi session, project and profile. Closing the menu keeps confirmed choices
+in memory, not drafts. Session assignments are not written to files or chat
+history. Reloading Pi, switching sessions, quitting or reopening a chat clears
+them. A preset saved **From current settings** keeps a separate copy of the
+choices. No migration is needed. The standalone CLI ignores
+`PI_AGENT_MODELS_SESSION_OVERLAY` and does not share the menu's memory.
 
 The [offline launcher test](tests/launch.sh) passes only confirmed assignments
 for the target agent and its group to the connected CLI. Each attempt replaces
@@ -352,7 +386,7 @@ of `/.pi/` in `.gitignore`), it stays local in a normal commit and push.
 publishes or stages files, changes branches, writes rules or edits the copy
 in another checkout.
 
-Both protocol 1 inputs use the same strict UTF-8 v1 format as personal settings.
+For both protocol 1 inputs, the shared file still requires the UTF-8 v1 format above.
 Only a missing file uses `assignments.project`; the first save imports that
 layer, including untouched assignments. An empty role and group map replaces
 it. An old `{}` marker is not a settings file: convert it to the v1 format

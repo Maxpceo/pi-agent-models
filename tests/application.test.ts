@@ -603,6 +603,7 @@ test("a missing project port cannot be replaced with a catalog and a matching pa
 });
 
 const sharedPorts = {
+	newPresetId: () => "synthetic-id",
 	acquireEditor: async () => vi.fn(),
 	sharedFile: () => "/main/.pi/agent-models.json",
 	remember: async () => true,
@@ -710,7 +711,7 @@ test("an external revision triggers a full reread under lock, including rules; n
 	expect(replace).toHaveBeenCalledWith(
 		project,
 		JSON.stringify(prior),
-		{ roles: { architect: { model: "demo/beta" } }, groups: {} },
+		{ version: 1, roles: { architect: { model: "demo/beta" } }, groups: {} },
 		"personal",
 		expect.any(Object),
 	);
@@ -830,6 +831,7 @@ test("a reordered group can retry the same draft after Git and temporary child v
 		project,
 		null,
 		{
+			version: 1,
 			groups: { strong: { model: "demo/beta" } },
 			roles: {},
 		},
