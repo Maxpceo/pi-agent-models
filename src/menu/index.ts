@@ -553,7 +553,12 @@ export function bindMenu(operations: Operations) {
 				function field(key: keyof Fields) {
 					const f = fields[key];
 					const group = f.source.startsWith("group");
-					const owner = group ? `${t.group}: ${name}` : t.role;
+					const owner =
+						f.source === "forceAllModel"
+							? t.allModel
+							: group
+								? `${t.group}: ${name}`
+								: t.role;
 					const place =
 						f.scope === "personal"
 							? t.mine
@@ -753,9 +758,30 @@ export function bindMenu(operations: Operations) {
 			let presets: ReturnType<typeof presetMenu> | undefined;
 			const hasLibrary = () =>
 				!!session?.library && !editor && !details && !("role" in input);
-			function leavePresets() {
+			let disableFocused = false;
+			function singleActive() {
+				return v2 && hasLibrary() && activePreset?.kind === "forceAllModel"
+					? activePreset
+					: undefined;
+			}
+			function openPresets(mode?: Parameters<typeof presetMenu>[5]) {
+				if (!session) return;
+				presets = presetMenu(
+					session,
+					request,
+					() => t,
+					warning,
+					leavePresets,
+					mode,
+				);
+				return presets.load();
+			}
+			async function leavePresets(message?: string[]) {
+				const restoreDisable = disableFocused && !message;
+				status = message ? () => message : undefined;
 				presets = undefined;
-				return reload();
+				await reload();
+				disableFocused = restoreDisable && !!singleActive();
 			}
 			function configure(key: string, visible: boolean) {
 				if (!profile) return;
@@ -766,24 +792,17 @@ export function bindMenu(operations: Operations) {
 					return;
 				}
 				if (settings === "menu") {
-					setting = move(key, setting, hasLibrary() ? 3 : 2);
+					setting = move(key, setting, hasLibrary() ? (v2 ? 4 : 3) : 2);
 					if (key !== enter) return;
 					if (!setting && !editor) {
 						settings = undefined;
 						if (presets) return leavePresets();
 						return;
 					}
-					if (setting === 1 && session && hasLibrary()) {
+					if (hasLibrary() && (setting === 1 || (setting === 2 && v2))) {
 						settings = undefined;
-						if (presets) return;
-						presets = presetMenu(
-							session,
-							request,
-							() => t,
-							warning,
-							leavePresets,
-						);
-						return presets.load();
+						if (setting === 1 && presets) return;
+						return openPresets(setting === 2 ? "single" : undefined);
 					}
 					if (setting && editor) {
 						settings = undefined;
@@ -1404,7 +1423,16 @@ export function bindMenu(operations: Operations) {
 				for (const text of status?.(w) ?? (stale ? [t[stale]] : []))
 					messages.push(["status", text]);
 				const info = messages.map(([, text]) => text);
-				if (response.kind === "list" && !editor && activePreset)
+				const disable = singleActive();
+				const pairSuffix = disable
+					? " · " + (disable.thinking ?? t.piDefault)
+					: "";
+				if (
+					response.kind === "list" &&
+					!editor &&
+					activePreset &&
+					(!disable || measure(disable.model + pairSuffix) > w)
+				)
 					messages.unshift(["notice", permanent(activePreset)]);
 				const file = editor ? editor.fileNotice : fileNotice;
 				if (file)
@@ -1965,8 +1993,9 @@ export function bindMenu(operations: Operations) {
 							line([part(bar, "edge")]),
 							action(agentsLabel(), 0),
 							...(hasLibrary() ? [action(t.presets, 1)] : []),
+							...(hasLibrary() && v2 ? [action(t.allModel, 2)] : []),
 							line([part(settingsTitle, "accent")]),
-							action("Language / Язык", hasLibrary() ? 2 : 1),
+							action("Language / Язык", hasLibrary() ? (v2 ? 3 : 2) : 1),
 							...(busy ? [] : [listKeys(hint)]),
 						];
 					}
@@ -2675,6 +2704,24 @@ export function bindMenu(operations: Operations) {
 						}
 						return [...rows, row];
 					}
+					// A filter can hide every refused launch, even when the visible role is exempt.
+					const denied = disable
+						? response.groups.flatMap((g) =>
+								g.roles.filter(
+									({ current }) =>
+										current.model.source === "forceAllModel" &&
+										(current.reason === errors.modelDenied[0] ||
+											current.reason === errors.providerDenied[0]),
+								),
+							)
+						: [];
+					const refusal = denied[0]?.current;
+					const policy = refusal
+						? warning(refusal, false)[0] +
+							": " +
+							denied.map((r) => r.role).join(", ")
+						: "";
+					if (refusal && measure(policy) > w) messages.push(["status", policy]);
 					const errorsList = [...messages, ...issues].flatMap(
 						([section, text]) =>
 							continuationLines(
@@ -2693,8 +2740,38 @@ export function bindMenu(operations: Operations) {
 							line([
 								part(`[ ${agentsLabel()} ]`, "accent", true),
 								...(hasLibrary() ? [part(`    ${t.presets}`, "sub")] : []),
+								...(hasLibrary() && v2
+									? [part("    " + t.allModel, "sub")]
+									: []),
 							]),
 						);
+					const headerStart = head.length;
+					if (disable) {
+						const scope =
+							disable.scope === "personal" ? t.permanent : t.listSession;
+						head.push(
+							line([part(scope + " " + t.allModel, "accent", true)]),
+							line([part(ellipsize(disable.model, w, pairSuffix), "ink")]),
+						);
+						head.push(
+							line(
+								[
+									part(
+										(disableFocused ? "› " : "Home · ") +
+											(measure(t.turnOffAll) + 7 > w
+												? t.turnOff
+												: t.turnOffAll),
+										"accent",
+										true,
+									),
+								],
+								disableFocused ? "focus" : "bg",
+							),
+						);
+					}
+					if (policy) head.push(line([part(cut(policy), "warn", true)]));
+					const compactWarning = !!policy && h < 19;
+					const extraHeader = head.length - headerStart;
 					if (active || query)
 						head.push(
 							line(
@@ -2715,7 +2792,9 @@ export function bindMenu(operations: Operations) {
 							line([part(text, "warn")]),
 						);
 						const action = (text: string) =>
-							line([part(`› ${text}`, "accent", true)], "focus");
+							disableFocused
+								? line([part("  " + text, "sub")])
+								: line([part(`› ${text}`, "accent", true)], "focus");
 						const before = query
 							? [line([part(t.noResults, "sub")]), action(t.clearSearch)]
 							: [];
@@ -2732,9 +2811,11 @@ export function bindMenu(operations: Operations) {
 											]),
 									...(busy ? [] : [action(t.retryRead)]),
 								];
-						const hint = query
-							? `↑↓ ${wide ? `${t.move}  ` : ""}Enter ${t.select}  ${closeHint}`
-							: t.dismiss;
+						const hint = disableFocused
+							? "Enter " + t.turnOff + "  " + t.back
+							: query
+								? `↑↓ ${wide ? `${t.move}  ` : ""}Enter ${t.select}  ${closeHint}`
+								: t.dismiss;
 						// Only diagnostics scroll. The sole command stays visible and active.
 						const room = h - head.length - before.length - after.length - 2;
 						let divider = bar;
@@ -2792,7 +2873,12 @@ export function bindMenu(operations: Operations) {
 					}
 					// Title, search, divider and two footer rows. Wide lists also have
 					// a tab, next-launch explanation and column headings.
-					const bodyRoom = h - 5 - (wide ? 3 : slots.model + slots.thinking);
+					const bodyRoom =
+						h -
+						5 -
+						extraHeader +
+						Number(compactWarning) -
+						(wide ? 3 : slots.model + slots.thinking);
 					const capacity = bodyRoom - Number(errorsList.length > 0);
 					const starts = [0];
 					let focusIndex = 0,
@@ -2865,7 +2951,7 @@ export function bindMenu(operations: Operations) {
 									? warning(d, false)
 									: [];
 						let messages = lines(...notices);
-						if (messages.length > capacity - 3) {
+						if (messages.length && messages.length > capacity - 3) {
 							more("notice", messages);
 							messages = [cut(notices[0] ?? "")];
 						}
@@ -3089,7 +3175,7 @@ export function bindMenu(operations: Operations) {
 								`${folded ? "▸" : "▾"} ${g.name ?? t.ungrouped}`,
 								g.header,
 								g.name,
-								onHeader && row === active,
+								!disableFocused && onHeader && row === active,
 								undefined,
 								` · ${count}`,
 							);
@@ -3099,7 +3185,7 @@ export function bindMenu(operations: Operations) {
 								row.role,
 								row.current,
 								g.name,
-								!onHeader && row === active,
+								!disableFocused && !onHeader && row === active,
 								row.differences ?? undefined,
 							);
 						else if (!wide && expandedHeight < bodyRoom) {
@@ -3137,9 +3223,10 @@ export function bindMenu(operations: Operations) {
 									),
 								);
 						}
-					foot.push(
-						line([part("◆ ", "warn"), part(t.difference.slice(2), "sub")]),
-					);
+					if (!compactWarning)
+						foot.push(
+							line([part("◆ ", "warn"), part(t.difference.slice(2), "sub")]),
+						);
 					const available = h - foot.length - 1;
 					// Prefer the removal instructions over extra list rows, never over the focused record.
 					const reserve =
@@ -3249,13 +3336,15 @@ export function bindMenu(operations: Operations) {
 					const visible = table.slice(offset, end);
 					while (visible.length < length) visible.push(line([]));
 					const edit = onHeader && active.group.name && session?.open;
-					const action = edit
-						? t.editGroup
-						: onHeader
-							? active.folded
-								? t.expand
-								: t.collapse
-							: t.open;
+					const action = disableFocused
+						? t.turnOff
+						: edit
+							? t.editGroup
+							: onHeader
+								? active.folded
+									? t.expand
+									: t.collapse
+								: t.open;
 					const move = edit && !wide ? "" : wide ? `↑↓ ${t.move}  ` : "↑↓ ";
 					const hint = away
 						? `Enter ${t.focus}  ${closeHint}`
@@ -3307,6 +3396,22 @@ export function bindMenu(operations: Operations) {
 				);
 			}
 			function navigate(key: string) {
+				if (
+					singleActive() &&
+					(key === home || (direction(key) < 0 && cursor === 0 && onHeader))
+				) {
+					disableFocused = true;
+					listStart = undefined;
+					return;
+				}
+				if (disableFocused) {
+					disableFocused = false;
+					if (direction(key) > 0) {
+						cursor = 0;
+						onHeader = true;
+						return;
+					}
+				}
 				if (!rows.length && !query) return;
 				if (key === "/" && !query) {
 					searching = true;
@@ -3470,6 +3575,8 @@ export function bindMenu(operations: Operations) {
 								previewGroup && group ? { group } : { role: response.role },
 							);
 					}
+				} else if (disableFocused && singleActive() && key === enter) {
+					task = openPresets(singleActive());
 				} else {
 					const row = rows[cursor];
 					if (key === enter) {

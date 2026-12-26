@@ -314,6 +314,103 @@ test("v2 list and paused v1 list reflect the actual launch protocol", async () =
 	if (legacy.kind !== "list") throw Error();
 	expect(legacy.groups[0]?.roles[0]?.current.reason).toMatch(/preset/i);
 });
+test("single model first publication preserves supplied ordinary roles, groups and hidden entries", async () => {
+	const { owner, disk, app } = await setup(null);
+	const personal = {
+		roles: { review: pair, hidden: pi },
+		groups: { strong: { model: "demo/plain", thinking: "off" }, unused: pi },
+	};
+	const input = { ...v2, assignments: { personal } };
+	const force = { kind: "forceAllModel" as const, model: pair.model };
+	for (const change of [
+		{ scope: "personal", force },
+		{ scope: "personal", id: null },
+	] as const) {
+		const lib = await owner.library(input);
+		if (lib.kind !== "library") throw Error();
+		const plan = await lib.plan(change);
+		if (plan.kind !== "activation") throw Error();
+		expect(await plan.save()).toBe("saved");
+		expect(disk()).toMatchObject(personal);
+	}
+	expect(
+		await app.resolveLaunch({ ...input, role: "detective" }),
+	).toMatchObject({
+		model: { value: "demo/plain" },
+		thinking: { value: "off" },
+	});
+});
+test("single model validates hidden supplied assignments, not a paused pair until resume", async () => {
+	const { owner, live, replace } = await setup(null);
+	live.replace(project, 0, {}, { temporary: null, pause: true });
+	for (const invalid of [true, false]) {
+		const lib = await owner.library({
+			...v2,
+			assignments: invalid
+				? { personal: { roles: { hidden: { thinking: "oops" } } } }
+				: {},
+		});
+		if (lib.kind !== "library") throw Error();
+		const plan = await lib.plan({
+			scope: "personal",
+			force: {
+				kind: "forceAllModel",
+				model: "demo/plain",
+				thinking: invalid ? "off" : "high",
+			},
+		});
+		if (plan.kind !== "activation") throw Error();
+		expect(plan.canSave).toBe(!invalid);
+		if (invalid) {
+			expect(await plan.save()).toBe("changed");
+			expect(replace).not.toHaveBeenCalled();
+		} else {
+			expect(await plan.save()).toBe("saved");
+			const fresh = await owner.library(v2);
+			if (fresh.kind !== "library") throw Error();
+			const resume = await fresh.plan({ scope: "resume" });
+			expect(resume).toMatchObject({ kind: "activation", canSave: false });
+		}
+	}
+});
+test("single model replaces the selection, omits unset Thinking and forecasts ordinary assignments before disabling", async () => {
+	const { owner, app, state } = await setup(populated());
+	const plan = async (scope: "personal" | "session", enable: boolean) => {
+		const lib = await owner.library(v2);
+		if (lib.kind !== "library") throw Error();
+		const p = await lib.plan(
+			enable
+				? { scope, force: { kind: "forceAllModel", model: "demo/alpha" } }
+				: { scope, id: null },
+		);
+		if (p.kind !== "activation") throw Error();
+		return p;
+	};
+	const next = () => app.resolveLaunch({ ...v2, role: "detective" });
+	const p = await plan("personal", true);
+	expect(p.rows).toHaveLength(3);
+	expect(p.rows[0]?.proposed.thinking).toMatchObject({
+		source: "unset",
+		preset: "forceAllModel",
+	});
+	expect(await p.save()).toBe("saved");
+	expect(await next()).toMatchObject({
+		model: { source: "forceAllModel" },
+		thinking: { source: "unset" },
+		actions: { thinking: { action: "omit" } },
+	});
+	const off = await plan("personal", false);
+	expect(off.rows[0]?.proposed.model.value).toBe("demo/plain");
+	state.fail = true;
+	expect(await off.save()).toBe("backupFailed");
+	expect(await next()).toMatchObject({ model: { source: "forceAllModel" } });
+	state.fail = false;
+	expect(await off.save()).toBe("saved");
+	expect(await next()).toMatchObject({
+		model: { value: "demo/plain" },
+		thinking: { value: "off" },
+	});
+});
 test("fresh activation checks policy, conflicts, failed writes and target bytes before publication", async () => {
 	const { owner, state, replace, live } = await setup({
 		...populated(),

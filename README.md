@@ -304,6 +304,15 @@ selection separately. **Pause permanent presets in this session** keeps your
 session assignments. Resume uses the latest permanent selection. **Reset all
 settings for this session** clears temporary assignments, selection and pause.
 
+With protocol 2, open **Tab → One model for all**, choose a model, optional
+Thinking and scope (Tab), then review **After saving**. Counts and per-agent
+details include filtered and collapsed rows. This replaces the preset in
+that scope. Unspecified Thinking follows Pi unless a session assignment
+overrides the permanent choice. In Agents, press Home then Enter to preview
+turning it off. Esc cancels; Enter confirms. Disabling never restores the
+replaced preset. Removing a temporary choice can reveal a permanent one.
+If paused or temporarily overridden, remove the permanent choice in **Presets**.
+
 A temporary preset replaces both fields, even session overrides. Otherwise
 each session assignment takes priority over a permanent preset. Within a preset,
 agent beats group; explicit Pi or an unassigned field uses Pi without a flag,
