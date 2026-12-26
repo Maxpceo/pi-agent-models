@@ -1100,27 +1100,74 @@ def verify_presets():
                 (home / "view.json").write_text(json.dumps({"request": dict(data, protocolVersion=version), "edit": True}))
             protocol(2)
             library()
-            key(down, "› Изменить" if ru else "› Edit")
-            key(down, "› ▸ Другие" if ru else "› ▸ More")
-            key(down, "› Включить" if ru else "› Activate")
+            activate = "Включить" if ru else "Activate"
+            temporary = "Включить только в этой сессии" if ru else "Activate for this session only"
+            edit = "Изменить" if ru else "Edit"
+            more = "▸ Другие действия" if ru else "▸ More actions"
+            pause = "Без постоянных пресетов в этой сессии" if ru else "Skip persistent presets this session"
+            resume = "Снова использовать постоянные пресеты" if ru else "Resume permanent presets"
+            reset = "Отменить все настройки этой сессии" if ru else "Clear all session settings"
+
+            def card_key(seq, label):
+                key(seq, "› " + label)
+                cells = [line.split("│")[2].rstrip() for line in frame(terminal)[0] if line.count("│") == 4]
+                assert [cell for cell in cells if cell.startswith("›")] == ["› " + label], cells
+
+            key(None, "› " + create)
+            key(down, "› " + pause)
+            listing = " ".join(text().split())
+            assert listing.index(create) < listing.index(pause) < listing.index("╭─ Atlas"), listing
+            capture("library-order")
+            card_key(down, activate)
+            capture("permanent-command")
             confirm = "› Подтвердить" if ru else "› Confirm"
             key(enter, confirm, "Atlas", mine, "Thinking")
             capture("activate")
-            key(esc, "› Включить" if ru else "› Activate")
+            card_key(esc, activate)
+            card_key(down, temporary)
+            capture("temporary-command")
+            key(enter, confirm, "Atlas", "Только эта сессия" if ru else "This session only", "Thinking")
+            capture("activate-temporary")
+            card_key(esc, temporary)
+            card_key(down, edit)
+            capture("edit-command")
+            key(enter, "Изменить пресет · Atlas" if ru else "Edit preset · Atlas")
+            card_key(esc, edit)
+            card_key(down, more)
+            capture("more-command")
+            card_key(enter, "  " + rename)
+            capture("expanded-commands")
+            card_key(esc, more)
+            card_key(up, edit)
+            card_key(up, temporary)
+            card_key(up, activate)
             assert json.loads(path.read_text()) == final
             key(enter, confirm)
             key(enter, saved)
             final["permanent"] = dict(kind="named", id=next(iter(final["presets"])))
             assert json.loads(path.read_text()) == final
-            key(end, "› Отменить" if ru else "› Reset")
-            key(up, "› Без" if ru else "› Pause")
-            key(enter, confirm, "Thinking")
+            key(first, "› " + create)
+            key(down, "› " + pause)
+            capture("pause-command")
+            key(enter, confirm, pause, "Thinking")
             capture("pause")
+            key(esc, "› " + pause)
+            card_key(down, "Отключить постоянный набор" if ru else "Disable permanent preset")
+            key(up, "› " + pause)
+            key(enter, confirm, pause)
             key(enter, saved)
-            key(end, "› Отменить" if ru else "› Reset")
-            key(enter, confirm, "Atlas")
+            key(end, "› " + reset)
+            key(up, "› " + resume)
+            card_key(up, more)
+            key(down, "› " + resume)
+            key(down, "› " + reset)
+            capture("reset-command")
+            key(enter, confirm, reset, "Atlas")
             capture("reset")
+            key(esc, "› " + reset)
+            key(enter, confirm, reset, "Atlas")
             key(enter, saved)
+            assert json.loads(path.read_text()) == final
             key(esc, "Atlas")
             single = "Одна модель для всех" if ru else "One model for all"
             key(b"\t", "› Агенты" if ru else "› Agents")
@@ -1153,13 +1200,18 @@ def verify_presets():
             key(b"\t", "› Агенты" if ru else "› Agents")
             key(down, "› " + presets)
             key(enter, create)
-            key(down, "› Изменить" if ru else "› Edit")
-            key(down, "› ▸ Другие" if ru else "› ▸ More")
-            key(enter, "›   " + rename)
-            key(down, "›   " + copy)
+            key(down, "› " + pause)
+            card_key(down, "Отключить постоянный набор" if ru else "Disable permanent preset")
+            capture("disable-command")
+            card_key(down, temporary)
+            card_key(down, edit)
+            card_key(down, more)
+            card_key(enter, "  " + rename)
+            card_key(down, "  " + copy)
             remove = "Удалить" if ru else "Delete"
             proceed = "Продолжить" if ru else "Continue"
-            key(down, "›   " + remove)
+            card_key(down, "  " + remove)
+            capture("delete-command")
             key(enter, "Atlas", proceed, "› " + cancel)
             capture("delete-warning")
             key(down, "› " + proceed)

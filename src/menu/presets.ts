@@ -65,9 +65,8 @@ type Picker = {
 	query: string;
 	inherited: PresetRow;
 };
-type LibraryAction =
+type CardAction =
 	| { kind: "switch"; change: ActivationChange }
-	| { kind: "create" }
 	| { kind: "edit" | "more" | "copy" | "rename" | "delete"; id: string };
 const { measure, ellipsize, pad, pair, wrap, wrapNotice } = listText;
 // Names are data, including names imported from a file, never terminal sequences.
@@ -220,36 +219,61 @@ function toggles(lib: PresetLibrary, id: string): ActivationChange[] {
 		};
 	});
 }
-function controls(lib: PresetLibrary): ActivationChange[] {
-	const result: ActivationChange[] = [];
+function controls(lib: PresetLibrary, v2: boolean) {
+	const beforeCards: ActivationChange[] = [];
+	const afterCards: ActivationChange[] = [];
+	if (!v2) return { beforeCards, afterCards };
 	if (
 		lib.permanent?.kind === "forceAllModel" &&
 		lib.activePreset?.scope !== "personal"
 	)
-		result.push({ scope: "personal", id: null });
-	return [
-		...result,
-		{ scope: lib.pause ? "resume" : "pause" },
-		{ scope: "reset" },
-	];
+		afterCards.push({ scope: "personal", id: null });
+	if (lib.pause) afterCards.push({ scope: "resume" });
+	else beforeCards.push({ scope: "pause" });
+	afterCards.push({ scope: "reset" });
+	return { beforeCards, afterCards };
+}
+function cardLabel(t: Text, command: CardAction, opened: boolean) {
+	switch (command.kind) {
+		case "switch":
+			return switchLabel(t, command.change);
+		case "edit":
+			return t.edit;
+		case "more":
+			return opened ? t.actions : t.more;
+		case "rename":
+		case "copy":
+			return `  ${t[command.kind]}`;
+		case "delete":
+			return `  ${t.deletePreset}`;
+	}
+}
+function cardActions(
+	lib: PresetLibrary,
+	id: string,
+	v2: boolean,
+	opened: boolean,
+) {
+	const list: CardAction[] = [];
+	if (v2)
+		for (const change of toggles(lib, id))
+			list.push({ kind: "switch", change });
+	list.push({ kind: "edit", id }, { kind: "more", id });
+	if (opened)
+		list.push(
+			{ kind: "rename", id },
+			{ kind: "copy", id },
+			{ kind: "delete", id },
+		);
+	return list;
 }
 function actions(library: PresetLibrary, v2: boolean, expanded?: string) {
-	const list: LibraryAction[] = [{ kind: "create" }];
-	for (const { id } of library.presets) {
-		list.push({ kind: "edit", id }, { kind: "more", id });
-		if (id === expanded)
-			list.push(
-				{ kind: "rename", id },
-				{ kind: "copy", id },
-				{ kind: "delete", id },
-			);
-		if (v2)
-			for (const change of toggles(library, id))
-				list.push({ kind: "switch", change });
-	}
-	if (v2)
-		for (const change of controls(library))
-			list.push({ kind: "switch", change });
+	const list: (CardAction | { kind: "create" })[] = [{ kind: "create" }];
+	const { beforeCards, afterCards } = controls(library, v2);
+	for (const change of beforeCards) list.push({ kind: "switch", change });
+	for (const { id } of library.presets)
+		list.push(...cardActions(library, id, v2, id === expanded));
+	for (const change of afterCards) list.push({ kind: "switch", change });
 	return list;
 }
 function options(d: Draft, item: Item, picker: Picker) {
@@ -998,7 +1022,8 @@ export function presetMenu(
 						(head.length < 5 ? head : body).push(text(row, "accent", "field"));
 		}
 		function libraryView(lib: PresetLibrary) {
-			title(t.presets, `Tab ${t.sections}`);
+			const sections = `Tab ${t.sections}`;
+			title(t.presets, sections);
 			head.push(
 				wide
 					? line([
@@ -1007,6 +1032,7 @@ export function presetMenu(
 						])
 					: text(agents, "sub"),
 			);
+			const headingRows = head.length;
 			messages();
 			const create = cursor === 0;
 			const label = `＋ ${t.createPreset}`;
@@ -1033,12 +1059,15 @@ export function presetMenu(
 					write(`  ${s}`, "sub");
 			}
 			if (create) keys = hint(t.create);
-			if (!lib.presets.length) write(t.noPresets, "sub");
+			const { beforeCards, afterCards } = controls(lib, v2);
 			let index = 1;
+			for (const c of beforeCards)
+				action(switchLabel(t, c), index++ === cursor);
+			if (!lib.presets.length) write(t.noPresets, "sub");
 			for (const { id, name } of lib.presets) {
 				const opened = id === expanded;
-				const selected =
-					cursor >= index && cursor < index + (opened ? 5 : 2) + (v2 ? 2 : 0);
+				const commands = cardActions(lib, id, v2, opened);
+				const selected = cursor >= index && cursor < index + commands.length;
 				const nameLabel = targetName(name);
 				const top = body.length;
 				const label = ellipsize(nameLabel, w - 5);
@@ -1076,46 +1105,60 @@ export function presetMenu(
 					w - 4,
 				))
 					cardLine("  " + s, "sub");
-				for (const command of [
-					t.edit,
-					opened ? t.actions : t.more,
-					...(opened ? [t.rename, t.copy, t.deletePreset] : []),
-					...(v2 ? toggles(lib, id).map((c) => switchLabel(t, c)) : []),
-				]) {
+				for (const command of commands) {
 					const on = index++ === cursor;
 					if (on) focus = body.length;
-					const prefix =
-						(on ? "› " : "  ") +
-						([t.rename, t.copy, t.deletePreset].includes(command) ? "  " : "");
-					cardLine(prefix + command, on ? "accent" : "ink", on);
+					cardLine(
+						(on ? "› " : "  ") + cardLabel(t, command, opened),
+						on ? "accent" : "ink",
+						on,
+					);
 				}
 				body.push(text("╰" + "─".repeat(w - 2) + "╯", "edge"));
 				if (selected) {
-					if (body.length - top <= h - head.length - 2) {
+					const room = h - head.length - 2;
+					if (body.length - top <= room) {
 						focus = top;
 						until = body.length;
 					} else {
 						const pinned = wrap(nameLabel, w);
-						if (opened && pinned.length <= h - head.length - 7) {
-							for (const row of pinned) head.push(text(row, "accent"));
-							const endActions = body.length - 1 - (v2 ? 2 : 0);
-							until = Math.max(focus + 1, endActions);
-						} else {
-							until = focus + 1;
-							head.push(text(label, "accent"));
+						let remaining = room - pinned.length;
+						if (v2 && opened && remaining < commands.length - 1) {
+							// Even a shared title needs the notice to scroll with the library.
+							const notices = head.splice(headingRows);
+							body.unshift(...notices);
+							focus += notices.length;
+							remaining += notices.length;
 						}
+						if (v2 && opened && remaining === commands.length - 1) {
+							// Share the title row rather than scroll the first or last command away.
+							const gap = w - measure(t.presets + sections);
+							const heading = line([
+								part(t.presets, "accent", true),
+								part(pad(ellipsize(`  ${agents}`, gap - 1), gap), "sub"),
+								part(sections, "accent", true),
+							]);
+							head.splice(0, headingRows, heading);
+						}
+						// Expanded cards already reserve Edit, More and its three commands.
+						const pinName = opened
+							? remaining >= 5
+							: v2 && remaining >= commands.length;
+						if (pinName) {
+							for (const row of pinned) head.push(text(row, "accent"));
+						} else head.push(text(label, "accent"));
+						until = pinName || (v2 && !opened) ? body.length - 1 : focus + 1;
 					}
 				}
 			}
-			if (v2)
-				for (const c of controls(lib))
-					action(
-						switchLabel(t, c) +
-							(c.scope === "personal" && lib.permanent?.kind === "forceAllModel"
-								? " · " + t.allModel
-								: ""),
-						index++ === cursor,
-					);
+			for (const c of afterCards)
+				action(
+					switchLabel(t, c) +
+						(c.scope === "personal" && lib.permanent?.kind === "forceAllModel"
+							? " · " + t.allModel
+							: ""),
+					index++ === cursor,
+				);
 		}
 		function startView(lib: PresetLibrary, choice: number) {
 			if (base !== undefined) {

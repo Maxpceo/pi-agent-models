@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- In protocol 2, preset cards now list permanent and temporary choices before
+  Edit and More actions. The pause command now follows Create preset,
+  before the first card. The English session commands now read “Skip
+  persistent presets this session” and “Clear all session settings”.
 - Choose one model for all agents in protocol 2. Preview the full catalog
   before replacing a permanent or temporary preset or turning the mode off.
 - Activate personal presets across a project or for one session, pause and

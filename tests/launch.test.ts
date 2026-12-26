@@ -3237,7 +3237,12 @@ test("v2 menu selections survive close in linked projects but not shutdown or in
 			session: "sample",
 			assignments: {},
 		};
-		async function toggle(app: typeof first, cwd: string, n: number) {
+		async function toggle(
+			app: typeof first,
+			cwd: string,
+			n: number,
+			command = "Activate for this session only",
+		) {
 			const view = await app.menu({ ...request, cwd }, "en");
 			try {
 				const panel = view.component(vi.fn(), vi.fn(), () => 36);
@@ -3245,13 +3250,15 @@ test("v2 menu selections survive close in linked projects but not shutdown or in
 					"\t",
 					"\x1b[B",
 					"\r",
-					...Array<string>(4 * n).fill("\x1b[B"),
-					"\r",
-					"\r",
+					...Array<string>(4 * (n - 1) + 3).fill("\x1b[B"),
 				]) {
 					await panel.handleInput(key);
 					panel.render(110);
 				}
+				expect(panel.render(110).join(" ")).toContain(`› ${command}`);
+				await panel.handleInput("\r");
+				expect(panel.render(110).join(" ")).toContain("› Confirm");
+				await panel.handleInput("\r");
 				expect(panel.render(110).join(" ")).toContain("Saved");
 			} finally {
 				view.dispose();
@@ -3274,7 +3281,7 @@ test("v2 menu selections survive close in linked projects but not shutdown or in
 			actions: { thinking: omit },
 		};
 		expect(await second.api.resolveLaunch(b)).toMatchObject(expected);
-		await toggle(first, t.cwd, 1);
+		await toggle(first, t.cwd, 1, "Disable temporary preset");
 		expect(await first.api.resolveLaunch(a)).toMatchObject({
 			kind: "allowed",
 			activePreset: { id: "base", scope: "personal" },
@@ -3604,6 +3611,9 @@ test("deletion from another session refreshes preview, API and connected Bash on
 				"\t",
 				down,
 				enter,
+				down,
+				down,
+				down,
 				down,
 				down,
 				enter,
