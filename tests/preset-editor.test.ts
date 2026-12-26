@@ -190,6 +190,196 @@ async function setup(
 		disk: () => JSON.parse(state.raw ?? "null"),
 	};
 }
+test("deletion checks both references before precedence and preserves memory on failure", async () => {
+	const initial = populated();
+	const { owner, live, state, disk, replace } = await setup(initial);
+	live.replace(
+		project,
+		0,
+		{ roles: { review: pair } },
+		{ temporary: initial.permanent, pause: true },
+	);
+	const lib = await owner.library(request);
+	if (lib.kind !== "library") throw Error();
+	const first = await lib.remove("p");
+	if (first.kind !== "deletion") throw Error();
+	expect(first).toMatchObject({
+		permanent: true,
+		temporary: true,
+		final: false,
+	});
+	const last = await first.confirm();
+	expect(replace).not.toHaveBeenCalled();
+	if (typeof last === "string" || last.kind !== "deletion") throw Error();
+	state.fail = true;
+	expect(await last.confirm()).toBe("backupFailed");
+	expect(disk()).toEqual(initial);
+	expect(live.read(project)?.temporary).toEqual(initial.permanent);
+	state.fail = false;
+	expect(await last.confirm()).toBe("saved");
+	expect(live.read(project)).toMatchObject({
+		temporary: null,
+		pause: true,
+		layer: { roles: { review: pair } },
+	});
+	expect(disk()).toEqual({ ...initial, permanent: null, presets: {} });
+});
+test("deletion under one model preserves that override and unrelated presets", async () => {
+	const initial = populated();
+	initial.presets.other = { ...original, name: "Other" };
+	const { owner, live, disk } = await setup(initial);
+	const force = { kind: "forceAllModel" as const, model: "demo/alpha" };
+	live.replace(project, 0, {}, { temporary: force, pause: false });
+	const lib = await owner.library(request);
+	if (lib.kind !== "library") throw Error();
+	const first = await lib.remove("p");
+	expect(first).toMatchObject({
+		permanent: true,
+		temporary: false,
+		final: false,
+		proposedPreset: force,
+	});
+	if (first.kind !== "deletion") throw Error();
+	const last = await first.confirm();
+	if (!last || typeof last === "string" || last.kind !== "deletion")
+		throw Error();
+	expect(await last.confirm()).toBe("saved");
+	expect(disk()).toEqual({
+		...initial,
+		permanent: null,
+		presets: { other: initial.presets.other },
+	});
+	expect(live.read(project)?.temporary).toEqual(force);
+});
+test("a newer temporary selection invalidates deletion even at the publication boundary", async () => {
+	const initial = populated();
+	const { owner, live, disk, state } = await setup(initial);
+	const lib = await owner.library(request);
+	if (lib.kind !== "library") throw Error();
+	const first = await lib.remove("p");
+	if (first.kind !== "deletion") throw Error();
+	const last = await first.confirm();
+	if (!last || typeof last === "string" || last.kind !== "deletion")
+		throw Error();
+	state.beforeBegin = () => {
+		live.replace(
+			project,
+			0,
+			{},
+			{ temporary: initial.permanent, pause: false },
+		);
+	};
+	expect(await last.confirm()).not.toBe("saved");
+	expect(disk()).toEqual(initial);
+	expect(live.read(project)?.temporary).toEqual(initial.permanent);
+});
+test.each([1, 2])(
+	"overlay v%i drops only verified deleted ids before any preview",
+	async (protocolVersion) => {
+		const { app, live, state } = await setup(populated());
+		live.replace(
+			project,
+			0,
+			{},
+			{ temporary: { kind: "named", id: "gone" }, pause: false },
+		);
+		const input = { ...request, protocolVersion, role: "review" };
+		state.readFailure = "personal";
+		await app.sessionOverlay(input);
+		expect(live.read(project)?.temporary).toMatchObject({ id: "gone" });
+		state.readFailure = null;
+		for (let n = 0; n < 2; n++)
+			expect(await app.sessionOverlay(input)).toMatchObject({
+				kind: "overlay",
+				value: undefined,
+			});
+		expect(live.read(project)?.temporary).toBeNull();
+	},
+);
+test("deletion opens with fresh forecast dependencies but never adopts a different target", async () => {
+	const { owner, state } = await setup(populated());
+	const lib = await owner.library({ ...request, protocolVersion: 2 });
+	if (lib.kind !== "library") throw Error();
+	state.entries = [...entries, { name: "added", group: null }];
+	expect(await lib.remove("p")).toMatchObject({
+		rows: expect.arrayContaining([expect.objectContaining({ role: "added" })]),
+	});
+	state.raw = JSON.stringify({
+		...populated(),
+		presets: { p: { ...original, name: "Other" } },
+	});
+	expect(await lib.remove("p")).toMatchObject({ kind: "denied" });
+});
+test("deletion refreshes a changed forecast before publication", async () => {
+	const { owner, state, replace } = await setup(populated());
+	const lib = await owner.library({ ...request, protocolVersion: 2 });
+	if (lib.kind !== "library") throw Error();
+	const first = await lib.remove("p");
+	if (first.kind !== "deletion") throw Error();
+	const last = await first.confirm();
+	if (!last || typeof last === "string" || last.kind !== "deletion")
+		throw Error();
+	state.defaults.thinking = "off";
+	expect(await last.confirm()).toMatchObject({
+		kind: "deletion",
+		final: false,
+	});
+	expect(replace).not.toHaveBeenCalled();
+});
+test.each([true, false])(
+	"temporary-only deletion preserves pause=%s and verifies lost publication",
+	async (pause) => {
+		const initial = populated();
+		initial.presets.temp = { ...original, name: "Other", groups: {} };
+		const { owner, live, state, replace, disk, app } = await setup(initial);
+		live.replace(
+			project,
+			0,
+			{},
+			{ temporary: { kind: "named", id: "temp" }, pause },
+		);
+		const input = { ...request, protocolVersion: 2 as const };
+		const lib = await owner.library(input);
+		if (lib.kind !== "library") throw Error();
+		const first = await lib.remove("temp");
+		expect(first).toMatchObject({
+			final: false,
+			temporary: true,
+			permanent: false,
+			proposedPreset: pause ? null : { id: "p" },
+		});
+		if (first.kind !== "deletion") throw Error();
+		const last = await first.confirm();
+		if (!last || typeof last === "string" || last.kind !== "deletion")
+			throw Error();
+		expect(live.read(project)?.temporary).toMatchObject({ id: "temp" });
+		state.lost = true;
+		expect(await last.confirm()).toBe("saved");
+		expect(replace).toHaveBeenCalledTimes(1);
+		expect(disk()).toEqual(populated());
+		expect(live.read(project)).toMatchObject({ temporary: null, pause });
+		expect(
+			await app.resolveLaunch({ ...input, role: "detective" }),
+		).toMatchObject({
+			model: { source: "group", value: pause ? "demo/plain" : "demo/alpha" },
+			thinking: { source: "group", value: pause ? "off" : "high" },
+		});
+	},
+);
+test("a fresh library drops a deleted temporary id without disturbing the current permanent preset", async () => {
+	const { owner, live } = await setup(populated());
+	live.replace(
+		project,
+		0,
+		{},
+		{ temporary: { kind: "named", id: "gone" }, pause: false },
+	);
+	expect(await owner.library(request)).toMatchObject({
+		temporary: null,
+		activePreset: { id: "p" },
+	});
+	expect(live.read(project)?.temporary).toBeNull();
+});
 test("the ten-agent forecast changes nine pairs and preserves the ungrouped Pi reviewer", async () => {
 	const codex = "openai-codex/gpt-5.3-codex",
 		opus = "anthropic/claude-opus-4-6",

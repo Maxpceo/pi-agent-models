@@ -1,6 +1,7 @@
 import {
 	type Activation,
 	type ActivationChange,
+	type Deletion,
 	type EditorSession,
 	errors,
 	type ListInput,
@@ -67,14 +68,28 @@ type Picker = {
 type LibraryAction =
 	| { kind: "switch"; change: ActivationChange }
 	| { kind: "create" }
-	| { kind: "edit" | "more" | "copy" | "rename"; id: string };
+	| { kind: "edit" | "more" | "copy" | "rename" | "delete"; id: string };
 const { measure, ellipsize, pad, pair, wrap, wrapNotice } = listText;
 // Names are data, including names imported from a file, never terminal sequences.
+const escapedCode = (c: string) =>
+	`\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`;
+const escapeName = (name: string) =>
+	name.replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029\\]/gu, escapedCode);
 const safe = (name: string) =>
-	(name.trim() !== name ? `«${name}»` : name).replace(
-		/[\p{Cc}\p{Bidi_Control}\u2028\u2029\\]/gu,
-		(c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
-	);
+	escapeName(name.trim() !== name ? `«${name}»` : name);
+// A delimiter can itself be part of a name. Escape significant spacing instead.
+const targetName = (name: string) =>
+	escapeName(name).replace(/^\s|\s$|(?<= ) /gu, escapedCode);
+function deletionOutcome(t: Text, plan: Deletion) {
+	const next = plan.proposedPreset;
+	if (plan.protocolBlocked) return t.presetProtocol;
+	return next
+		? presetLabel(t, next) +
+				" · " +
+				(next.scope === "session" ? t.temporary : t.mine)
+		: t.ordinaryResult;
+}
+
 function tail(value: string, width: number) {
 	if (measure(value) <= width) return value;
 	let result = "";
@@ -223,7 +238,11 @@ function actions(library: PresetLibrary, v2: boolean, expanded?: string) {
 	for (const { id } of library.presets) {
 		list.push({ kind: "edit", id }, { kind: "more", id });
 		if (id === expanded)
-			list.push({ kind: "rename", id }, { kind: "copy", id });
+			list.push(
+				{ kind: "rename", id },
+				{ kind: "copy", id },
+				{ kind: "delete", id },
+			);
 		if (v2)
 			for (const change of toggles(library, id))
 				list.push({ kind: "switch", change });
@@ -450,6 +469,35 @@ export function presetMenu(
 			return;
 		}
 		receipt = failureMessage;
+	}
+	let deletion: Deletion | undefined,
+		deleteCursor = 0;
+	async function confirmDeletion(plan: Deletion) {
+		const result = await plan.confirm();
+		deleteCursor = 0;
+		if (typeof result !== "string" && result.kind === "deletion") {
+			deletion = result;
+			return;
+		}
+		deletion = undefined;
+		await load();
+		if (result === "saved") {
+			receipt = (t) => [
+				t.deleted + ": " + targetName(plan.name) + " · " + t.mine,
+				t.savedLaunch + ": " + deletionOutcome(t, plan),
+			];
+			return;
+		}
+		receipt = (t) =>
+			typeof result !== "string"
+				? readError(result)
+				: [
+						result === "conflict"
+							? t.collision
+							: result === "unstablePersonal"
+								? t.unstable
+								: t[result],
+					];
 	}
 	let library: PresetLibrary | undefined, failure: Issue | undefined;
 	let cursor = 0,
@@ -774,6 +822,12 @@ export function presetMenu(
 		const away = page !== undefined;
 		page = undefined;
 		if (away && key === enter) return;
+		if (deletion) {
+			deleteCursor = move(key, deleteCursor, 2);
+			if (key === esc || (key === enter && !deleteCursor)) deletion = undefined;
+			else if (key === enter && visible) return confirmDeletion(deletion);
+			return;
+		}
 		if (activation) {
 			if (key === esc) {
 				notice = [];
@@ -831,6 +885,17 @@ export function presetMenu(
 					a.kind === (expanded ? "rename" : "more") && a.id === selected.id,
 			);
 			return;
+		}
+		if (selected.kind === "delete") {
+			return lib.remove(selected.id).then(async (plan) => {
+				if (plan.kind === "denied") {
+					await load();
+					receipt = () => readError(plan);
+					return;
+				}
+				deletion = plan;
+				deleteCursor = 0;
+			});
 		}
 		return open(lib, { kind: selected.kind, id: selected.id });
 	}
@@ -973,10 +1038,10 @@ export function presetMenu(
 			for (const { id, name } of lib.presets) {
 				const opened = id === expanded;
 				const selected =
-					cursor >= index && cursor < index + (opened ? 4 : 2) + (v2 ? 2 : 0);
-				const nameLabel = safe(name);
+					cursor >= index && cursor < index + (opened ? 5 : 2) + (v2 ? 2 : 0);
+				const nameLabel = targetName(name);
 				const top = body.length;
-				const label = ellipsize(nameLabel, w - 6);
+				const label = ellipsize(nameLabel, w - 5);
 				body.push(
 					line([
 						part("╭─ ", "edge"),
@@ -1005,21 +1070,23 @@ export function presetMenu(
 							? t.permanent + " " + t.mine
 							: t.inactive;
 				for (const s of wrapNotice(
-					`${t.personalPreset} · ${t.agentCount} ${total} · ${state} · ${t.presetAudience}`,
+					opened && h < 19
+						? state
+						: `${t.personalPreset} · ${t.agentCount} ${total} · ${state} · ${t.presetAudience}`,
 					w - 4,
 				))
 					cardLine("  " + s, "sub");
 				for (const command of [
 					t.edit,
 					opened ? t.actions : t.more,
-					...(opened ? [t.rename, t.copy] : []),
+					...(opened ? [t.rename, t.copy, t.deletePreset] : []),
 					...(v2 ? toggles(lib, id).map((c) => switchLabel(t, c)) : []),
 				]) {
 					const on = index++ === cursor;
 					if (on) focus = body.length;
 					const prefix =
 						(on ? "› " : "  ") +
-						(command === t.rename || command === t.copy ? "  " : "");
+						([t.rename, t.copy, t.deletePreset].includes(command) ? "  " : "");
 					cardLine(prefix + command, on ? "accent" : "ink", on);
 				}
 				body.push(text("╰" + "─".repeat(w - 2) + "╯", "edge"));
@@ -1028,8 +1095,15 @@ export function presetMenu(
 						focus = top;
 						until = body.length;
 					} else {
-						until = focus + 1;
-						head.push(text(label, "accent"));
+						const pinned = wrap(nameLabel, w);
+						if (opened && pinned.length <= h - head.length - 7) {
+							for (const row of pinned) head.push(text(row, "accent"));
+							const endActions = body.length - 1 - (v2 ? 2 : 0);
+							until = Math.max(focus + 1, endActions);
+						} else {
+							until = focus + 1;
+							head.push(text(label, "accent"));
+						}
 					}
 				}
 			}
@@ -1493,7 +1567,84 @@ export function presetMenu(
 			action(t.cancel, cursor === 3);
 			for (const msg of diagnostics(d.card)) write(msg, "warn");
 		}
-		if (activation && library) {
+		function roleDetails({
+			rows,
+			activePreset,
+			proposedPreset,
+		}: Pick<Activation, "rows" | "activePreset" | "proposedPreset">) {
+			for (const row of rows) {
+				write(row.role, "accent", "group");
+				for (const key of fields) {
+					const show = (
+						f: typeof row.current.model,
+						preset: Activation["activePreset"],
+					) => (f.value ?? t.unknown) + " · " + source(t, f, row.group, preset);
+					const before = show(row.current[key], activePreset),
+						after = show(row.proposed[key], proposedPreset);
+					write(
+						(key === "model" ? t.model : "Thinking") +
+							": " +
+							(before === after ? "= " + after : before + " → " + after),
+						key === "model" ? "ink" : "violet",
+					);
+				}
+				for (const msg of warning(row.proposed, true)) write(msg, "warn");
+			}
+		}
+		if (deletion) {
+			const { name, permanent, temporary, final, impact, exceptions } =
+				deletion;
+			const extra = final && (permanent || temporary);
+			if (extra) {
+				for (const row of wrapNotice(
+					t.deleteConfirm.replace("{name}", () => targetName(name)) +
+						" · " +
+						t.personalPreset,
+					w,
+				))
+					head.push(text(row, "accent"));
+			} else {
+				title(t.deleteQuestion);
+				write(t.personalPreset + " · " + targetName(name), "accent");
+			}
+			write(t.irreversible, "warn");
+			write(t.deleteWarning, "warn");
+			if (extra && permanent) write(t.deletePermanent);
+			if (extra && temporary) write(t.deleteHere);
+			const compact = w < 64 || h < 19;
+			const counts = impact.changed + "/" + impact.total;
+			const result = deletionOutcome(t, deletion);
+			write(
+				compact
+					? "→ " + result + " · " + counts
+					: t.savedLaunch + ": " + result,
+				deletion.protocolBlocked ? "warn" : "ink",
+			);
+			if (!compact) write(t.affected + ": " + counts);
+			if (exceptions.model || exceptions.thinking)
+				write(
+					t.temporary +
+						" · " +
+						t.model +
+						" " +
+						exceptions.model +
+						" · Thinking " +
+						exceptions.thinking,
+					"warn",
+				);
+			const command = final ? t.deletePreset : t.continueDelete;
+			write(
+				(deleteCursor ? "  " : "› ") +
+					t.cancel +
+					(deleteCursor ? "   › " : "     ") +
+					command,
+				"accent",
+				"focus",
+			);
+			until = body.length;
+			confirm = true;
+			if (!deletion.protocolBlocked) roleDetails(deletion);
+		} else if (activation && library) {
 			const { change, rows, impact, proposedPreset, canSave } = activation;
 			const compact = !!mode && (w < 64 || h < 19);
 			title(mode ? t.allModel : t.presets, compact ? "" : t.forecast);
@@ -1587,24 +1738,7 @@ export function presetMenu(
 			focus = 0;
 			confirm = canSave;
 			keys = canSave ? hint(t.applyPreset) : t.back;
-			for (const row of rows) {
-				write(row.role, "accent", "group");
-				for (const key of fields) {
-					const show = (
-						f: typeof row.current.model,
-						preset: Activation["activePreset"],
-					) => (f.value ?? t.unknown) + " · " + source(t, f, row.group, preset);
-					const before = show(row.current[key], activation.activePreset),
-						after = show(row.proposed[key], proposedPreset);
-					write(
-						(key === "model" ? t.model : "Thinking") +
-							": " +
-							(before === after ? "= " + after : before + " → " + after),
-						key === "model" ? "ink" : "violet",
-					);
-				}
-				for (const msg of warning(row.proposed, true)) write(msg, "warn");
-			}
+			roleDetails(activation);
 		} else if (discard !== undefined) {
 			title(t.exitQuestion);
 			write(t.exitHint);
@@ -1668,7 +1802,8 @@ export function presetMenu(
 			}
 		} else if (start !== undefined) startView(library, start);
 		else libraryView(library);
-		const room = h - head.length - 2;
+		const compactDeletion = deletion && until + head.length + 2 > h;
+		const room = h - head.length - (compactDeletion ? 1 : 2);
 		max = Math.max(0, body.length - room);
 		step = room - 1;
 		origin = Math.min(focus, Math.max(0, until - room));
@@ -1679,14 +1814,16 @@ export function presetMenu(
 				confirmed: false,
 			};
 		const range = `PgUp/PgDn ${offsetY + 1}–${Math.min(body.length, offsetY + room)}/${body.length}`;
-		head.push(
-			max
-				? text(
-						pair("─".repeat(Math.max(0, w - measure(range) - 1)), range, w),
-						"sub",
-					)
-				: divider,
-		);
+		if (compactDeletion && max) keys = "↑↓ Enter Esc PgUp/PgDn";
+		if (!compactDeletion)
+			head.push(
+				max
+					? text(
+							pair("─".repeat(Math.max(0, w - measure(range) - 1)), range, w),
+							"sub",
+						)
+					: divider,
+			);
 		const visible = body.slice(offsetY, offsetY + room);
 		// The complete summary must precede its command, even when details continue below.
 		if (confirm && draft && discard === undefined && page === undefined) {
@@ -1707,7 +1844,7 @@ export function presetMenu(
 		input,
 		render,
 		get listing() {
-			return !mode && !activation && !draft && start === undefined;
+			return !mode && !deletion && !activation && !draft && start === undefined;
 		},
 		reset() {
 			page = undefined;

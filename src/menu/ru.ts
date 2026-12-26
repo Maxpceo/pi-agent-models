@@ -1,5 +1,14 @@
 import type en from "./en.js";
 export default {
+	deletePreset: "Удалить",
+	deleteQuestion: "Удалить пресет?",
+	deleteConfirm: "Подтвердите удаление пресета «{name}».",
+	deleteWarning: "Этот пресет могут использовать в других сессиях.",
+	irreversible: "Удаление нельзя отменить.",
+	deletePermanent: "Пресет выбран постоянно для этого проекта.",
+	deleteHere: "Пресет временно включён в этой сессии.",
+	continueDelete: "Продолжить",
+	deleted: "Пресет удалён",
 	resetEffect: "Снять назначения, набор и паузу",
 	activate: "Включить",
 	activateHere: "Включить только в этой сессии",

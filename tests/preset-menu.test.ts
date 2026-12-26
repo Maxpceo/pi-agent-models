@@ -138,6 +138,141 @@ const active = {
 	permanent: { kind: "named", id: "p" },
 	presets: { p: original },
 };
+const deletePreset = [...library, down, down, enter, down, down, enter];
+test("deletion distinguishes literal delimiters from spaces in the same library", async () => {
+	const initial = {
+		...active,
+		permanent: null,
+		presets: {
+			p: { ...original, name: " Atlas " },
+			q: { ...original, name: "« Atlas »" },
+		},
+	};
+	const { press, read } = await setup("en", JSON.stringify(initial));
+	const first = await press(...deletePreset);
+	const second = await press(esc, esc, end, enter, down, down, enter);
+	expect(first).toContain("Delete preset?");
+	expect(second).toContain("Delete preset?");
+	expect(first).not.toEqual(second);
+	expect(read()).toEqual(initial);
+});
+test("deletion keeps the full expanded action block and personal receipt at minimum size", async () => {
+	const name = "Production code review team A";
+	const { press, size } = await setup(
+		"en",
+		JSON.stringify({ ...active, presets: { p: { ...original, name } } }),
+		{},
+		2,
+	);
+	size.w = 38;
+	size.h = 16;
+	const opened = await press(...library, down, down, enter);
+	expect(opened).toContain("Delete");
+	expect(opened).toContain("Make a copy");
+	expect(opened).toContain("Rename");
+	expect(await press(down, down)).toContain(name);
+	size.w = 100;
+	size.h = 36;
+	const frame = await press(enter);
+	expect(frame).toContain("Thinking");
+	const receipt = await press(down, enter, down, enter);
+	expect(receipt).toContain(name);
+	expect(receipt).toContain("My settings");
+});
+test("deletion warns about surviving v1 refusal", async () => {
+	const { press } = await setup(
+		"en",
+		JSON.stringify({
+			...active,
+			presets: { other: { ...original, name: "Other" }, p: original },
+		}),
+	);
+	expect(await press(...deletePreset)).toContain(
+		"v1: Launch blocked by preset",
+	);
+});
+test("deletion distinguishes repeated spaces at a wrap boundary", async () => {
+	const frames = [];
+	for (const name of ["Production release", "Production  release"]) {
+		const { press, size } = await setup(
+			"en",
+			JSON.stringify({
+				...active,
+				permanent: null,
+				presets: { p: { ...original, name } },
+			}),
+		);
+		size.w = 38;
+		size.h = 16;
+		frames.push(await press(...deletePreset));
+	}
+	expect(frames[0]).not.toEqual(frames[1]);
+});
+test("delete the last selected preset only after both confirmations; cancellation restores focus", async () => {
+	const { press, read, size } = await setup(
+		"en",
+		JSON.stringify(active),
+		{},
+		2,
+	);
+	size.w = 38;
+	size.h = 16;
+	expect(await press(...deletePreset)).toContain("Continue");
+	expect(await press(esc)).toContain("›   Delete");
+	expect(await press(enter, down, enter)).toContain("Atlas");
+	expect(read()).toEqual(active);
+	expect(await press(enter)).toContain("›   Delete");
+	await press(enter, down, enter, down, enter);
+	expect(read()).toEqual({ ...active, permanent: null, presets: {} });
+});
+test.each(["ru", "en"] as const)(
+	"%s deletion shows both scopes and actions together at minimum size",
+	async (lang) => {
+		const { press, size, read } = await setup(
+			lang,
+			JSON.stringify(active),
+			{},
+			2,
+		);
+		await press(...library, down, down, down, down, enter, enter);
+		size.w = 38;
+		size.h = 16;
+		const frame = await press(
+			home,
+			down,
+			down,
+			enter,
+			down,
+			down,
+			enter,
+			down,
+			enter,
+		);
+		expect(frame).toContain(lang === "ru" ? "постоянно" : "selected");
+		expect(frame).toContain(lang === "ru" ? "временно" : "temporarily");
+		expect(frame).toContain(lang === "ru" ? "Отмена" : "Cancel");
+		await press(esc);
+		expect(read()).toEqual(active);
+	},
+);
+test("inactive preset takes one warning, and a changed file invalidates confirmation", async () => {
+	const initial = { ...active, permanent: null };
+	const { press, file, read } = await setup(
+		"en",
+		JSON.stringify(initial),
+		{},
+		2,
+	);
+	const frame = await press(...deletePreset);
+	expect(frame).toContain("This preset may be in use in other sessions.");
+	expect(frame).not.toContain("Continue");
+	const changed = { ...initial, presets: { p: { ...original, name: "New" } } };
+	writeFileSync(file, JSON.stringify(changed));
+	expect(await press(down, enter)).toContain("changed");
+	expect(read()).toEqual(changed);
+	await press(down, down, enter, down, down, enter, down, enter);
+	expect(read().presets).toEqual({});
+});
 const startEmpty = [...library, enter, down, down, enter];
 const apply = [end, up, enter];
 const edit = [...library, down, enter];

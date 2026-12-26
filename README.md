@@ -294,8 +294,14 @@ filtered. Esc lets you discard the draft. After a write error, fix the cause
 and retry the same draft. If verification was interrupted, choose **Recheck**,
 then review the new summary before saving. Conflicting edits are not merged.
 
-Use **Edit** to change a saved preset. **More actions** offers **Rename** and
-**Make a copy**. Saving does not activate a preset. Deletion is not available.
+Use **Edit** to change a saved preset. **More actions** offers **Rename**,
+**Make a copy** and **Delete**. Saving does not activate a preset.
+
+You can delete even the last or active preset. Check the name and next launch.
+If selected permanently (even if paused or hidden) or temporarily here, confirm
+once more. **Cancel** or Esc at either step leaves everything intact.
+Other sessions may use the preset. On the next launch or retry they use the
+remaining selection or ordinary assignments. Running agents are unaffected.
 
 With protocol 2, select **Activate** for all your project sessions or **Activate
 for this session only**. Check the affected count and per-field sources (PgDn

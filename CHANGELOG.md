@@ -14,7 +14,9 @@
   supplied personal roles and groups when the file did not exist. Recheck
   interrupted verification without discarding the draft. The menu explains
   protocol 1 refusals for pre-existing permanent selections. Shared
-  files and protocol 1 stay on v1. Preset deletion is unavailable.
+  files and protocol 1 stay on v1.
+- Delete personal presets without deactivating them first. Confirm again for
+  permanent or local temporary selections. Other sessions refresh on next use.
 
 - When project discovery fails in a live session, preview and launch refusals
   no longer show a stale model or Thinking level from the request.

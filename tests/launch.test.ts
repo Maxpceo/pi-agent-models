@@ -3547,6 +3547,109 @@ test("single model permanent forecast and both launchers retain only the session
 		t.cleanup();
 	}
 }, 30000);
+test("deletion from another session refreshes preview, API and connected Bash on launch and retry", async () => {
+	const t = lab();
+	try {
+		const { createLiveSession } = await import("../src/application/index.js");
+		t.env.EXPECTED_PROJECT = digest(t.cwd);
+		const sub = join(t.cwd, "src");
+		mkdirSync(sub);
+		const location = await findProject({ cwd: sub });
+		if ("error" in location) throw Error();
+		const first = createLiveSession(),
+			second = createLiveSession();
+		const request = {
+			protocolVersion: 2 as const,
+			discovery: true as const,
+			user: "demo",
+			session: "sample",
+			assignments: {},
+		};
+		const named = { kind: "named" as const, id: "p" };
+		const preset = {
+			name: "Atlas",
+			groups: {},
+			roles: { architect: { thinking: "high" } },
+		};
+		mkdirSync(dirname(location.personalFile), { recursive: true });
+		writeFileSync(
+			location.personalFile,
+			JSON.stringify({
+				version: 2,
+				roles: {},
+				groups: {},
+				permanent: null,
+				presets: { p: preset },
+			}),
+		);
+		first.replace(location, 0, {}, { temporary: named, pause: false });
+		const reader = wire(fixtureFacts(sub, t.env), fixtureModels, first);
+		const writer = wire(fixtureFacts(t.cwd, t.env), fixtureModels, second);
+		const input = {
+			...request,
+			cwd: sub,
+			role: "architect",
+			catalog: { architect: "strong" },
+		};
+		expect(await reader.api.resolveLaunch(input)).toMatchObject({
+			activePreset: { id: "p" },
+			thinking: { value: "high" },
+		});
+		const view = await writer.menu({ ...request, cwd: t.cwd }, "en");
+		try {
+			const panel = view.component(vi.fn(), vi.fn(), () => 36);
+			const down = "\x1b[B",
+				enter = "\r";
+			for (const key of [
+				"\t",
+				down,
+				enter,
+				down,
+				down,
+				enter,
+				down,
+				down,
+				enter,
+				down,
+				enter,
+			]) {
+				await panel.handleInput(key);
+				panel.render(110);
+			}
+			expect(panel.render(110).join(" ")).toContain("Preset deleted");
+		} finally {
+			view.dispose();
+		}
+		for (const [app, cwd] of [
+			[reader, sub],
+			[writer, t.cwd],
+		] as const) {
+			for (let attempt = 0; attempt < 2; attempt++) {
+				const data = { ...input, cwd };
+				const overlay = await app.sessionOverlay(data);
+				if (overlay.kind === "denied") throw Error();
+				const expected = {
+					activePreset: null,
+					model: { value: alpha, source: "unset" },
+					thinking: { value: "low", source: "unset" },
+				};
+				expect(await app.api.preview(data)).toMatchObject({
+					current: expected,
+				});
+				const answer = await app.api.resolveLaunch(data);
+				expect(answer).toMatchObject({ ...expected, kind: "allowed" });
+				const result = t.connected(data, overlay.value);
+				expect(result.status, result.stderr).toBe(0);
+				expect(JSON.parse(result.reply ?? "")).toEqual(answer);
+				expect(result.observation.argv).toEqual(service);
+				expect(observed(result)).toEqual([alpha, "low"]);
+			}
+		}
+	} finally {
+		t.cleanup();
+	}
+}, 30000);
+
 test("v2 connected Bash and API agree on named, pause-only, retry and refusal across two live sessions", async () => {
 	const t = lab();
 	try {
