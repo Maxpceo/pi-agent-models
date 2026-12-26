@@ -1,4 +1,13 @@
 export default {
+	deletePreset: "Delete",
+	deleteQuestion: "Delete preset?",
+	deleteConfirm: "Confirm deletion of the preset “{name}”.",
+	deleteWarning: "This preset may be in use in other sessions.",
+	irreversible: "Deletion cannot be undone.",
+	deletePermanent: "This preset is selected across your project sessions.",
+	deleteHere: "This preset is active temporarily in this session.",
+	continueDelete: "Continue",
+	deleted: "Preset deleted",
 	resetEffect: "Clear assignments, preset and pause",
 	activate: "Activate",
 	activateHere: "Activate for this session only",

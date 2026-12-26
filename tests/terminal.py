@@ -1021,7 +1021,8 @@ def verify_presets():
             key(end, "› ▸")
             key(enter, "Atlas", "›   " + rename, copy)
             capture("actions")
-            key(end, "›   " + copy)
+            key(end, "›   Удалить" if ru else "›   Delete")
+            key(up, "›   " + copy)
             key(enter, copy, "Atlas", mine)
             key(enter, "Enter Готово" if ru else "Enter Done")
             key(b"Orion", "Orion▏")
@@ -1145,6 +1146,37 @@ def verify_presets():
             final["permanent"] = None
             close()
             assert json.loads(path.read_text()) == final
+            final["permanent"] = dict(kind="named", id=next(iter(final["presets"])))
+            path.write_text(json.dumps(final))
+            command("agent-models")
+            key(None, "Atlas")
+            key(b"\t", "› Агенты" if ru else "› Agents")
+            key(down, "› " + presets)
+            key(enter, create)
+            key(down, "› Изменить" if ru else "› Edit")
+            key(down, "› ▸ Другие" if ru else "› ▸ More")
+            key(enter, "›   " + rename)
+            key(down, "›   " + copy)
+            remove = "Удалить" if ru else "Delete"
+            proceed = "Продолжить" if ru else "Continue"
+            key(down, "›   " + remove)
+            key(enter, "Atlas", proceed, "› " + cancel)
+            capture("delete-warning")
+            key(down, "› " + proceed)
+            key(enter, "Atlas", "› " + cancel, "постоянно" if ru else "selected")
+            capture("delete-scopes")
+            key(esc, "›   " + remove)
+            assert json.loads(path.read_text()) == final
+            key(enter, proceed)
+            key(down, "› " + proceed)
+            key(enter, "› " + cancel)
+            key(down, "› " + remove)
+            key(enter, "Пресет удалён" if ru else "Preset deleted")
+            del final["presets"][final["permanent"]["id"]]
+            final["permanent"] = None
+            assert json.loads(path.read_text()) == final
+            key(esc, "›   architect")
+            close()
             protocol(1)
     assert starts() == before
     print(mode, "RU/EN personal preset PTY frames, five sizes, pause, reopen, no menu launches")

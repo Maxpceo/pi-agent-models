@@ -369,7 +369,20 @@ export type Activation = {
 	canSave: boolean;
 	save: () => Promise<SaveStatus | Denied>;
 };
+export type Deletion = Pick<
+	Activation,
+	"activePreset" | "proposedPreset" | "rows" | "impact" | "exceptions"
+> & {
+	kind: "deletion";
+	name: string;
+	permanent: boolean;
+	temporary: boolean;
+	final: boolean;
+	protocolBlocked: boolean;
+	confirm: () => Promise<Deletion | SaveStatus | Denied>;
+};
 export type PresetLibrary = {
+	remove: (id: string) => Promise<Deletion | Denied>;
 	permanent: Permanent;
 	temporary: Permanent;
 	pause: boolean;
@@ -797,6 +810,16 @@ function readOverlay(
 			return null;
 	}
 	return { layer, ...switches };
+}
+function deletedReference(
+	personal: PersonalDocument | null,
+	switches: Switches,
+) {
+	return (
+		personal?.version === 2 &&
+		switches.temporary?.kind === "named" &&
+		!Object.hasOwn(personal.presets, switches.temporary.id)
+	);
 }
 function packOverlay(
 	project: string,
@@ -1441,6 +1464,18 @@ export function createOperations(
 		}
 		if (switches.temporary?.kind === "named" && personal?.version !== 2)
 			return deny(personalError ?? "personalType");
+		let sessionRevision = temporary?.revision ?? 0;
+		// Only a valid library proves absence. Never mutate the owner for a transported overlay.
+		if (deletedReference(personal, switches)) {
+			switches = { temporary: null, pause: switches.pause };
+			if (
+				!transport &&
+				location &&
+				temporary &&
+				memory?.replace(location, sessionRevision, temporary.layer, switches)
+			)
+				sessionRevision++;
+		}
 		if (
 			data.protocolVersion === 1 &&
 			mode !== "list" &&
@@ -1463,7 +1498,7 @@ export function createOperations(
 				previous,
 				switches,
 				protocolVersion: data.protocolVersion,
-				sessionRevision: temporary?.revision ?? 0,
+				sessionRevision,
 				...(fileNotice ? { fileNotice } : {}),
 				verification:
 					"error" in found
@@ -2029,6 +2064,22 @@ export function createOperations(
 					};
 				if (!snapshot.location) return refuse("project");
 				const { presets, activePreset } = libraryState(snapshot);
+				function reviewSelection<T>(review: (fresh: Snapshot) => Promise<T>) {
+					return prepare(
+						input,
+						"list",
+						async (fresh) => {
+							if (fresh.personalError) return refuse(fresh.personalError);
+							if (
+								fresh.previous.personal !== snapshot.previous.personal ||
+								fresh.sessionRevision !== snapshot.sessionRevision
+							)
+								return refuse("changed");
+							return review(fresh);
+						},
+						owner,
+					);
+				}
 				return {
 					kind: "library",
 					destination,
@@ -2040,6 +2091,7 @@ export function createOperations(
 					),
 					temporary: structuredClone(snapshot.switches.temporary),
 					pause: snapshot.switches.pause,
+					remove: (id) => reviewSelection((fresh) => deletion(fresh, id)),
 					async singleOptions() {
 						return {
 							models: (await modelChoices()).map((id) => ({
@@ -2066,20 +2118,7 @@ export function createOperations(
 					},
 					plan(change) {
 						const seed = structuredClone(change);
-						return prepare(
-							input,
-							"list",
-							async (fresh) => {
-								if (fresh.personalError) return refuse(fresh.personalError);
-								if (
-									fresh.previous.personal !== snapshot.previous.personal ||
-									fresh.sessionRevision !== snapshot.sessionRevision
-								)
-									return refuse("changed");
-								return plan(fresh, seed);
-							},
-							owner,
-						);
+						return reviewSelection((fresh) => plan(fresh, seed));
 					},
 					presets: Object.entries(presets).map(([id, preset]) => ({
 						id,
@@ -2099,6 +2138,137 @@ export function createOperations(
 			},
 			owner,
 		);
+
+		async function selectionForecast(current: Snapshot, proposed: Snapshot) {
+			const { activePreset: proposedPreset } = libraryState(proposed);
+			const rows = await Promise.all(
+				Array.from(current.members, async ([role, group]) => {
+					const before = await describe(
+						current,
+						role,
+						current.assignments,
+						group,
+					);
+					const after = await describe(
+						proposed,
+						role,
+						proposed.assignments,
+						group,
+					);
+					const changes = (["model", "thinking"] as const).filter(
+						(key) => before[key].value !== after[key].value,
+					);
+					return { role, group, current: before, proposed: after, changes };
+				}),
+			);
+			const exceptions = (key: Field) =>
+				rows.filter(
+					(r) =>
+						r.proposed[key].scope === "session" &&
+						!r.proposed[key].preset &&
+						proposedPreset?.scope === "personal",
+				).length;
+			const impact = {
+				total: rows.length,
+				changed: rows.filter((r) => r.changes.length).length,
+				model: rows.filter((r) => r.changes.includes("model")).length,
+				thinking: rows.filter((r) => r.changes.includes("thinking")).length,
+			};
+			return {
+				exceptions: {
+					model: exceptions("model"),
+					thinking: exceptions("thinking"),
+				},
+				impact,
+				rows,
+				proposedPreset,
+				stamp: JSON.stringify([
+					rows,
+					[...current.conflicts],
+					proposedPreset,
+					current.previous.project,
+				]),
+			};
+		}
+		async function deletion(
+			snapshot: Snapshot,
+			id: string,
+		): Promise<Deletion | Denied> {
+			const { personal, sessionRevision, switches } = snapshot;
+			if (personal?.version !== 2 || !Object.hasOwn(personal.presets, id))
+				return refuse("changed");
+			const target = personal.presets[id];
+			if (!target) return refuse("changed");
+			const { name } = target;
+			const permanent =
+				personal.permanent?.kind === "named" && personal.permanent.id === id;
+			const temporary =
+				switches.temporary?.kind === "named" && switches.temporary.id === id;
+			const next = structuredClone(personal);
+			delete next.presets[id];
+			if (permanent) next.permanent = null;
+			const remaining = temporary
+				? { temporary: null, pause: switches.pause }
+				: switches;
+			const forecast = (current: Snapshot) =>
+				selectionForecast(current, {
+					...current,
+					personal: next,
+					switches: remaining,
+				});
+			const { stamp, ...reviewed } = await forecast(snapshot);
+			const protocolBlocked =
+				snapshot.protocolVersion === 1 &&
+				!!(reviewed.proposedPreset || remaining.pause);
+			const previous = snapshot.previous.personal;
+			const publish = fileRevision(store, owner, "personal", previous);
+			const valid = () =>
+				owner.active() &&
+				(memory?.read(owner.project)?.revision ?? 0) === sessionRevision;
+			function step(final: boolean): Deletion {
+				return {
+					kind: "deletion",
+					name,
+					permanent,
+					temporary,
+					final,
+					...structuredClone(reviewed),
+					protocolBlocked,
+					activePreset: libraryState(snapshot).activePreset,
+					async confirm() {
+						if (!final) return step(true);
+						const result = await publish((install) =>
+							prepare(
+								input,
+								"list",
+								async (fresh): Promise<SaveStatus | Deletion | Denied> => {
+									if (
+										!valid() ||
+										fresh.personalError ||
+										fresh.previous.personal !== previous
+									)
+										return "changed";
+									const checked = await forecast(fresh);
+									if (!valid()) return "changed";
+									if (checked.stamp !== stamp) return deletion(fresh, id);
+									return install(next, valid);
+								},
+								owner,
+							),
+						);
+						if (result === "saved" && temporary)
+							memory?.replace(
+								owner.project,
+								sessionRevision,
+								snapshot.assignments.session ?? {},
+								remaining,
+							);
+						return result;
+					},
+				};
+			}
+			return step(!permanent && !temporary);
+		}
 
 		async function plan(
 			initial: Snapshot,
@@ -2148,65 +2318,21 @@ export function createOperations(
 					personal: scope === "personal" ? next : personal,
 					assignments: { ...current.assignments, session: layer },
 				};
-				const { activePreset: proposedPreset } = libraryState(proposed);
-				const rows = await Promise.all(
-					Array.from(current.members, async ([role, group]) => {
-						const before = await describe(
-							current,
-							role,
-							current.assignments,
-							group,
-						);
-						const after = await describe(
-							proposed,
-							role,
-							proposed.assignments,
-							group,
-						);
-						const changes = (["model", "thinking"] as const).filter(
-							(key) => before[key].value !== after[key].value,
-						);
-						return { role, group, current: before, proposed: after, changes };
-					}),
-				);
-				const exceptions = (key: Field) =>
-					rows.filter(
-						(r) =>
-							r.proposed[key].scope === "session" &&
-							!r.proposed[key].preset &&
-							proposedPreset?.scope === "personal",
-					).length;
+				const result = await selectionForecast(current, proposed);
 				let issue: Issue | null =
 					scope === "personal" && !base ? diagnostic("personalType") : null;
 				if (chosen?.kind === "forceAllModel")
 					issue ??= restriction(current, chosen.model);
 				const canSave =
-					!issue && rows.every((r) => !r.changes.length || !r.proposed.reason);
-				const impact = {
-					total: rows.length,
-					changed: rows.filter((r) => r.changes.length).length,
-					model: rows.filter((r) => r.changes.includes("model")).length,
-					thinking: rows.filter((r) => r.changes.includes("thinking")).length,
-				};
+					!issue &&
+					result.rows.every((r) => !r.changes.length || !r.proposed.reason);
 				return {
 					issue,
 					next,
 					layer,
-					exceptions: {
-						model: exceptions("model"),
-						thinking: exceptions("thinking"),
-					},
 					switches,
 					canSave,
-					impact,
-					rows,
-					proposedPreset,
-					stamp: JSON.stringify([
-						rows,
-						[...current.conflicts],
-						proposedPreset,
-						current.previous.project,
-					]),
+					...result,
 				};
 			}
 			const reviewed = await forecast(initial);
@@ -2609,6 +2735,19 @@ export function createOperations(
 				deny,
 			} = target;
 			if (!live || live.signal.aborted || !location) return deny("project");
+			const current = live.read(location);
+			if (storage && current?.temporary?.kind === "named") {
+				const personal = readSettings(
+					await storage.read(location.personalFile).catch(() => null),
+					"personal",
+				);
+				if (live.signal.aborted) return deny("project");
+				if (typeof personal !== "string" && deletedReference(personal, current))
+					live.replace(location, current.revision, current.layer, {
+						temporary: null,
+						pause: current.pause,
+					});
+			}
 			const switches = live.read(location) ?? defaults;
 			if (protocolVersion === 1 && (switches.temporary || switches.pause))
 				return deny("presetProtocol");
