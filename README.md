@@ -303,12 +303,16 @@ once more. **Cancel** or Esc at either step leaves everything intact.
 Other sessions may use the preset. On the next launch or retry they use the
 remaining selection or ordinary assignments. Running agents are unaffected.
 
-With protocol 2, select **Activate** for all your project sessions or **Activate
-for this session only**. Check the affected count and per-field sources (PgDn
-for details). Enter confirms the visible summary; Esc cancels. Disable either
-selection separately. **Pause permanent presets in this session** keeps your
-session assignments. Resume uses the latest permanent selection. **Reset all
-settings for this session** clears temporary assignments, selection and pause.
+With protocol 2, the preset card lists the permanent and temporary choices
+in that order, before **Edit** and **More actions**. Choose **Activate** for
+all your project sessions or **Activate for this session only**. Check the
+affected count and per-field sources (PgDn for details). Enter confirms the
+visible summary; Esc cancels. Disable either selection separately.
+
+In the library, **Skip persistent presets this session** appears between
+**Create preset** and the first card. It keeps your session assignments.
+Resume uses the latest permanent selection. **Clear all session settings**
+clears temporary assignments, selection and pause.
 
 With protocol 2, open **Tab → One model for all**, choose a model, optional
 Thinking and scope (Tab), then review **After saving**. Counts and per-agent

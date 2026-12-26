@@ -28,6 +28,9 @@ const up = "\x1b[A",
 	enter = "\r",
 	esc = "\x1b";
 const library = ["\t", down, enter];
+const firstCardV2 = [down, down];
+const temporaryV2 = [...firstCardV2, down];
+const editV2 = [...temporaryV2, down];
 const clean: (() => void)[] = [];
 afterEach(() => {
 	while (clean.length) clean.pop()?.();
@@ -138,7 +141,161 @@ const active = {
 	permanent: { kind: "named", id: "p" },
 	presets: { p: original },
 };
+
+function cardRows(frame: string) {
+	return frame
+		.split("\n")
+		.map((line) => line.split("│"))
+		.filter((cells) => cells.length === 5)
+		.map((cells) => cells[2]?.trimEnd());
+}
+
+test.each(["ru", "en"] as const)(
+	"%s v2 library places pause between Create and the first card, leaving resume and reset last",
+	async (lang) => {
+		const { press, read } = await setup(lang, JSON.stringify(active), {}, 2);
+		const ru = lang === "ru";
+		const create = ru ? "＋ Создать пресет" : "＋ Create preset";
+		const pause = ru
+			? "Без постоянных пресетов в этой сессии"
+			: "Skip persistent presets this session";
+		const resume = ru
+			? "Снова использовать постоянные пресеты"
+			: "Resume permanent presets";
+		const reset = ru
+			? "Отменить все настройки этой сессии"
+			: "Clear all session settings";
+		const disable = ru
+			? "Отключить постоянный набор"
+			: "Disable permanent preset";
+		const first = await press(...library);
+		expect(first).toContain(`› ${create}`);
+		expect(first.indexOf(pause)).toBeGreaterThan(first.indexOf(create));
+		expect(first.indexOf(pause)).toBeLessThan(first.indexOf("╭─ Atlas"));
+		const focused = await press(down);
+		expect(focused).toMatch(new RegExp(`› ${pause} +│`));
+		const preview = await press(enter);
+		expect(preview).toContain(pause);
+		expect(preview).toContain(ru ? "› Подтвердить" : "› Confirm");
+		expect(await press(esc)).toEqual(focused);
+		expect(cardRows(await press(down))).toContain(`› ${disable}`);
+		expect(await press(up)).toEqual(focused);
+		await press(enter, enter);
+		expect(cardRows(await press(home, down))).toContain(`› ${disable}`);
+		expect(await press(end)).toContain(`› ${reset}`);
+		expect(await press(up)).toContain(`› ${resume}`);
+		expect(cardRows(await press(up))).toContain(
+			ru ? "› ▸ Другие действия" : "› ▸ More actions",
+		);
+		expect(read()).toEqual(active);
+	},
+);
+
+test.each(["ru", "en"] as const)(
+	"%s preset card follows visible command order and returns to the caller without saving",
+	async (lang) => {
+		const ru = lang === "ru";
+		const permanent = ru ? "Включить" : "Activate";
+		const temporary = ru
+			? "Включить только в этой сессии"
+			: "Activate for this session only";
+		const edit = ru ? "Изменить" : "Edit";
+		const more = ru ? "▸ Другие действия" : "▸ More actions";
+		const rename = ru ? "Переименовать" : "Rename";
+		const copy = ru ? "Создать копию" : "Make a copy";
+		const remove = ru ? "Удалить" : "Delete";
+		const initial = { ...active, permanent: null };
+		const { press, read } = await setup(lang, JSON.stringify(initial), {}, 2);
+		const first = await press(...library, ...firstCardV2);
+		expect(cardRows(first).slice(-4)).toEqual([
+			`› ${permanent}`,
+			`  ${temporary}`,
+			`  ${edit}`,
+			`  ${more}`,
+		]);
+		for (const [command, scope] of [
+			[permanent, ru ? "Мои настройки" : "My settings"],
+			[temporary, ru ? "Только эта сессия" : "This session only"],
+		] as const) {
+			const preview = await press(enter);
+			expect(preview).toContain(`${command} · Atlas`);
+			expect(preview).toContain(scope);
+			expect(preview).toContain(ru ? "› Подтвердить" : "› Confirm");
+			expect(cardRows(await press(esc))).toContain(`› ${command}`);
+			await press(down);
+		}
+		expect(cardRows(await press())).toContain(`› ${edit}`);
+		expect(await press(enter)).toContain(
+			ru ? "Изменить пресет · Atlas" : "Edit preset · Atlas",
+		);
+		expect(cardRows(await press(esc))).toContain(`› ${edit}`);
+		const collapsed = await press(down);
+		expect(cardRows(collapsed)).toContain(`› ${more}`);
+		expect(cardRows(await press(enter)).slice(-7)).toEqual([
+			`  ${permanent}`,
+			`  ${temporary}`,
+			`  ${edit}`,
+			ru ? "  ▾ Действия" : "  ▾ Actions",
+			`›   ${rename}`,
+			`    ${copy}`,
+			`    ${remove}`,
+		]);
+		expect(cardRows(await press(down))).toContain(`›   ${copy}`);
+		expect(cardRows(await press(down))).toContain(`›   ${remove}`);
+		expect(await press(esc)).toEqual(collapsed);
+		expect(await press(up, up, up)).toEqual(first);
+		expect(read()).toEqual(initial);
+	},
+);
+
+test.each(["ru", "en"] as const)(
+	"%s disabling a named permanent preset previews the change and Esc restores focus",
+	async (lang) => {
+		const { press, read } = await setup(lang, JSON.stringify(active), {}, 2);
+		const ru = lang === "ru";
+		const disable = ru
+			? "Отключить постоянный набор"
+			: "Disable permanent preset";
+		const focused = await press(...library, ...firstCardV2);
+		expect(cardRows(focused)).toContain(`› ${disable}`);
+		const preview = await press(enter);
+		expect(preview).toContain(disable);
+		expect(preview).toContain(ru ? "Мои настройки" : "My settings");
+		expect(preview).toContain(
+			ru ? "Обычные назначения" : "Ordinary assignments",
+		);
+		expect(preview).toContain(ru ? "› Подтвердить" : "› Confirm");
+		expect(read()).toEqual(active);
+		expect(await press(esc)).toEqual(focused);
+		expect(read()).toEqual(active);
+	},
+);
+
+test.each([
+	["Skip persistent presets this session", down],
+	["Clear all session settings", end],
+] as const)("session command: %s", async (label, key) => {
+	const { press, read } = await setup("en", JSON.stringify(active), {}, 2);
+	const focused = await press(...library, key);
+	expect(focused).toMatch(new RegExp(`› ${label} +│`));
+	const preview = await press(enter);
+	expect(preview).toContain(label);
+	expect(preview).toContain("› Confirm");
+	expect(await press(esc)).toEqual(focused);
+	expect(read()).toEqual(active);
+});
+
+test("v1 preset card offers only Edit and More actions", async () => {
+	const { press } = await setup("en", JSON.stringify(active));
+	const first = await press(...library, down);
+	expect(cardRows(first).slice(-2)).toEqual(["› Edit", "  ▸ More actions"]);
+	expect(first).not.toContain("Activate");
+	expect(await press(down)).toEqual(await press(end));
+});
+
 const deletePreset = [...library, down, down, enter, down, down, enter];
+const moreV2 = [...editV2, down, enter];
+const deleteV2 = [...moreV2, down, down, enter];
 test("deletion distinguishes literal delimiters from spaces in the same library", async () => {
 	const initial = {
 		...active,
@@ -156,8 +313,42 @@ test("deletion distinguishes literal delimiters from spaces in the same library"
 	expect(first).not.toEqual(second);
 	expect(read()).toEqual(initial);
 });
-test("deletion keeps the full expanded action block and personal receipt at minimum size", async () => {
-	const name = "Production code review team A";
+const team = "Production code review team A";
+const releaseTeam = `${team} for release candidates and nightly builds`;
+test.each([
+	{ name: releaseTeam, expanded: false },
+	{ name: team.repeat(4), expanded: true },
+])(
+	"v2 keeps the name and commands visible on the first choice at 38×16 (expanded: $expanded)",
+	async ({ name, expanded }) => {
+		const { press, size } = await setup(
+			"en",
+			JSON.stringify({ ...active, presets: { p: { ...original, name } } }),
+			{},
+			2,
+		);
+		size.w = 38;
+		size.h = 16;
+		const frame = expanded
+			? await press(...library, ...moreV2, up, up, up, up)
+			: await press(...library, ...firstCardV2);
+		const commands = [
+			"› Disable permanent preset",
+			"  Activate for this session only",
+			"  Edit",
+			...(expanded
+				? ["  ▾ Actions", "    Rename", "    Make a copy", "    Delete"]
+				: ["  ▸ More actions"]),
+		];
+		expect(cardRows(frame).slice(-commands.length), frame).toEqual(commands);
+		expect(compact(frame)).toContain(compact(name));
+		expect(frame).toContain("Agents 1");
+		expect(frame).toContain("Tab Sections");
+		expect(frame).toContain("PgUp/PgDn");
+	},
+);
+test("v2 keeps the expanded card visible after a language change at 38×16", async () => {
+	const name = team.repeat(4);
 	const { press, size } = await setup(
 		"en",
 		JSON.stringify({ ...active, presets: { p: { ...original, name } } }),
@@ -166,19 +357,56 @@ test("deletion keeps the full expanded action block and personal receipt at mini
 	);
 	size.w = 38;
 	size.h = 16;
-	const opened = await press(...library, down, down, enter);
-	expect(opened).toContain("Delete");
-	expect(opened).toContain("Make a copy");
-	expect(opened).toContain("Rename");
-	expect(await press(down, down)).toContain(name);
-	size.w = 100;
-	size.h = 36;
-	const frame = await press(enter);
-	expect(frame).toContain("Thinking");
-	const receipt = await press(down, enter, down, enter);
-	expect(receipt).toContain(name);
-	expect(receipt).toContain("My settings");
+	const notice = "Язык профиля сохранён: Русский";
+	expect(await press(...library, "\t", end, enter, end, enter)).toContain(
+		notice,
+	);
+	const frame = await press(...moreV2, up, up, up, up);
+	expect(cardRows(frame).slice(-7), frame).toEqual([
+		"› Отключить постоянный набор",
+		"  Включить только в этой сессии",
+		"  Изменить",
+		"  ▾ Действия",
+		"    Переименовать",
+		"    Создать копию",
+		"    Удалить",
+	]);
+	expect(compact(frame)).toContain(compact(name));
+	expect(await press(pgUp, pgUp)).toContain(notice);
+	expect(await press(enter)).toEqual(frame);
 });
+test.each([team, releaseTeam])(
+	"deletion keeps the full expanded action block and personal receipt at minimum size: %s",
+	async (name) => {
+		const { press, size } = await setup(
+			"en",
+			JSON.stringify({ ...active, presets: { p: { ...original, name } } }),
+			{},
+			2,
+		);
+		size.w = 38;
+		size.h = 16;
+		const opened = await press(...library, ...moreV2);
+		expect(compact(opened)).toContain(compact(name));
+		expect(cardRows(opened).slice(-4)).toEqual([
+			"  ▾ Actions",
+			"›   Rename",
+			"    Make a copy",
+			"    Delete",
+		]);
+		const focused = await press(down, down);
+		expect(focused).toContain(team);
+		expect(compact(focused)).toContain(compact(name));
+		expect(cardRows(focused)).toContain("›   Delete");
+		size.w = 100;
+		size.h = 36;
+		const frame = await press(enter);
+		expect(frame).toContain("Thinking");
+		const receipt = await press(down, enter, down, enter);
+		expect(receipt).toContain(name);
+		expect(receipt).toContain("My settings");
+	},
+);
 test("deletion warns about surviving v1 refusal", async () => {
 	const { press } = await setup(
 		"en",
@@ -217,7 +445,7 @@ test("delete the last selected preset only after both confirmations; cancellatio
 	);
 	size.w = 38;
 	size.h = 16;
-	expect(await press(...deletePreset)).toContain("Continue");
+	expect(await press(...library, ...deleteV2)).toContain("Continue");
 	expect(await press(esc)).toContain("›   Delete");
 	expect(await press(enter, down, enter)).toContain("Atlas");
 	expect(read()).toEqual(active);
@@ -234,20 +462,18 @@ test.each(["ru", "en"] as const)(
 			{},
 			2,
 		);
-		await press(...library, down, down, down, down, enter, enter);
+		await press(...library, ...temporaryV2, enter, enter);
+		expect(cardRows(await press(home, ...firstCardV2)).slice(-4, -2)).toEqual([
+			lang === "ru"
+				? "› Отключить постоянный набор"
+				: "› Disable permanent preset",
+			lang === "ru"
+				? "  Отключить временный набор"
+				: "  Disable temporary preset",
+		]);
 		size.w = 38;
 		size.h = 16;
-		const frame = await press(
-			home,
-			down,
-			down,
-			enter,
-			down,
-			down,
-			enter,
-			down,
-			enter,
-		);
+		const frame = await press(home, ...deleteV2, down, enter);
 		expect(frame).toContain(lang === "ru" ? "постоянно" : "selected");
 		expect(frame).toContain(lang === "ru" ? "временно" : "temporarily");
 		expect(frame).toContain(lang === "ru" ? "Отмена" : "Cancel");
@@ -263,14 +489,14 @@ test("inactive preset takes one warning, and a changed file invalidates confirma
 		{},
 		2,
 	);
-	const frame = await press(...deletePreset);
+	const frame = await press(...library, ...deleteV2);
 	expect(frame).toContain("This preset may be in use in other sessions.");
 	expect(frame).not.toContain("Continue");
 	const changed = { ...initial, presets: { p: { ...original, name: "New" } } };
 	writeFileSync(file, JSON.stringify(changed));
 	expect(await press(down, enter)).toContain("changed");
 	expect(read()).toEqual(changed);
-	await press(down, down, enter, down, down, enter, down, enter);
+	await press(...deleteV2, down, enter);
 	expect(read().presets).toEqual({});
 });
 const startEmpty = [...library, enter, down, down, enter];
@@ -290,7 +516,7 @@ test("single model stored permanent choice can be disabled independently while p
 		{},
 		2,
 	);
-	await press(...library, end, up, enter, enter);
+	await press(...library, down, enter, enter);
 	expect(await press(end, up, up)).toContain("› Disable permanent preset");
 	const review = await press(enter);
 	expect(review).toContain("demo/alpha");
@@ -510,7 +736,9 @@ test.each(["ru", "en"] as const)(
 			2,
 		);
 		const label = lang === "ru" ? "Включить" : "Activate";
-		expect(await press(...library, down, down, down)).toContain(label);
+		expect(cardRows(await press(...library, ...firstCardV2))).toContain(
+			`› ${label}`,
+		);
 		await panel.handleInput(enter);
 		await panel.handleInput(enter);
 		expect(frame()).toContain("Atlas");
@@ -539,7 +767,7 @@ test("temporary preset masks same-scope assignments and only disabling the prese
 		{},
 		2,
 	);
-	await press(...library, down, down, down, down, enter, enter, esc);
+	await press(...library, ...temporaryV2, enter, enter, esc);
 	const summary = await press(
 		enter,
 		"p",
@@ -577,9 +805,9 @@ test("temporary preset role exceptions remain visible when group Thinking change
 	const { press, size } = await setup("en", JSON.stringify(data), {}, 2);
 	size.w = 104;
 	size.h = 36;
-	await press(...library, down, down, down, down, enter, enter);
+	await press(...library, ...temporaryV2, enter, enter);
+	expect(await press(...editV2)).toContain("› Edit");
 	const summary = await press(
-		down,
 		enter,
 		enter,
 		down,
@@ -599,12 +827,12 @@ test("temporary selection is identified in edit and masked permanent activation 
 		{},
 		2,
 	);
-	const receipt = await press(...library, down, down, down, down, enter, enter);
+	const receipt = await press(...library, ...temporaryV2, enter, enter);
 	expect(receipt).toContain("This session only");
 	expect(read().permanent).toBeNull();
-	const edit = await press(down, enter);
+	const edit = await press(...editV2, enter);
 	expect(edit).toContain("Active in: This session only");
-	const summary = await press(esc, down, down, enter);
+	const summary = await press(esc, up, up, enter);
 	expect(summary).toContain("Disable temporary preset");
 	expect(await press(enter)).toContain("My settings");
 });
