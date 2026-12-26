@@ -206,7 +206,17 @@ function toggles(lib: PresetLibrary, id: string): ActivationChange[] {
 	});
 }
 function controls(lib: PresetLibrary): ActivationChange[] {
-	return [{ scope: lib.pause ? "resume" : "pause" }, { scope: "reset" }];
+	const result: ActivationChange[] = [];
+	if (
+		lib.permanent?.kind === "forceAllModel" &&
+		lib.activePreset?.scope !== "personal"
+	)
+		result.push({ scope: "personal", id: null });
+	return [
+		...result,
+		{ scope: lib.pause ? "resume" : "pause" },
+		{ scope: "reset" },
+	];
 }
 function actions(library: PresetLibrary, v2: boolean, expanded?: string) {
 	const list: LibraryAction[] = [{ kind: "create" }];
@@ -250,16 +260,119 @@ export function presetMenu(
 	request: ListInput,
 	translate: () => Text,
 	warning: (issue: Issue, full: boolean) => string[],
-	back: () => Promise<void>,
+	back: (message?: string[]) => Promise<void>,
+	mode?: "single" | NonNullable<PresetLibrary["activePreset"]>,
 ) {
 	const v2 = request.protocolVersion === 2;
+	type Single = Awaited<ReturnType<PresetLibrary["singleOptions"]>> & {
+		levels: string[];
+		scope: "personal" | "session";
+		model: string;
+		thinking: string;
+		cursor: number;
+		dirty: boolean;
+		pick?: {
+			field: "model" | "thinking" | "scope";
+			cursor: number;
+			query: string;
+		};
+	};
+	let single: Single | undefined;
+	function selection(d: Single) {
+		return {
+			scope: d.scope,
+			force: {
+				kind: "forceAllModel" as const,
+				model: d.model,
+				...(d.thinking ? { thinking: d.thinking } : {}),
+			},
+		};
+	}
+	function values(d: Single, field: "model" | "thinking" | "scope") {
+		if (field === "scope") return ["personal", "session"];
+		if (field === "thinking") return ["", ...d.levels];
+		return d.models.map((m) => m.id).filter(matches(d.pick?.query ?? ""));
+	}
+	function editSingle(
+		d: Single,
+		lib: PresetLibrary,
+		key: string,
+		visible: boolean,
+	) {
+		if (discard !== undefined) {
+			discard = move(key, discard, 2);
+			if (key === esc || (key === enter && !discard)) discard = undefined;
+			else if (key === enter && visible) return back();
+			return;
+		}
+		const p = d.pick;
+		if (p) {
+			if (key === esc) {
+				if (p.query) p.query = "";
+				else delete d.pick;
+				return;
+			}
+			if (p.field === "model" && key !== enter) {
+				const q = search(p.query, key);
+				if (q !== p.query) {
+					p.query = q;
+					p.cursor = 0;
+				}
+			}
+			const list = values(d, p.field);
+			p.cursor = move(key, p.cursor, list.length);
+			const value = list[p.cursor];
+			if (key === enter && value !== undefined) {
+				if (p.field === "model") {
+					if (d.models.find((m) => m.id === value)?.issue) return;
+					return d.levelsFor(value).then((levels) => {
+						d.levels = levels;
+						d.dirty ||= d.model !== value;
+						d.model = value;
+						delete d.pick;
+					});
+				}
+				if (p.field === "scope")
+					d.scope = value === "session" ? "session" : "personal";
+				else if (value !== d[p.field]) {
+					d[p.field] = value;
+					d.dirty = true;
+				}
+				delete d.pick;
+			}
+			return;
+		}
+		if (key === esc) {
+			if (!d.dirty) return back();
+			discard = 0;
+			return;
+		}
+		d.cursor = move(key, d.cursor, 4);
+		if (key !== enter && key !== "\t") return;
+		const field =
+			key === "\t"
+				? "scope"
+				: (["model", "thinking", "scope"] as const)[d.cursor];
+		if (field)
+			d.pick = {
+				field,
+				cursor: Math.max(0, values(d, field).indexOf(d[field])),
+				query: "",
+			};
+		else if (d.model) return switchPreset(lib, selection(d));
+	}
 	let activation: Activation | undefined;
 	async function switchPreset(lib: PresetLibrary, change: ActivationChange) {
 		const result = await lib.plan(change);
 		if (result.kind === "denied") {
+			if (single) {
+				notice = readError(result);
+				return;
+			}
 			failure = result;
 			return;
 		}
+		notice = [];
 		activation = result;
 	}
 	function outcome(t: Text, plan: Activation, lib: PresetLibrary) {
@@ -268,7 +381,22 @@ export function presetMenu(
 			"id" in change
 				? lib.presets.find((p) => p.id === change.id)?.name
 				: undefined;
-		const title = switchLabel(t, change) + (name ? " · " + safe(name) : "");
+		const title =
+			"force" in change
+				? t.activate +
+					" · " +
+					presetLabel(t, { ...change.force, scope: change.scope })
+				: mode && mode !== "single"
+					? t.turnOffAll
+					: switchLabel(t, change) +
+						(name
+							? " · " + safe(name)
+							: change.scope === "personal" &&
+									change.id === null &&
+									lib.permanent?.kind === "forceAllModel"
+								? " · " +
+									presetLabel(t, { ...lib.permanent, scope: "personal" })
+								: "");
 		const effective = proposedPreset
 			? presetLabel(t, proposedPreset) +
 				" · " +
@@ -289,8 +417,22 @@ export function presetMenu(
 	async function apply(plan: Activation) {
 		const previous = library;
 		const result = await plan.save();
+		const failureMessage = (t: Text) =>
+			typeof result === "string"
+				? [
+						result === "conflict"
+							? t.collision
+							: result === "unstablePersonal"
+								? t.unstable
+								: t[result],
+					]
+				: readError(result);
+		if (mode && result !== "saved") {
+			notice = failureMessage(translate());
+			return;
+		}
 		activation = undefined;
-		await load();
+		if (!mode) await load();
 		if (result === "saved" && previous) {
 			receipt = (t) => {
 				const { title, effective, advice } = outcome(t, plan, previous);
@@ -304,18 +446,10 @@ export function presetMenu(
 					...advice,
 				];
 			};
+			if (mode) return back(receipt(translate()));
 			return;
 		}
-		receipt = (t) =>
-			typeof result === "string"
-				? [
-						result === "conflict"
-							? t.collision
-							: result === "unstablePersonal"
-								? t.unstable
-								: t[result],
-					]
-				: readError(result);
+		receipt = failureMessage;
 	}
 	let library: PresetLibrary | undefined, failure: Issue | undefined;
 	let cursor = 0,
@@ -361,6 +495,28 @@ export function presetMenu(
 		failure = undefined;
 		library = fresh;
 		cursor = 0;
+		if (mode === "single") {
+			single = {
+				...(await fresh.singleOptions()),
+				levels: [],
+				scope: "personal",
+				model: "",
+				thinking: "",
+				cursor: 0,
+				dirty: false,
+			};
+		} else if (mode) {
+			const current = fresh.activePreset;
+			if (
+				current?.kind !== "forceAllModel" ||
+				mode.kind !== "forceAllModel" ||
+				current.scope !== mode.scope ||
+				current.model !== mode.model ||
+				current.thinking !== mode.thinking
+			)
+				return back([translate().changed]);
+			await switchPreset(fresh, { scope: mode.scope, id: null });
+		}
 	}
 	async function open(lib: PresetLibrary, operation: PresetStart) {
 		const card = await lib.open(operation);
@@ -619,8 +775,11 @@ export function presetMenu(
 		page = undefined;
 		if (away && key === enter) return;
 		if (activation) {
-			if (key === esc) activation = undefined;
-			else if (key === enter && visible && activation.canSave)
+			if (key === esc) {
+				notice = [];
+				activation = undefined;
+				if (mode && !single) return back();
+			} else if (key === enter && visible && activation.canSave)
 				return apply(activation);
 			return;
 		}
@@ -631,6 +790,7 @@ export function presetMenu(
 			if (key === esc) return back();
 			return;
 		}
+		if (single) return editSingle(single, lib, key, visible);
 		receipt = undefined;
 		if (base !== undefined) {
 			base = move(key, base, lib.presets.length + 1);
@@ -875,7 +1035,13 @@ export function presetMenu(
 			}
 			if (v2)
 				for (const c of controls(lib))
-					action(switchLabel(t, c), index++ === cursor);
+					action(
+						switchLabel(t, c) +
+							(c.scope === "personal" && lib.permanent?.kind === "forceAllModel"
+								? " · " + t.allModel
+								: ""),
+						index++ === cursor,
+					);
 		}
 		function startView(lib: PresetLibrary, choice: number) {
 			if (base !== undefined) {
@@ -1329,35 +1495,73 @@ export function presetMenu(
 		}
 		if (activation && library) {
 			const { change, rows, impact, proposedPreset, canSave } = activation;
-			title(t.presets, t.forecast);
+			const compact = !!mode && (w < 64 || h < 19);
+			title(mode ? t.allModel : t.presets, compact ? "" : t.forecast);
 			const summary = outcome(t, activation, library);
-			write(summary.title, "accent");
-			write(
-				change.scope === "personal"
-					? t.mine + " · " + t.scopeEffect
-					: t.temporary,
-				"sub",
-			);
-			write(t.savedLaunch + ": " + summary.effective);
-			for (const line of summary.advice) write(line, "warn");
-			write(
-				t.affected +
-					": " +
-					impact.changed +
-					"/" +
-					impact.total +
-					" · " +
-					t.model +
-					" " +
-					impact.model +
-					" · Thinking " +
-					impact.thinking,
-			);
-			const { exceptions } = activation;
-			if (exceptions.model || exceptions.thinking)
+			if (mode) for (const msg of notice) write(msg, "warn");
+			if (compact) {
 				write(
-					t.temporary +
+					("force" in change ? t.activate : t.turnOff) +
 						" · " +
+						(change.scope === "personal" ? t.mine : t.temporary),
+					"accent",
+				);
+				const pair = "force" in change ? change.force : activation.activePreset;
+				if (pair?.kind === "forceAllModel")
+					write(pair.model + " · " + (pair.thinking ?? t.piDefault));
+			} else write(summary.title, "accent");
+			if ("force" in change) {
+				const old =
+					change.scope === "session" ? library.temporary : library.permanent;
+				if (old)
+					write(
+						t.replaces +
+							": " +
+							(old.kind === "named"
+								? safe(
+										library.presets.find((p) => p.id === old.id)?.name ??
+											old.id,
+									)
+								: presetLabel(t, { ...old, scope: change.scope })),
+					);
+			} else if (mode && activation.activePreset && !compact)
+				write(presetLabel(t, activation.activePreset));
+			if (!compact)
+				write(
+					change.scope === "personal"
+						? t.mine + " · " + t.scopeEffect
+						: t.temporary,
+					"sub",
+				);
+			if (
+				!compact ||
+				!("force" in change) ||
+				change.scope !== proposedPreset?.scope
+			)
+				write(t.savedLaunch + ": " + summary.effective);
+			for (const line of summary.advice) write(line, "warn");
+			if (compact) {
+				write(t.affected + ": " + impact.changed + "/" + impact.total);
+				write(t.model + " " + impact.model + " · Thinking " + impact.thinking);
+			} else
+				write(
+					t.affected +
+						": " +
+						impact.changed +
+						"/" +
+						impact.total +
+						" · " +
+						t.model +
+						" " +
+						impact.model +
+						" · Thinking " +
+						impact.thinking,
+				);
+			const { exceptions } = activation;
+			if (mode || exceptions.model || exceptions.thinking)
+				write(
+					(mode ? t.exceptions : t.temporary) +
+						(compact ? ": " : " · ") +
 						t.model +
 						" " +
 						exceptions.model +
@@ -1365,6 +1569,8 @@ export function presetMenu(
 						exceptions.thinking,
 					"warn",
 				);
+			if (activation.issue)
+				for (const msg of warning(activation.issue, true)) write(msg, "warn");
 			const blocked = rows.find((r) => r.changes.length && r.proposed.reason);
 			if (blocked) {
 				write(
@@ -1420,6 +1626,46 @@ export function presetMenu(
 		} else if (!library) {
 			title(t.presets);
 			write(t.loadingPresets);
+		} else if (single) {
+			const d = single,
+				p = d.pick;
+			const scopeName = (v: string) =>
+				v === "personal" ? t.mine : t.temporary;
+			if (p) {
+				title(
+					p.field === "model"
+						? t.chooseModelTitle
+						: p.field === "scope"
+							? t.whereTitle
+							: "Thinking",
+				);
+				if (p.field === "model") query(p.query, t.searchModel);
+				const list = values(d, p.field);
+				if (!list.length) write(t.noResults);
+				list.forEach((value, i) => {
+					const label =
+						p.field === "scope" ? scopeName(value) : value || t.piDefault;
+					const issue =
+						p.field === "model" && d.models.find((m) => m.id === value)?.issue;
+					action(
+						(value === d[p.field] ? "✓ " : "") + label,
+						i === p.cursor,
+						!!issue,
+					);
+					if (issue) for (const msg of warning(issue, true)) write(msg, "warn");
+				});
+			} else {
+				title(t.allModel, t.draft);
+				for (const msg of notice) write(msg, "warn");
+				action(
+					t.model + ": " + (d.model || t.chooseModelTitle),
+					d.cursor === 0,
+				);
+				action("Thinking: " + (d.thinking || t.piDefault), d.cursor === 1);
+				action(t.whereTitle + ": " + scopeName(d.scope), d.cursor === 2);
+				if (d.scope === "personal") write(t.scopeEffect, "sub");
+				action(t.forecast, d.cursor === 3, !d.model);
+			}
 		} else if (start !== undefined) startView(library, start);
 		else libraryView(library);
 		const room = h - head.length - 2;
@@ -1461,7 +1707,7 @@ export function presetMenu(
 		input,
 		render,
 		get listing() {
-			return !activation && !draft && start === undefined;
+			return !mode && !activation && !draft && start === undefined;
 		},
 		reset() {
 			page = undefined;

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Choose one model for all agents in protocol 2. Preview the full catalog
+  before replacing a permanent or temporary preset or turning the mode off.
 - Activate personal presets across a project or for one session, pause and
   resume the permanent selection, or reset the session. Protocol 2 reports
   effective preset and field sources for preview and launch. Protocol 1

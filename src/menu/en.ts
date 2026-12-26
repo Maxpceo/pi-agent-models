@@ -67,6 +67,10 @@ export default {
 	activeHint:
 		"Saved changes apply to new launches that use this preset. Running agents stay unchanged.",
 	inactive: "Inactive",
+	turnOff: "Turn off",
+	turnOffAll: "Turn off single model",
+	replaces: "Replaces",
+	exceptions: "Exceptions",
 	allModel: "One model for all",
 	more: "▸ More actions",
 	actions: "▾ Actions",

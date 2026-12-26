@@ -145,6 +145,226 @@ const left = "\x1b[D",
 	right = "\x1b[C",
 	pgDown = "\x1b[6~",
 	pgUp = "\x1b[5~";
+test("single model stored permanent choice can be disabled independently while paused", async () => {
+	const { press, read } = await setup(
+		"en",
+		JSON.stringify({
+			...active,
+			permanent: { kind: "forceAllModel", model: "demo/alpha" },
+		}),
+		{},
+		2,
+	);
+	await press(...library, end, up, enter, enter);
+	expect(await press(end, up, up)).toContain("› Disable permanent preset");
+	const review = await press(enter);
+	expect(review).toContain("demo/alpha");
+	expect(review).toContain("Ordinary assignments");
+	await press(enter);
+	expect(read().permanent).toBeNull();
+	expect(await press(end, up)).toContain("› Resume");
+});
+const singleKeys = ["\t", down, down, enter];
+test("single model search and navigation accept batched Pi input before redraw", async () => {
+	const { press, panel, frame } = await setup(
+		"en",
+		JSON.stringify(active),
+		{},
+		2,
+	);
+	await press(...singleKeys, enter);
+	await Promise.all([..."plain"].map((key) => panel.handleInput(key)));
+	expect(frame()).toContain("› demo/plain");
+	expect(frame()).not.toContain("demo/alpha");
+	await press(enter);
+	await Promise.all([down, down].map((key) => panel.handleInput(key)));
+	expect(frame()).toContain("› Where to save");
+});
+test.each([38, 83])(
+	"single model policy warning stays above filtered agents and empty results at %i",
+	async (w) => {
+		const { press, size, cwd } = await setup(
+			"en",
+			JSON.stringify({
+				...active,
+				permanent: {
+					kind: "forceAllModel",
+					model: "demo/plain",
+					thinking: "off",
+				},
+			}),
+			{
+				catalog: { architect: "strong", review: "strong" },
+				assignments: {
+					session: { roles: { architect: { model: "demo/alpha" } } },
+				},
+			},
+			2,
+		);
+		size.w = w;
+		size.h = w === 38 ? 16 : 27;
+		writeFileSync(
+			join(cwd, ".pi/agent-models.rules.json"),
+			JSON.stringify({
+				version: 1,
+				deniedModels: ["demo/plain"],
+				deniedProviders: [],
+			}),
+		);
+		await press(...library, esc);
+		const filtered = await press("arch");
+		expect(filtered.split("⌕")[0]).toContain("Model denied: review");
+		expect(await press("zzz")).toContain("Model denied: review");
+	},
+);
+test("single model never selects forbidden models or unsupported levels", async () => {
+	const { press, cwd } = await setup("en", JSON.stringify(active), {}, 2);
+	writeFileSync(
+		join(cwd, ".pi/agent-models.rules.json"),
+		JSON.stringify({
+			version: 1,
+			deniedModels: ["demo/alpha"],
+			deniedProviders: [],
+		}),
+	);
+	const blocked = await press(...singleKeys, enter);
+	expect(blocked).toContain("Model denied");
+	expect(await press(enter)).toEqual(blocked);
+	const levels = await press(down, enter, down, enter);
+	expect(levels).toContain("off");
+	expect(levels).not.toContain("max");
+});
+test("single model retains the reviewed choice after failed writes and requires a new visible retry", async () => {
+	const { storage } = await import("../src/infrastructure/index.js");
+	const replace = vi
+		.spyOn(storage, "replace")
+		.mockResolvedValueOnce("backupFailed");
+	const { press, panel, frame, read } = await setup(
+		"en",
+		JSON.stringify(active),
+		{},
+		2,
+	);
+	await press(...singleKeys, enter, enter, end, enter);
+	await panel.handleInput(enter);
+	await panel.handleInput(enter);
+	expect(replace).toHaveBeenCalledOnce();
+	expect(frame()).toContain("Cannot preserve");
+	expect(frame()).toContain("› Confirm");
+	expect(read().permanent).toEqual(active.permanent);
+	expect(await press(enter)).toContain("Saved");
+	expect(read().permanent?.kind).toBe("forceAllModel");
+	replace.mockResolvedValueOnce("backupFailed");
+	expect(await press(home, enter, enter)).toContain("Cannot preserve");
+	expect(read().permanent?.kind).toBe("forceAllModel");
+	await press(enter);
+	expect(read().permanent).toBeNull();
+});
+test("single model uses one focus even with no matches; cancel returns to disable", async () => {
+	const { press } = await setup(
+		"en",
+		JSON.stringify({
+			...active,
+			permanent: {
+				kind: "forceAllModel",
+				model: "demo/alpha",
+				thinking: "high",
+			},
+		}),
+		{},
+		2,
+	);
+	const card = await press(enter);
+	expect(card).not.toContain("Personal · Role");
+	await press(esc);
+	const empty = await press("zzz", home);
+	expect(empty.match(/›/g)).toHaveLength(1);
+	expect(await press(enter, esc)).toContain("› Turn off");
+	expect(await press(enter)).toContain("› Confirm");
+});
+test("single model forecast keeps session exceptions outside folded and filtered results", async () => {
+	const { press, size, read } = await setup(
+		"en",
+		JSON.stringify(active),
+		{
+			catalog: { architect: "strong", review: "strong", solo: null },
+			assignments: {
+				session: {
+					roles: { review: { thinking: "off" }, solo: { model: "pi" } },
+				},
+			},
+		},
+		2,
+	);
+	size.w = 160;
+	size.h = 49;
+	const section = ["\t", down, down, enter, enter, "alpha", enter, end, enter];
+	const full = await press(...section);
+	expect(full).toContain("Exceptions · Model 1 · Thinking 1");
+	expect(full).toContain("review");
+	expect(full).toContain("solo");
+	await press(esc, esc, down, enter);
+	expect(await press("arch", left, ...section)).toEqual(full);
+	await press(enter);
+	expect(read().permanent?.kind).toBe("forceAllModel");
+});
+test("one model shows the replaced preset before confirmation and lets agents preview and cancel disabling", async () => {
+	const { press, read } = await setup("en", JSON.stringify(active), {}, 2);
+	expect(await press("\t", down, down, enter)).toContain("One model for all");
+	const forecast = await press(enter, enter, end, enter);
+	expect(forecast).toContain("Atlas");
+	expect(forecast).toContain("Pi default");
+	expect(read().permanent).toEqual(active.permanent);
+	expect(await press(enter)).toContain("Turn off single model");
+	expect(read().permanent).toEqual({
+		kind: "forceAllModel",
+		model: "demo/alpha",
+	});
+	expect(await press(home, enter)).toContain("Ordinary assignments");
+	expect(await press(esc)).toContain("Turn off single model");
+	expect(read().permanent?.kind).toBe("forceAllModel");
+	await press(home, enter, enter);
+	expect(read().permanent).toBeNull();
+});
+test.each(["ru", "en"] as const)(
+	"%s single model keeps the complete confirmation on the minimum panel",
+	async (lang) => {
+		const { size, press, read } = await setup(
+			lang,
+			JSON.stringify(active),
+			{},
+			2,
+		);
+		size.w = 38;
+		size.h = 16;
+		const confirm = lang === "ru" ? "› Подтвердить" : "› Confirm";
+		const summary = await press(
+			"\t",
+			down,
+			down,
+			enter,
+			enter,
+			enter,
+			end,
+			enter,
+		);
+		expect(summary).toContain(confirm);
+		expect(summary).toContain("Atlas");
+		const agents = await press(enter);
+		const header = agents.split("strong")[0] ?? "";
+		expect(header).toContain("demo/alpha");
+		expect(header).toContain(
+			lang === "ru" ? "По умолчанию в Pi" : "Pi default",
+		);
+		expect(header).toContain(
+			lang === "ru" ? "Одна модель для всех" : "One model for all",
+		);
+		expect(agents).toContain("Home");
+		expect(await press(home, enter)).toContain(confirm);
+		await press(enter);
+		expect(read().permanent).toBeNull();
+	},
+);
 test.each(["ru", "en"] as const)(
 	"%s v2 shows scope and requires a visible forecast before applying",
 	async (lang) => {

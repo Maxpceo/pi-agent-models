@@ -3305,6 +3305,248 @@ test("v2 menu selections survive close in linked projects but not shutdown or in
 	}
 }, 30000);
 
+test("single model menu replaces two temporary choices; repeated connected launches reveal only the current permanent preset", async () => {
+	const t = lab();
+	try {
+		const { createLiveSession } = await import("../src/application/index.js");
+		t.env.EXPECTED_PROJECT = digest(t.cwd);
+		const sub = join(t.cwd, "src");
+		mkdirSync(sub);
+		const location = await findProject({ cwd: sub });
+		if ("error" in location) throw Error();
+		mkdirSync(join(t.home, "profile/agent-models/projects"), {
+			recursive: true,
+		});
+		const base = { kind: "named", id: "p" };
+		let raw = JSON.stringify({
+			version: 2,
+			roles: {},
+			groups: {},
+			permanent: { kind: "named", id: "old" },
+			presets: {
+				old: {
+					name: "Previous",
+					groups: { strong: { model: beta, thinking: "low" } },
+					roles: {},
+				},
+				p: {
+					name: "Atlas",
+					groups: { strong: { model: alpha, thinking: "high" } },
+					roles: {},
+				},
+			},
+		});
+		writeFileSync(location.personalFile, raw);
+		const live = createLiveSession();
+		live.replace(
+			location,
+			0,
+			{},
+			{ temporary: { kind: "named", id: "old" }, pause: false },
+		);
+		const list = {
+			protocolVersion: 2 as const,
+			discovery: true as const,
+			user: "demo",
+			session: "sample",
+			catalog: { architect: "strong" },
+			assignments: {},
+		};
+		const down = "\x1b[B",
+			enter = "\r",
+			end = "\x1b[F";
+		async function apply(
+			app: ReturnType<typeof wire>,
+			cwd: string,
+			keys: string[],
+		) {
+			const view = await app.menu({ ...list, cwd }, "en");
+			try {
+				const panel = view.component(vi.fn(), vi.fn(), () => 36);
+				for (const key of keys) {
+					await panel.handleInput(key);
+					panel.render(104);
+				}
+				expect(panel.render(104).join(" ")).toContain("› Confirm");
+				if (keys[0] === "\x1b[H")
+					expect(panel.render(104).join(" ")).toContain("Atlas");
+				await panel.handleInput(enter);
+				expect(panel.render(104).join(" ")).toContain("Saved");
+			} finally {
+				view.dispose();
+			}
+		}
+		for (const [cwd, level] of [
+			[t.cwd, "off"],
+			[sub, null],
+			[t.cwd, "high"],
+		] as const) {
+			const permanent = level === "high";
+			if (permanent) {
+				raw = JSON.stringify({ ...JSON.parse(raw), permanent: base });
+				writeFileSync(location.personalFile, raw);
+			}
+			const app = wire(fixtureFacts(cwd, t.env), fixtureModels, live);
+			await apply(
+				app,
+				cwd,
+				permanent
+					? ["\x1b[H", enter]
+					: [
+							"\t",
+							down,
+							down,
+							enter,
+							enter,
+							down,
+							enter,
+							...(level ? [down, enter, down, enter] : []),
+							"\t",
+							down,
+							enter,
+							end,
+							enter,
+						],
+			);
+			const input = { ...list, cwd, role: "architect" };
+			const preview = await app.api.preview(input),
+				answer = await app.api.resolveLaunch(input);
+			const model = permanent ? alpha : beta;
+			const expected = {
+				activePreset: permanent
+					? { ...base, scope: "personal", name: "Atlas" }
+					: { kind: "forceAllModel", scope: "session" },
+				model: { value: model, source: permanent ? "group" : "forceAllModel" },
+				thinking: {
+					source: permanent ? "group" : level ? "forceAllModel" : "unset",
+					value: level ?? "low",
+				},
+			};
+			expect(preview).toMatchObject({ kind: "preview", current: expected });
+			expect(answer).toMatchObject({ kind: "allowed", ...expected });
+			const overlay = await app.sessionOverlay(input);
+			if (overlay.kind === "denied") throw Error(overlay.reason);
+			if (permanent) expect(overlay.value).toBeUndefined();
+			const result = t.connected(input, overlay.value);
+			expect(result.status, result.stderr).toBe(0);
+			expect(JSON.parse(result.reply ?? "")).toEqual(answer);
+			expect(result.observation.argv).toEqual([
+				...service,
+				"--model",
+				model,
+				...(level ? ["--thinking", level] : []),
+			]);
+			expect(observed(result)).toEqual([model, level ?? "low"]);
+			expect(readFileSync(location.personalFile, "utf8")).toBe(raw);
+		}
+		expect(t.read("requests")).toBe("");
+	} finally {
+		t.cleanup();
+	}
+}, 30000);
+test("single model permanent forecast and both launchers retain only the session Thinking exception, including failed disable", async () => {
+	const t = lab();
+	try {
+		const { createLiveSession } = await import("../src/application/index.js");
+		t.env.EXPECTED_PROJECT = digest(t.cwd);
+		const cwd = t.cwd;
+		const location = await findProject({ cwd });
+		if ("error" in location) throw Error();
+		const live = createLiveSession();
+		live.replace(location, 0, { roles: { architect: { thinking: "high" } } });
+		const app = wire(fixtureFacts(cwd, t.env), fixtureModels, live);
+		const list = {
+			protocolVersion: 2 as const,
+			cwd,
+			discovery: true as const,
+			user: "demo",
+			session: "sample",
+			catalog: { architect: "strong", "code-reviewer": "strong" },
+			assignments: {},
+		};
+		const view = await app.menu(list, "en");
+		try {
+			const panel = view.component(vi.fn(), vi.fn(), () => 49);
+			const press = async (...keys: string[]) => {
+				for (const key of keys) {
+					await panel.handleInput(key);
+					panel.render(160);
+				}
+				return panel.render(160).join("\n");
+			};
+			const enter = "\r",
+				down = "\x1b[B";
+			const forecast = await press(
+				"\t",
+				down,
+				down,
+				enter,
+				enter,
+				down,
+				enter,
+				"\x1b[F",
+				enter,
+			);
+			expect(forecast).toContain("Exceptions · Model 0 · Thinking 1");
+			expect(forecast).toMatch(
+				/architect[\s\S]*high · Role · This session only/,
+			);
+			expect(forecast).toMatch(
+				/code-reviewer[\s\S]*low · Pi default · One model for all/,
+			);
+			expect(await press(enter)).toContain("Saved");
+			const verify = async () => {
+				for (const role of Object.keys(list.catalog)) {
+					const input = { ...list, role };
+					const exception = role === "architect";
+					const fields = {
+						model: { value: beta, source: "forceAllModel", scope: "personal" },
+						thinking: exception
+							? { source: "role", scope: "session", value: "high" }
+							: { source: "unset", scope: null, value: "low" },
+					};
+					expect(await app.api.preview(input)).toMatchObject({
+						kind: "preview",
+						current: fields,
+					});
+					const answer = await app.api.resolveLaunch(input);
+					expect(answer).toMatchObject({ kind: "allowed", ...fields });
+					const overlay = await app.sessionOverlay(input);
+					if (overlay.kind === "denied") throw Error();
+					const result = t.connected(input, overlay.value);
+					expect(result.status, result.stderr).toBe(0);
+					expect(JSON.parse(result.reply ?? "")).toEqual(answer);
+					expect(result.observation.argv).toEqual([
+						...service,
+						"--model",
+						beta,
+						...(exception ? ["--thinking", "high"] : []),
+					]);
+					expect(observed(result)).toEqual([beta, exception ? "high" : "low"]);
+				}
+			};
+			await press("\x1b[H", enter, "\x1b");
+			await verify();
+			const replacement = vi
+				.spyOn(storage, "replace")
+				.mockResolvedValueOnce("backupFailed");
+			try {
+				expect(await press(enter, enter)).toContain("Cannot preserve");
+			} finally {
+				replacement.mockRestore();
+			}
+			await verify();
+			expect(await press(enter)).toContain("Saved");
+			expect(
+				await app.api.resolveLaunch({ ...list, role: "architect" }),
+			).toMatchObject({ activePreset: null });
+		} finally {
+			view.dispose();
+		}
+	} finally {
+		t.cleanup();
+	}
+}, 30000);
 test("v2 connected Bash and API agree on named, pause-only, retry and refusal across two live sessions", async () => {
 	const t = lab();
 	try {

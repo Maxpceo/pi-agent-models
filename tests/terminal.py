@@ -1121,6 +1121,28 @@ def verify_presets():
             capture("reset")
             key(enter, saved)
             key(esc, "Atlas")
+            single = "Одна модель для всех" if ru else "One model for all"
+            key(b"\t", "› Агенты" if ru else "› Agents")
+            key(down, "› " + presets)
+            key(down, "› " + single)
+            key(enter, "Thinking")
+            key(enter, "demo/alpha")
+            key(enter, "demo/alpha", "Thinking")
+            key(end, "› После сохранения" if ru else "› After saving")
+            key(enter, confirm, "demo/alpha", "Atlas")
+            capture("replace-with-single")
+            assert json.loads(path.read_text()) == final
+            key(enter, "Home", single, "demo/alpha", "По умолчанию в Pi" if ru else "Pi default")
+            final["permanent"] = dict(kind="forceAllModel", model="demo/alpha")
+            assert json.loads(path.read_text()) == final
+            key(first, "› Отключить" if ru else "› Turn off")
+            key(enter, confirm, "Обычные назначения" if ru else "Ordinary assignments")
+            capture("disable-single")
+            key(esc, "› Отключить" if ru else "› Turn off")
+            assert json.loads(path.read_text()) == final
+            key(enter, confirm)
+            key(enter, "architect")
+            final["permanent"] = None
             close()
             assert json.loads(path.read_text()) == final
             protocol(1)

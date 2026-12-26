@@ -345,8 +345,14 @@ function contextFor(snapshot: Snapshot) {
 type Issue = { reason: string; fix: string };
 export type ActivationChange =
 	| { scope: "personal" | "session"; id: string | null }
+	| {
+			scope: "personal" | "session";
+			force: Extract<Permanent, { kind: "forceAllModel" }>;
+			id?: never;
+	  }
 	| { scope: "pause" | "resume" | "reset" };
 export type Activation = {
+	issue: Issue | null;
 	exceptions: Record<Field, number>;
 	kind: "activation";
 	change: ActivationChange;
@@ -367,6 +373,10 @@ export type PresetLibrary = {
 	permanent: Permanent;
 	temporary: Permanent;
 	pause: boolean;
+	singleOptions: () => Promise<{
+		models: PresetEditor["models"];
+		levelsFor: (model: string) => Promise<string[]>;
+	}>;
 	plan: (change: ActivationChange) => Promise<Activation | Denied>;
 	kind: "library";
 	destination: string;
@@ -668,8 +678,16 @@ const blockedByShared = ({ model, thinking }: Record<Field, PresetSelection>) =>
 	!model.scope || !thinking.scope;
 const modelId = (id: string) =>
 	/^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+$/.test(id);
-const level = (v: string) =>
-	["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(v);
+const thinkingLevels = [
+	"off",
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+];
+const level = (v: string) => thinkingLevels.includes(v);
 function action(field: Pick<Selection, "value">): Action {
 	return field.value === null
 		? { action: "omit" }
@@ -963,6 +981,13 @@ const transient = [
 function diagnostic(issue: keyof typeof errors | FileNotice) {
 	const [reason, fix] = errors[typeof issue === "string" ? issue : issue.code];
 	return { reason, fix: typeof issue === "string" ? fix : fix + issue.address };
+}
+function personalBaseline(snapshot: Snapshot): PersonalDocument | null {
+	if (snapshot.personal) return snapshot.personal;
+	const supplied = snapshot.assignments.personal ?? {};
+	return validLayer(supplied)
+		? { version: 1, roles: supplied.roles ?? {}, groups: supplied.groups ?? {} }
+		: null;
 }
 function libraryState({
 	personal,
@@ -1983,6 +2008,16 @@ export function createOperations(
 			...select({}, null, null),
 			...diagnostic(issue),
 		});
+		const modelChoices = async () =>
+			(await choices()).filter((id) => text(id) && modelId(id));
+		function restriction(snapshot: Snapshot, model: string) {
+			const verification = snapshot.verification;
+			const issue =
+				"error" in verification
+					? verification.error
+					: modelRestriction(model, verification.rules);
+			return issue ? diagnostic(issue) : null;
+		}
 		return prepare(
 			input,
 			"list",
@@ -2005,6 +2040,30 @@ export function createOperations(
 					),
 					temporary: structuredClone(snapshot.switches.temporary),
 					pause: snapshot.switches.pause,
+					async singleOptions() {
+						return {
+							models: (await modelChoices()).map((id) => ({
+								id,
+								issue: restriction(snapshot, id),
+							})),
+							async levelsFor(model) {
+								const levels: string[] = [];
+								await describeEditor(
+									snapshot,
+									null,
+									presetSelection(
+										{},
+										{ kind: "forceAllModel", model },
+										null,
+										null,
+									),
+									true,
+									levels,
+								);
+								return thinkingLevels.filter((l) => levels.includes(l));
+							},
+						};
+					},
 					plan(change) {
 						const seed = structuredClone(change);
 						return prepare(
@@ -2048,11 +2107,12 @@ export function createOperations(
 			const { presets, activePreset } = libraryState(initial);
 			const { scope } = change;
 			const chosen =
-				"id" in change && change.id !== null
-					? { kind: "named" as const, id: change.id }
-					: null;
-			if (chosen && !Object.hasOwn(presets, chosen.id))
-				return refuse("changed");
+				"force" in change
+					? change.force
+					: "id" in change && change.id !== null
+						? { kind: "named" as const, id: change.id }
+						: null;
+			if (!validPermanent(chosen, presets)) return refuse("changed");
 			const previous = initial.previous.personal;
 			const confirm = fileRevision(store, owner, "personal", previous);
 			const revision = initial.sessionRevision;
@@ -2074,10 +2134,11 @@ export function createOperations(
 				const layer =
 					scope === "reset" ? {} : (current.assignments.session ?? {});
 				const personal = current.personal;
+				const base = personalBaseline(current);
 				const next: LibraryDocument = {
 					version: 2,
-					roles: personal?.roles ?? {},
-					groups: personal?.groups ?? {},
+					roles: base?.roles ?? {},
+					groups: base?.groups ?? {},
 					presets,
 					permanent: chosen,
 				};
@@ -2115,9 +2176,12 @@ export function createOperations(
 							!r.proposed[key].preset &&
 							proposedPreset?.scope === "personal",
 					).length;
-				const canSave = rows.every(
-					(r) => !r.changes.length || !r.proposed.reason,
-				);
+				let issue: Issue | null =
+					scope === "personal" && !base ? diagnostic("personalType") : null;
+				if (chosen?.kind === "forceAllModel")
+					issue ??= restriction(current, chosen.model);
+				const canSave =
+					!issue && rows.every((r) => !r.changes.length || !r.proposed.reason);
 				const impact = {
 					total: rows.length,
 					changed: rows.filter((r) => r.changes.length).length,
@@ -2125,6 +2189,7 @@ export function createOperations(
 					thinking: rows.filter((r) => r.changes.includes("thinking")).length,
 				};
 				return {
+					issue,
 					next,
 					layer,
 					exceptions: {
@@ -2149,6 +2214,7 @@ export function createOperations(
 			return {
 				kind: "activation",
 				...structuredClone({
+					issue: reviewed.issue,
 					change,
 					activePreset,
 					proposedPreset: reviewed.proposedPreset,
@@ -2239,7 +2305,7 @@ export function createOperations(
 			if (!presetShape(before)) return refuse("personalType");
 			let ids: string[];
 			try {
-				ids = (await choices()).filter((id) => text(id) && modelId(id));
+				ids = await modelChoices();
 			} catch {
 				return refuse("failed");
 			}
@@ -2273,39 +2339,25 @@ export function createOperations(
 					start.kind === "rename"
 						? { kind: "rename", id, name: draft.name }
 						: { kind: editing ? "edit" : "create", id, preset: draft };
-				const supplied = snapshot.assignments.personal ?? {};
-				// With no file, the supplied personal layer is the ordinary settings baseline.
-				const base = snapshot.personal ?? {
-					version: 1,
-					roles: supplied.roles ?? {},
-					groups: supplied.groups ?? {},
-				};
-				const next =
-					snapshot.personal || validLayer(supplied)
-						? changePreset(base, change)
-						: "type";
+				const base = personalBaseline(snapshot);
+				const next = base ? changePreset(base, change) : "type";
 				const nameIssue = next === "blank" || next === "taken" ? next : null;
 				const changed =
 					before.name !== draft.name || changedAssignments(before, draft);
 				const proposedPreset = editingActive
 					? { ...activePreset, name: draft.name }
 					: activePreset;
-				const restriction = (model: string) => {
-					const verification = snapshot.verification;
-					const issue =
-						"error" in verification
-							? verification.error
-							: modelRestriction(model, verification.rules);
-					return issue ? diagnostic(issue) : null;
-				};
-				const models = ids.map((id) => ({ id, issue: restriction(id) }));
+				const models = ids.map((id) => ({
+					id,
+					issue: restriction(snapshot, id),
+				}));
 				let assignmentIssue: Issue | null =
 					outdated?.issue ??
 					(next === "type" ? diagnostic("personalType") : null);
 				for (const kind of ["roles", "groups"] as const) {
 					for (const [key, { model }] of Object.entries(draft[kind])) {
 						if (model && model !== "pi" && model !== before[kind][key]?.model)
-							assignmentIssue ??= restriction(model);
+							assignmentIssue ??= restriction(snapshot, model);
 					}
 				}
 				const { groups, impact } = await presetForecast(
