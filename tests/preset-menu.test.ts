@@ -574,8 +574,13 @@ test.each([38, 83])(
 		);
 		await press(...library, esc);
 		const filtered = await press("arch");
-		expect(filtered.split("⌕")[0]).toContain("Model denied: review");
-		expect(await press("zzz")).toContain("Model denied: review");
+		expect(filtered.split("⌕")[0]).toContain("Cannot launch: 1 of 2.");
+		const full = w === 38 ? await press("\x1b[5~") : filtered;
+		expect(full).toContain("review · 🔒 Project blocks this");
+		expect(full).toContain("demo/plain");
+		const empty = await press("zzz");
+		expect(empty).toContain("Cannot launch: 1 of 2.");
+		expect(empty).toContain("review · 🔒 Project blocks this");
 	},
 );
 test("single model never selects forbidden models or unsupported levels", async () => {
@@ -589,7 +594,7 @@ test("single model never selects forbidden models or unsupported levels", async 
 		}),
 	);
 	const blocked = await press(...singleKeys, enter);
-	expect(blocked).toContain("Model denied");
+	expect(blocked).toContain("🔒 Project blocks this model");
 	expect(await press(enter)).toEqual(blocked);
 	const levels = await press(down, enter, down, enter);
 	expect(levels).toContain("off");
@@ -1428,7 +1433,7 @@ test("a forbidden model is visible but cannot replace the checked method; cancel
 	await press(...startEmpty, enter, "New", enter, end, enter, enter);
 	const locked = await press(end);
 	expect(locked).toContain("› demo/plain");
-	expect(locked).toContain("Model denied");
+	expect(locked).toContain("🔒 Project blocks this model");
 	expect(locked).not.toContain("Enter Select");
 	expect(await press(enter)).toBe(locked);
 	expect(await press(up, enter, esc)).toContain("› Stay and keep editing");
@@ -1468,4 +1473,234 @@ test("unsaved name, copy base, no matches, group folds and language restore thei
 	expect(await press(esc)).toContain("› From scratch");
 	expect(read()).toEqual(active);
 	expect(readFileSync(file, "utf8")).toBe(JSON.stringify(active));
+});
+
+test.each(["preset", "all"])(
+	"%s search shows every model denial before focus; keyboard selection cannot activate it",
+	async (kind) => {
+		const { press, size, cwd, file } = await setup("en", undefined, {}, 2);
+		writeFileSync(
+			join(cwd, ".pi/agent-models.rules.json"),
+			JSON.stringify({
+				version: 1,
+				deniedModels: [],
+				deniedProviders: ["demo"],
+			}),
+		);
+		size.h = 36;
+		size.w = 104;
+		await press(
+			...(kind === "all"
+				? singleKeys
+				: [...startEmpty, enter, "Atlas", enter, end, enter]),
+			enter,
+		);
+		const denied = await press("demo");
+		expect(denied.match(/🔒 Project blocks provider demo/g)).toHaveLength(2);
+		expect(denied).not.toContain("Enter");
+		expect(denied).toContain("Esc Clear");
+		for (const key of [home, end]) {
+			const focused = await press(key);
+			expect(await press(enter)).toEqual(focused);
+		}
+		await press(esc);
+		if (kind === "preset") {
+			for (const key of [home, down]) {
+				const focused = await press(key);
+				expect(focused).not.toContain("Enter");
+				expect(await press(enter)).toEqual(focused);
+			}
+		}
+		expect(existsSync(file)).toBe(false);
+	},
+);
+
+function denyModel(cwd: string, model: string) {
+	writeFileSync(
+		join(cwd, ".pi/agent-models.rules.json"),
+		JSON.stringify({ version: 1, deniedModels: [model], deniedProviders: [] }),
+	);
+}
+
+test.each(["before opening", "before applying"])(
+	"preset model restriction changed %s keeps the filtered picker and original draft",
+	async (when) => {
+		const { press, cwd, file } = await setup("en", undefined, {}, 2);
+		await press(
+			...startEmpty,
+			enter,
+			"Atlas",
+			enter,
+			end,
+			enter,
+			enter,
+			"plain",
+			enter,
+		);
+		if (when === "before opening") denyModel(cwd, "demo/alpha");
+		const picker = await press(enter);
+		if (when === "before opening")
+			expect(picker).toContain("🔒 Project blocks this model");
+		const filtered = await press("alpha");
+		if (when === "before applying") {
+			expect(filtered).toContain("Enter Select");
+			denyModel(cwd, "demo/alpha");
+		} else expect(filtered).toContain("🔒 Project blocks this model");
+		const locked = await press(enter);
+		expect(locked).toContain("› demo/alpha");
+		expect(locked).toContain("alpha▏");
+		expect(locked).toContain("🔒 Project blocks this model");
+		expect(locked).not.toContain("Enter Select");
+		expect(await press(enter)).toEqual(locked);
+		expect(await press(esc, esc)).toContain("demo/plain");
+		expect(existsSync(file)).toBe(false);
+	},
+);
+
+test("preset model restriction refresh covers a saved ID outside the catalog and a newly allowed replacement", async () => {
+	const data = {
+		...active,
+		permanent: null,
+		presets: {
+			p: { ...original, roles: { architect: { model: "demo/old" } } },
+		},
+	};
+	const { press, cwd } = await setup("en", JSON.stringify(data), {}, 2);
+	denyModel(cwd, "demo/alpha");
+	await press(...library, ...editV2, enter, end, enter);
+	denyModel(cwd, "demo/old");
+	const picker = await press(enter);
+	expect(picker).toContain("› Current choice unavailable");
+	expect(picker).toContain("demo/old");
+	expect(picker).toContain("🔒 Project blocks this model");
+	expect(await press(enter)).toEqual(picker);
+	expect(await press("alpha")).toContain("Enter Select");
+	expect(await press(enter)).toContain("demo/alpha");
+});
+
+test.each([true, false])(
+	"preset restricted inheritance uses the focused method (group blocked: %s)",
+	async (groupBlocked) => {
+		const data = {
+			...active,
+			permanent: null,
+			presets: {
+				p: {
+					name: "Atlas",
+					groups: { strong: { model: "demo/plain" } },
+					roles: { architect: { model: "demo/old" } },
+				},
+			},
+		};
+		const { press, read, cwd } = await setup("en", JSON.stringify(data), {}, 2);
+		denyModel(cwd, groupBlocked ? "demo/plain" : "demo/alpha");
+		const current = await press(
+			...library,
+			...editV2,
+			enter,
+			end,
+			enter,
+			enter,
+		);
+		expect(current).toContain("› Current choice unavailable");
+		const blocked = await press(down, ...(groupBlocked ? [down] : []));
+		expect(blocked).toContain(
+			groupBlocked ? "› Use group model" : "› Use Pi’s default model",
+		);
+		expect(blocked).toContain("🔒 Project blocks this model");
+		expect(blocked).not.toContain("Enter Select");
+		expect(await press(enter)).toEqual(blocked);
+		expect(blocked).toContain("demo/plain · Preset group · strong");
+		const allowed = await press(groupBlocked ? up : down);
+		expect(allowed).toContain(
+			groupBlocked ? "› Use Pi’s default model" : "› Use group model",
+		);
+		expect(allowed).toContain("Enter Select");
+		const draft = await press(enter);
+		expect(draft).toContain("Draft");
+		expect(draft).toContain(groupBlocked ? "demo/alpha" : "demo/plain");
+		expect(draft).toContain(
+			groupBlocked ? "Pi default · Agent in preset" : "Preset group · strong",
+		);
+		expect(read()).toEqual(data);
+	},
+);
+
+test("external target change on single-model confirmation keeps the draft and asks to reopen", async () => {
+	const { press, file } = await setup("en", JSON.stringify(active), {}, 2);
+	const summary = await press(
+		...singleKeys,
+		enter,
+		enter,
+		down,
+		enter,
+		down,
+		enter,
+		end,
+		enter,
+	);
+	expect(summary).toContain("› Confirm");
+	const external = JSON.stringify({ ...active, permanent: null });
+	writeFileSync(file, external);
+	const conflict = await press(enter);
+	expect(conflict).toContain("Conflicting edit. Reopen to review.");
+	expect(conflict).not.toContain("Retry");
+	expect(conflict).not.toContain("Enter");
+	expect(conflict).toContain("Model: demo/alpha");
+	expect(conflict).toContain("Thinking: off");
+	expect(conflict).toContain("Where to save: My settings");
+	expect(conflict).toContain("› After saving");
+	expect(await press(enter)).toEqual(conflict);
+	expect(await press(esc)).toContain("› Stay and keep editing");
+	expect(readFileSync(file, "utf8")).toBe(external);
+});
+
+test("a changed single-model forecast still allows confirmation after review", async () => {
+	const { press, defaults, read } = await setup(
+		"en",
+		JSON.stringify(active),
+		{},
+		2,
+	);
+	await press(...singleKeys, enter, enter, end, enter);
+	defaults.thinking = "off";
+	const revised = await press(enter);
+	expect(revised).toContain("Settings changed. Review the draft.");
+	expect(revised).toContain("off");
+	expect(revised).toContain("› Confirm");
+	expect(read()).toEqual(active);
+	expect(await press(enter)).toContain("Saved");
+	expect(read().permanent).toEqual({
+		kind: "forceAllModel",
+		model: "demo/alpha",
+	});
+});
+
+test("new policy on single-model confirmation keeps the same draft, but locks the newly denied choice", async () => {
+	const { press, read, cwd, defaults } = await setup(
+		"en",
+		JSON.stringify(active),
+		{},
+		2,
+	);
+	defaults.thinking = "off";
+	const summary = await press(...singleKeys, enter, down, enter, end, enter);
+	expect(summary).toContain("› Confirm");
+	writeFileSync(
+		join(cwd, ".pi/agent-models.rules.json"),
+		JSON.stringify({
+			version: 1,
+			deniedModels: ["demo/plain"],
+			deniedProviders: [],
+		}),
+	);
+	const stale = await press(enter);
+	expect(stale).toContain("🔒 Project blocks this model");
+	expect(stale).not.toContain("Enter Confirm");
+	const locked = await press(esc, home, enter);
+	expect(locked).toContain("› ✓ demo/plain");
+	expect(locked).toContain("🔒 Project blocks this model");
+	expect(await press(enter)).toEqual(locked);
+	expect(await press("plain", esc)).toEqual(locked);
+	expect(read()).toEqual(active);
 });

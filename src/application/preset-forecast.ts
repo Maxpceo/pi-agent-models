@@ -6,11 +6,16 @@ import {
 	type PresetSelection,
 	type PresetSource,
 	presetSelection,
+	type RestrictionNotice,
 } from "../domain/index.js";
 
 const keys = ["model", "thinking"] as const;
 type Fields = Record<Field, PresetSelection>;
-type Description = Fields & { reason?: string; fix?: string };
+type Description = Fields & {
+	restriction?: RestrictionNotice;
+	reason?: string;
+	fix?: string;
+};
 type Describe = (
 	role: string | null,
 	fields: Fields,

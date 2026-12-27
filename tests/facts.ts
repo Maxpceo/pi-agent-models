@@ -47,8 +47,13 @@ export function fixtureFacts(cwd: string, env: Fixture): Facts {
 			target.user !== "demo" ||
 			target.session !== (env.EXPECTED_SESSION ?? "sample") ||
 			(target.role !== null &&
-				target.role !== "architect" &&
-				target.role !== "code-reviewer")
+				![
+					"architect",
+					"code-reviewer",
+					"reviewer",
+					"auditor",
+					"writer",
+				].includes(target.role))
 		)
 			return null;
 		const trusted = env.CHILD_TRUST === "confirmed";
@@ -79,9 +84,14 @@ export function fixtureFacts(cwd: string, env: Fixture): Facts {
 					provider === "demo" &&
 					model.id === "extended" &&
 					JSON.stringify(model.thinkingLevelMap) === '{"max":"max"}';
+				const xhigh =
+					"thinkingLevelMap" in model &&
+					provider === "demo" &&
+					model.id === "advanced" &&
+					JSON.stringify(model.thinkingLevelMap) === '{"xhigh":"xhigh"}';
 				if (
 					typeof model.reasoning !== "boolean" ||
-					("thinkingLevelMap" in model && !max)
+					("thinkingLevelMap" in model && !max && !xhigh)
 				)
 					return null;
 				available.set(
@@ -94,6 +104,7 @@ export function fixtureFacts(cwd: string, env: Fixture): Facts {
 								"medium",
 								"high",
 								...(max ? ["max"] : []),
+								...(xhigh ? ["xhigh"] : []),
 							]
 						: ["off"],
 				);

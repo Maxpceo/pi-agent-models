@@ -63,13 +63,36 @@ export type Access = {
 	supported: string[];
 };
 
+export type RestrictionNotice =
+	| { kind: "providerDenied"; provider: string }
+	| { kind: "modelDenied"; model: string }
+	| { kind: "unverifiedModel" };
+
+export function hasRestrictions(rules: Rules) {
+	return (
+		!("error" in rules) &&
+		(rules.deniedProviders.length > 0 || rules.deniedModels.length > 0)
+	);
+}
+
+// Unknown evidence requires a separate explanation, not a confirmed match.
+export function restrictionNotice(
+	model: string | null,
+	rules: Rules,
+): RestrictionNotice | undefined {
+	if ("error" in rules) return;
+	if (!model)
+		return hasRestrictions(rules) ? { kind: "unverifiedModel" } : undefined;
+	const provider = model.slice(0, model.indexOf("/"));
+	if (rules.deniedProviders.includes(provider))
+		return { kind: "providerDenied", provider };
+	if (rules.deniedModels.includes(model)) return { kind: "modelDenied", model };
+}
+
 export function modelRestriction(model: string | null, rules: Rules) {
 	if ("error" in rules) return rules.error;
-	if (!model) return null;
-	const provider = model.slice(0, model.indexOf("/"));
-	if (rules.deniedProviders.includes(provider)) return "providerDenied";
-	if (rules.deniedModels.includes(model)) return "modelDenied";
-	return null;
+	const notice = restrictionNotice(model, rules);
+	return notice && notice.kind !== "unverifiedModel" ? notice.kind : null;
 }
 
 export function assess(

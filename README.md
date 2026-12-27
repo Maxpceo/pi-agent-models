@@ -138,6 +138,13 @@ outside the shared root and special files block launches. Repair the file or
 restore access, then retry. The core never writes rules or reuses a previous
 permission. No migration is required.
 
+The warning above the agent list counts all affected launches, even when you
+search or collapse a group. Use PgUp/PgDn for details. Open an agent to see
+what is blocked now and what would change after saving. Locked choices stay
+in search results but Enter cannot apply them, even under a stronger override.
+Replace just the model to keep inherited Thinking, or leave the assignment in
+place. Removing the rule externally lets the next attempt check it again.
+
 A preview keeps known values and sources. Open details for the reason and fix.
 **Pi default** means the field follows Pi even if the value is unknown.
 If a settings read error hides the source, the list shows **Unknown** for
@@ -153,7 +160,8 @@ synthetic availability and exact `enabledModels` entries. For example,
 `--model demo/beta`. An automatic selection without a saved model is distinct
 from replacing a missing saved model. RPC `get_state` is an independent check,
 not the source of permission. The harness recognizes only the synthetic
-`demo/extended` mapping for `max`. Other custom `thinkingLevelMap` data and
+`demo/extended` mapping for `max` and `demo/advanced` for `xhigh`. Other
+custom `thinkingLevelMap` data and
 inexact model lists are refused rather than guessed. After Pi exits successfully,
 the adapter simulates a failed first request for the observed model. It reports
 the failure once without retry or fallback. This is not a request inside Pi;

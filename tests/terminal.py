@@ -938,6 +938,76 @@ def external_change(ru):
 sizes = [(38, 16), (66, 20), (83, 27), (104, 36), (160, 49)]
 
 
+def verify_restrictions():
+    root = Path.cwd().resolve()
+    digest = hashlib.sha256(str(root).encode()).hexdigest()
+    personal = language_file.parent / 'projects' / (digest + '.json')
+    rules = root / '.pi/agent-models.rules.json'
+    policy = json.dumps(dict(version=1, deniedProviders=['other'], deniedModels=['demo/beta']))
+    rules.write_text(policy)
+    data = {k: v for k, v in request.items() if k != 'role'}
+    data.update(protocolVersion=2, catalog=dict.fromkeys(('architect','reviewer','auditor','writer'), 'strong'),
+                assignments=dict(project=dict(groups=dict(strong=dict(model='other/family/a',thinking='high')),
+                                               roles=dict(auditor=dict(model='demo/beta'),writer=dict(model='demo/alpha')))))
+    (home/'view.json').write_text(json.dumps(dict(request=data, edit=True,
+        models=['other/family/a','other/b','demo/beta','demo/alpha'])))
+    before = starts()
+    for language in ('ru', 'en'):
+        set_language(language)
+        ru = language == 'ru'
+        provider = 'Проект запрещает провайдера other' if ru else 'Project blocks provider other'
+        model = 'Проект запрещает эту модель' if ru else 'Project blocks this model'
+        count = 'Не запустятся: 3 из 4.' if ru else 'Cannot launch: 3 of 4.'
+        def capture(step):
+            lines = frame(terminal)[0]
+            assert len(lines) == rows and str(home) not in ''.join(lines)
+            if os.environ.get('LAB_FRAMES'):
+                print('Policy frame:', json.dumps(dict(mode=mode, language=language,
+                      width=cols, height=rows, step=step, lines=lines), ensure_ascii=False))
+        for w,h in sizes:
+            personal.unlink(missing_ok=True)
+            resize(w,h)
+            command('agent-models')
+            key(None, count,'›   architect',provider)
+            check_palette()
+            capture('list')
+            key(b'writer',count,'›   writer')
+            capture('filtered')
+            if w == 38:
+                key(b'\x1b[5~',count,'architect',provider)
+                capture('scroll')
+                key(enter,'›   writer')
+            else:
+                key(None, 'architect · 🔒', 'reviewer · 🔒','auditor · 🔒',model)
+            key(esc,'›   architect')
+            key(enter,provider,'› Модель' if ru else '› Model')
+            capture('card')
+            key(enter,'› Текущий выбор недоступен' if ru else '› Current choice unavailable')
+            capture('current')
+            key(b'other','› other/family/a',provider)
+            assert 'Enter' not in text()
+            capture('provider')
+            ignored_keys(enter, b'\x1bOM', then=(down,'› other/b',provider))
+            key(esc,'› Текущий выбор недоступен' if ru else '› Current choice unavailable')
+            key(b'demo','› demo/beta',model)
+            capture('model')
+            ignored_keys(enter,then=(esc,'› Текущий выбор недоступен' if ru else '› Current choice unavailable'))
+            key(b'alpha','› demo/alpha','Enter')
+            key(enter,'Черновик' if ru else 'Draft','demo/alpha')
+            capture('draft')
+            key(b's','› Сохранить изменения' if ru else '› Save changes')
+            key(enter, 'demo/alpha','high','Enter')
+            capture('confirm')
+            assert not personal.exists()
+            key(enter,'Не запустятся: 2 из 4.' if ru else 'Cannot launch: 2 of 4.', '›   architect')
+            capture('saved')
+            assert json.loads(personal.read_text())['roles'] == {'architect':{'model':'demo/alpha'}}
+            assert rules.read_text() == policy
+            close()
+    assert starts() == before
+    print(mode, 'RU/EN project restrictions PTY frames, five sizes, no menu launches')
+
+
 def verify_presets():
     root = Path.cwd().resolve()
     digest = hashlib.sha256(str(root).encode()).hexdigest()
@@ -2189,6 +2259,10 @@ try:
     )
     children.append(agent)
     unchanged()
+    if os.environ.get('LAB_RESTRICTIONS'):
+        verify_restrictions()
+        unchanged()
+        sys.exit(0)
     if os.environ.get('LAB_PRESETS'):
         verify_presets()
         unchanged()
