@@ -37,6 +37,21 @@ git config --local core.hooksPath .githooks
 
 ## Development checks
 
+Choose local checks based on the entire change, including all commits to push:
+
+- **Documentation or instructions only:** review the text and run only checks
+  relevant to the changed material, such as link, heading or example checks.
+  Do not run the full suite just for prose edits. For example, check links
+  after renaming a heading. If README commands change, build and test the
+  examples with `npm test -- tests/readme.test.ts` after `npm ci`.
+- **Code, configuration that affects behavior, or mixed changes:** run the
+  full suite before pushing. If the impact is unclear, use the full suite.
+
+The [secret checks](#local-secret-checks) apply in both cases. This local
+rule does not change required CI or release checks.
+
+### Full suite
+
 Use Node.js 24, npm, Git, Bash and Python 3 (with POSIX PTY support). From
 the repository root with Gitleaks 8.30.1 on PATH, run:
 
@@ -140,12 +155,13 @@ feat(api)!: change response format
 BREAKING CHANGE: read the new response fields before upgrading the launcher.
 ```
 
-Review the file list, run the checks above, `git diff --cached --check` and
-`.githooks/pre-commit` before committing. Do not include private plans, paths,
-credentials or session logs. Run the full suite before pushing. Describe the
-change, compatibility, checks, skipped steps and risks in the PR. Review the
-current revision and squash merge only after successful checks and approval;
-never force-push. Failed, missing or cancelled required checks are not success.
+Review the file list and select the [local checks](#development-checks) above.
+Before committing, run the relevant checks, `git diff --cached --check` and
+`.githooks/pre-commit`. Do not include private plans, paths, credentials or
+session logs. Describe the change, compatibility, checks, skipped steps and
+risks in the PR. Review the current revision and squash merge only after
+successful checks and approval; never force-push. Failed, missing or cancelled
+required checks are not success.
 CI reruns on the resulting `main` commit. Branch protection, CodeQL, dependency
 alerts and private reporting require separate verification on GitHub; local
 checks do not prove those controls are active. Release publication is separate.
