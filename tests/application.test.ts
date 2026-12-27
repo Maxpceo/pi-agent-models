@@ -282,6 +282,17 @@ test("list describes the entire snapshot with group defaults independent of role
 		],
 	});
 	expect(JSON.stringify(result)).not.toContain("actions");
+	expect(source.readRules).toHaveBeenCalledExactlyOnceWith(project.sharedRoot);
+	expect(result).toHaveProperty("rulesStatus", "loaded");
+	source.readRules.mockRejectedValueOnce(Error("private"));
+	const failed = await api.list({ ...discovery, catalog: {} });
+	expect(failed).toMatchObject({
+		kind: "list",
+		groups: [],
+		rulesStatus: { error: "unreadableRules" },
+	});
+	expect(JSON.stringify(failed)).not.toContain("private");
+	expect(source.readRules).toHaveBeenCalledTimes(2);
 });
 test("each attempt reloads the catalog, refuses conflicts before verification and preserves the actual cwd", async () => {
 	const source = ports();

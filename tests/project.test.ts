@@ -703,6 +703,8 @@ test("personal Pi cannot supply a custom role directory, even through a home ali
 
 const rulesFile = ".pi/agent-models.rules.json";
 const clear = { deniedProviders: [], deniedModels: [] };
+const absent = { ...clear, absent: true };
+const uncertain = { error: "unreadableRules", cause: "uncertain" };
 const blocked = {
 	deniedProviders: ["demo"],
 	deniedModels: ["other/family/beta"],
@@ -727,7 +729,7 @@ test.each(["root", "parent"])(
 				return original(path, ...args);
 			});
 		try {
-			expect(await readRules(root)).toEqual(unreadable);
+			expect(await readRules(root)).toEqual(uncertain);
 			expect(existsSync(join(home, "previous"))).toBe(true);
 		} finally {
 			swap.mockRestore();
@@ -752,7 +754,7 @@ test("readRules refuses a file created on the first ENOENT and reads it on retry
 			}
 		});
 	try {
-		expect(await readRules(root)).toEqual(unreadable);
+		expect(await readRules(root)).toEqual(uncertain);
 		expect(await readRules(root)).toEqual(blocked);
 	} finally {
 		check.mockRestore();
@@ -823,7 +825,9 @@ test.each([
 				return handle;
 			});
 		try {
-			expect(await readRules(root)).toEqual(unreadable);
+			expect(await readRules(root)).toEqual(
+				mode === "EACCES" ? { ...unreadable, cause: "access" } : unreadable,
+			);
 			expect(change).toHaveBeenCalledOnce();
 			if (mode === "rewrite in place")
 				expect(await readRules(root)).toEqual(blocked);
@@ -850,7 +854,7 @@ test("readRules uses only verified main, not the linked copy or current folder",
 			expect(await readRules(project.sharedRoot)).toEqual(rules);
 		}
 	};
-	await check(clear);
+	await check(absent);
 	expect(existsSync(join(root, ".pi"))).toBe(false);
 	dir(join(root, ".pi"));
 	dir(join(linked, ".pi"));
@@ -862,11 +866,21 @@ test("readRules uses only verified main, not the linked copy or current folder",
 	writeFileSync(join(linked, rulesFile), rulesJSON(blocked));
 	await check(clear);
 	rmSync(join(root, rulesFile));
-	await check(clear);
+	await check(absent);
 	expect(existsSync(join(root, rulesFile))).toBe(false);
 }, 10000);
+test("readRules reports only proven syntax locations and no excerpts", async () => {
+	dir(join(root, ".pi"));
+	const file = join(root, rulesFile);
+	for (const [text, line] of [
+		["{", 1],
+		['{\n"secret":1,\n}', 3],
+	] as const) {
+		writeFileSync(file, text);
+		expect(await readRules(root)).toEqual({ error: "invalidRules", line });
+	}
+});
 test.each([
-	"{",
 	"[]",
 	"null",
 	'{"version":1,"deniedModels":[]}',
@@ -911,7 +925,7 @@ test("readRules rejects missing roots, inaccessible directories and links outsid
 		.spyOn(fs, "lstat")
 		.mockRejectedValueOnce(Object.assign(Error("private"), { code: "EACCES" }));
 	try {
-		expect(await readRules(root)).toEqual(unreadable);
+		expect(await readRules(root)).toEqual({ ...unreadable, cause: "access" });
 	} finally {
 		stat.mockRestore();
 	}
@@ -1009,6 +1023,46 @@ test("viewing valid settings with the profile inside either checkout or Git meta
 		});
 		expect(existsSync(profile)).toBe(false);
 		expect(readFileSync(main, "utf8")).toBe(bytes);
+	}
+});
+
+test("recovery identifies both project files in the main worktree from a linked checkout", async () => {
+	const linked = repo();
+	dir(join(root, ".pi"));
+	writeFileSync(join(root, ".pi/agent-models.json"), "{");
+	writeFileSync(join(root, rulesFile), "{");
+	const { wire } = await import("../src/startup/wire.js");
+	const app = wire();
+	for (const cwd of [root, sub, linked, dir(join(linked, "sub"))]) {
+		for (const [language, label] of [
+			["en", "Main worktree"],
+			["ru", "Основная копия"],
+		] as const) {
+			const view = await app.menu(
+				{
+					protocolVersion: 2,
+					discovery: true,
+					cwd,
+					user: "demo",
+					session: "sample",
+					catalog: { architect: null },
+					assignments: {},
+				},
+				language,
+			);
+			try {
+				const frame = view
+					.component(vi.fn(), vi.fn(), () => 36)
+					.render(104)
+					.join("\n");
+				const prefix = cwd === root || cwd === sub ? "" : `${label} · `;
+				expect(frame).toContain(`${prefix}.pi/agent-models.json`);
+				expect(frame).toContain(`${prefix}.pi/agent-models.rules.json`);
+				expect(frame).not.toContain(home);
+			} finally {
+				view.dispose();
+			}
+		}
 	}
 });
 
@@ -2158,3 +2212,102 @@ test("browsing declared launch names is profile and project local and only refre
 		}
 	}
 }, 15000);
+
+test("rules replaced during a read or appearing during absence checks block both live sessions on launch and retry", async () => {
+	const { createLiveSession } = await import("../src/application/index.js");
+	const { wire } = await import("../src/startup/wire.js");
+	const fs = await import("node:fs/promises");
+	const file = join(root, rulesFile);
+	dir(join(root, ".pi/agents"));
+	const project = await findProject({ cwd: sub });
+	if ("error" in project) throw Error(project.error);
+	const pair = { model: "demo/alpha", thinking: "high" };
+	const layer = { roles: { architect: pair } };
+	const clients = [root, sub].map((cwd, index) => {
+		const live = createLiveSession();
+		if (index) live.replace(project, 0, layer);
+		const input = {
+			protocolVersion: 2 as const,
+			discovery: true as const,
+			cwd,
+			role: "architect",
+			session: "sample",
+			user: "demo",
+			catalog: { architect: null },
+			assignments: { personal: layer },
+		};
+		return {
+			live,
+			input,
+			app: wire(mockFacts(pair), undefined, live),
+			scope: index ? "session" : "personal",
+		};
+	});
+	const raw = rulesJSON(clear);
+	writeFileSync(file, raw);
+	for (const { app, input } of clients)
+		expect(await app.api.resolveLaunch(input)).toMatchObject({
+			kind: "allowed",
+		});
+	const { open, lstat } = fs;
+	const replace = vi
+		.spyOn(fs, "open")
+		.mockImplementation(async (path, flags, mode) => {
+			const handle = await open(path, flags, mode);
+			if (path === file) {
+				const read = handle.readFile.bind(handle);
+				vi.spyOn(handle, "readFile").mockImplementationOnce(async () => {
+					const bytes = await read();
+					writeFileSync(`${file}.new`, raw);
+					renameSync(`${file}.new`, file);
+					return bytes;
+				});
+			}
+			return handle;
+		});
+	const appear = vi
+		.spyOn(fs, "lstat")
+		.mockImplementation(async (path, ...args) => {
+			try {
+				return await lstat(path, ...args);
+			} catch (error) {
+				if (path === file) writeFileSync(file, raw);
+				throw error;
+			}
+		});
+	try {
+		for (const absence of [false, true])
+			for (const { app, input, scope } of clients) {
+				for (let attempt = 0; attempt < 2; attempt++) {
+					if (absence) rmSync(file);
+					const answer = await app.api.resolveLaunch(input);
+					expect(answer).toMatchObject({
+						kind: "denied",
+						reason: expect.stringContaining("Cannot read project rules"),
+						model: { value: pair.model, scope },
+						thinking: { value: pair.thinking, scope },
+					});
+					expect(answer).not.toHaveProperty("actions");
+					const snapshot = await app.sessionOverlay(input);
+					if (snapshot.kind === "denied") throw Error(snapshot.reason);
+					if (absence) rmSync(file);
+					const output: string[] = [];
+					expect(
+						await app.connectedCli(snapshot.value)(
+							["resolve-launch"],
+							(async function* () {
+								yield JSON.stringify(input);
+							})(),
+							(line) => output.push(line),
+							vi.fn(),
+						),
+					).toBe(1);
+					expect(output).toEqual([`${JSON.stringify(answer)}\n`]);
+				}
+			}
+	} finally {
+		replace.mockRestore();
+		appear.mockRestore();
+		for (const { live } of clients) live.shutdown();
+	}
+});

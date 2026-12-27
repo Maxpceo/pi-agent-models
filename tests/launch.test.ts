@@ -601,6 +601,8 @@ test.each([
 	["fullscreen", "personal presets"],
 	["regular", "project restrictions"],
 	["fullscreen", "project restrictions"],
+	["regular", "rules recovery"],
+	["fullscreen", "rules recovery"],
 ] as const)(
 	"%s Pi %s keyboard and visible frames in RU/EN at five sizes",
 	(mode, scenario) => {
@@ -636,7 +638,9 @@ test.each([
 						...t.env,
 						...(scenario === "personal presets"
 							? { LAB_PRESETS: "1" }
-							: { LAB_RESTRICTIONS: "1" }),
+							: scenario === "rules recovery"
+								? { LAB_RECOVERY: "1" }
+								: { LAB_RESTRICTIONS: "1" }),
 						LAB_FRAMES: process.env.LAB_FRAMES,
 					},
 					encoding: "utf8",
@@ -1186,8 +1190,59 @@ test("linked task discovery: reverse duplicate order, no verification or child u
 				);
 				expect(status()).toEqual(snapshot);
 			}
+			const taskRules = join(linked, ".pi/agent-models.rules.json");
+			const mainRules = join(t.cwd, ".pi/agent-models.rules.json");
+			rmSync(taskRules);
+			writeFileSync(
+				mainRules,
+				JSON.stringify({
+					version: 1,
+					deniedModels: [alpha],
+					deniedProviders: [],
+				}),
+			);
+			for (let attempt = 0; attempt < 2; attempt++)
+				await check(discovered, [alpha, "off"], "Model denied");
+			rmSync(mainRules);
+			const { role, ...input } = discovered;
+			const child = wire(fixtureFacts(workdir, t.env));
+			for (const state of ["absent", "loaded"]) {
+				if (state === "loaded")
+					writeFileSync(
+						mainRules,
+						JSON.stringify({
+							version: 1,
+							deniedModels: [],
+							deniedProviders: [],
+						}),
+					);
+				const menu = await child.menu(input, "en");
+				expect(menu.response).toMatchObject({
+					kind: "list",
+					rulesStatus: state,
+				});
+				menu.dispose();
+				expect(await child.api.resolveLaunch({ ...input, role })).toMatchObject(
+					{
+						kind: "allowed",
+						model: { value: alpha },
+						thinking: { value: "off" },
+					},
+				);
+				for (const [model, thinking, reason] of [
+					["demo/gone", "low", "unavailable"],
+					[alpha, "xhigh", "Incompatible Thinking"],
+				] as const)
+					await check(
+						{
+							...discovered,
+							assignments: assignment(t, { model, thinking }).assignments,
+						},
+						[model, thinking],
+						reason,
+					);
+			}
 		}
-		rmSync(join(linked, ".pi/agent-models.rules.json"));
 		// The explicit project ID is opaque. It must not bypass main-worktree rules.
 		t.env.EXPECTED_PROJECT = t.data.project;
 		const check = attempts(t, cwd);
@@ -4205,7 +4260,7 @@ test.each([
 				catalog: { architect: "strong" },
 				assignments: {},
 			};
-			const pair = { model: alpha, thinking: "off" };
+			const pair = { model: beta, thinking: "off" };
 			const layer =
 				source === "group"
 					? { groups: { strong: pair } }
@@ -4235,25 +4290,37 @@ test.each([
 			} else if (scope === "session") live.replace(location, 0, layer);
 			else if (scope) input.assignments[scope] = layer;
 			const fields = {
-				model: { value: alpha, source, scope, preset },
+				model: { value: scope ? beta : alpha, source, scope, preset },
 				thinking: { value: scope ? "off" : "low", source, scope, preset },
 			};
+			const path = join(t.cwd, ".pi/agent-models.rules.json");
+			// Alpha is Pi's default. A denial of that masked choice must not affect beta.
+			const denyDefault = () =>
+				writeFileSync(
+					path,
+					JSON.stringify({
+						version: 1,
+						deniedProviders: [],
+						deniedModels: [alpha],
+					}),
+				);
+			if (scope) denyDefault();
 			const view = await app.menu(input, "en");
 			expect(view.response).toMatchObject({
 				kind: "preview",
 				current: fields,
 				proposed: null,
 			});
+			expect(view.response).not.toHaveProperty("current.reason");
 			expect(view.response).toEqual(await app.api.preview(input));
 			view.dispose();
-			const path = join(t.cwd, ".pi/agent-models.rules.json");
 			for (const provider of [true, false]) {
 				writeFileSync(
 					path,
 					JSON.stringify({
 						version: 1,
 						deniedProviders: provider ? ["demo"] : [],
-						deniedModels: provider ? [] : [alpha],
+						deniedModels: provider ? [] : [fields.model.value],
 					}),
 				);
 				const before = counts(t),
@@ -4285,19 +4352,21 @@ test.each([
 				});
 				denied.dispose();
 			}
-			rmSync(path);
+			if (scope) denyDefault();
+			else rmSync(path);
 			const { answer, child } = await t.launch(app.api, input);
 			expect(answer).toMatchObject({ kind: "allowed", ...fields });
 			if (!child) throw Error("Missing child");
-			const flags = scope ? ["--model", alpha, "--thinking", "off"] : [];
-			expect(observed(child)).toEqual([alpha, fields.thinking.value]);
+			const flags = scope ? ["--model", beta, "--thinking", "off"] : [];
+			const expected = [fields.model.value, fields.thinking.value];
+			expect(observed(child)).toEqual(expected);
 			matchArgs(t.starts().at(-1), flags);
 			const snap = await app.sessionOverlay(input);
 			if (snap.kind === "denied") throw Error(snap.reason);
 			const allowed = t.connected(input, snap.value);
 			expect(JSON.parse(allowed.reply ?? "")).toEqual(answer);
 			expect(allowed.observation.argv).toEqual([...service, ...flags]);
-			expect(observed(allowed)).toEqual([alpha, fields.thinking.value]);
+			expect(observed(allowed)).toEqual(expected);
 			live.shutdown();
 		} finally {
 			t.cleanup();
@@ -4305,3 +4374,142 @@ test.each([
 	},
 	15000,
 );
+
+test("rules recovery in two live sessions: no personal or temporary exception after preview, on start or on retry", async () => {
+	const t = lab();
+	const { createLiveSession } = await import("../src/application/index.js");
+	const lives = [createLiveSession(), createLiveSession()];
+	try {
+		const sub = join(t.cwd, "src");
+		mkdirSync(sub);
+		const project = await findProject({ cwd: sub });
+		if ("error" in project) throw Error(project.error);
+		t.env.EXPECTED_PROJECT = digest(t.cwd);
+		mkdirSync(dirname(project.personalFile), { recursive: true });
+		const personal = JSON.stringify({
+			version: 1,
+			groups: {},
+			roles: { architect: { model: alpha, thinking: "high" } },
+		});
+		writeFileSync(project.personalFile, personal);
+		const clients = lives.map((live, index) => {
+			const cwd = index ? sub : t.cwd;
+			if (index)
+				live.replace(project, 0, {
+					roles: { architect: { model: beta, thinking: "off" } },
+				});
+			const scope = index ? "session" : "personal";
+			const input: DiscoveryInput = {
+				protocolVersion: 2,
+				discovery: true,
+				cwd,
+				role: "architect",
+				session: "sample",
+				user: "demo",
+				catalog: { architect: "strong" },
+				assignments: {},
+			};
+			const field = (value: string) => ({
+				value,
+				source: "role",
+				scope,
+				preset: null,
+			});
+			return {
+				app: wire(fixtureFacts(cwd, t.env), fixtureModels, live),
+				input,
+				fields: {
+					model: field(index ? beta : alpha),
+					thinking: field(index ? "off" : "high"),
+				},
+			};
+		});
+		const file = join(t.cwd, ".pi/agent-models.rules.json");
+		const rules = (deniedModels: string[]) =>
+			writeFileSync(
+				file,
+				JSON.stringify({ version: 1, deniedModels, deniedProviders: [] }),
+			);
+		rules([]);
+		for (const { app, input, fields } of clients) {
+			const menu = await app.menu(input, "en");
+			expect(menu.response).toEqual(await app.api.preview(input));
+			expect(menu.response).toMatchObject({ kind: "preview", current: fields });
+			menu.dispose();
+		}
+		const before = counts(t),
+			panels = t.read("panels");
+		for (const reason of [
+			"Invalid project rules",
+			"Cannot read project rules",
+		]) {
+			rmSync(file);
+			if (reason.startsWith("Invalid")) writeFileSync(file, "{");
+			else symlinkSync("unresolved", file);
+			for (const { app, input, fields } of clients) {
+				const preview = await app.api.preview(input);
+				expect(preview).toMatchObject({
+					kind: "preview",
+					current: { ...fields, reason: expect.stringContaining(reason) },
+				});
+				for (let attempt = 0; attempt < 2; attempt++) {
+					const { answer, child } = await t.launch(app.api, input);
+					expect(answer).toMatchObject({
+						kind: "denied",
+						packageVersion: pkg.version,
+						protocolVersion: 2,
+						role: "architect",
+						...fields,
+						reason: expect.stringContaining(reason),
+					});
+					expect(answer).not.toHaveProperty("actions");
+					expect(child).toBeNull();
+					const overlay = await app.sessionOverlay(input);
+					if (overlay.kind === "denied") throw Error(overlay.reason);
+					const cli = t.connected(input, overlay.value);
+					expect(cli.status).toBe(1);
+					expect(JSON.parse(cli.reply ?? "")).toEqual(answer);
+					expect(counts(t)).toEqual(before);
+					expect(t.read("panels")).toBe(panels);
+				}
+			}
+		}
+		rmSync(file);
+		rules([beta]);
+		for (const { app, input, fields } of clients) {
+			const allowed = fields.model.value === alpha;
+			const { answer, child } = await t.launch(app.api, input);
+			expect(answer).toMatchObject({
+				kind: allowed ? "allowed" : "denied",
+				...fields,
+			});
+			const snapshot = await app.sessionOverlay(input);
+			if (snapshot.kind === "denied") throw Error(snapshot.reason);
+			const cli = t.connected(input, snapshot.value);
+			expect(JSON.parse(cli.reply ?? "")).toEqual(answer);
+			if (allowed) {
+				if (!child) throw Error("Missing child");
+				expect(observed(child)).toEqual([alpha, "high"]);
+				expect(observed(cli)).toEqual([alpha, "high"]);
+				expect(cli.observation.argv).toEqual([
+					...service,
+					"--model",
+					alpha,
+					"--thinking",
+					"high",
+				]);
+			} else {
+				expect(child).toBeNull();
+				expect(cli.status).toBe(1);
+				expect(answer).toMatchObject({
+					reason: expect.stringContaining("Model denied"),
+				});
+			}
+		}
+		expect(readFileSync(project.personalFile, "utf8")).toBe(personal);
+		expect(counts(t)).toEqual({ ...before, starts: before.starts + 2 });
+	} finally {
+		for (const live of lives) live.shutdown();
+		t.cleanup();
+	}
+}, 30000);

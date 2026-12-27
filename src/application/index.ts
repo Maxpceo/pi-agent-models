@@ -131,8 +131,14 @@ export type Project = {
 	profile: string;
 };
 export type ProjectError = { error: "project" | "git" | "main" };
+type RuleFailure =
+	| { error: "invalidRules"; line?: number }
+	| { error: "unreadableRules"; cause?: "access" | "uncertain" };
+export type RuleRead =
+	| (Extract<Rules, { deniedProviders: string[] }> & { absent?: true })
+	| RuleFailure;
 export type DiscoveryPorts = {
-	readRules: (sharedRoot: string) => Promise<Rules>;
+	readRules: (sharedRoot: string) => Promise<RuleRead>;
 	findProject: (request: ProjectRequest) => Promise<Project | ProjectError>;
 	readCatalog: (
 		dir: string,
@@ -197,14 +203,20 @@ export function createLiveSession() {
 	};
 }
 export type LiveSession = ReturnType<typeof createLiveSession>;
-export type List = Version & {
-	activePreset?: ActivePreset;
-	kind: "list";
+type ListNotices = {
+	linkedWorktree?: true;
+	rulesStatus?: "loaded" | "absent" | RuleFailure;
+	personalNotice?: { code: PersonalError; address: string };
 	fileNotice?: FileNotice;
-	groups: Group[];
-	malformed: string[];
-	conflicts: string[];
 };
+export type List = Version &
+	ListNotices & {
+		activePreset?: ActivePreset;
+		kind: "list";
+		groups: Group[];
+		malformed: string[];
+		conflicts: string[];
+	};
 type OpenResult = Editor | (Denied & { affected?: string[] });
 type SaveResult = SaveStatus | Editor | Denied;
 type LayerError = "changed" | "invalidJson" | "unreadable" | "version" | "type";
@@ -468,7 +480,7 @@ type LanguageResult =
 export type LanguageState =
 	LanguageEditor | { mode: "auto"; auto: Language; save?: never };
 type MenuReader = {
-	list: (input: unknown) => Promise<List | Denied>;
+	list: (input: unknown) => Promise<List | (Denied & ListNotices)>;
 	selected: (input: unknown) => Promise<Selected>;
 };
 export type EditorSession = MenuReader & {
@@ -587,7 +599,7 @@ type Snapshot = ReturnType<typeof buildCatalog> & {
 	fileNotice?: FileNotice | undefined;
 	personalError: PersonalError | null;
 	context: Omit<Context, "role">;
-	verification: ProjectError | { profile: string; rules: Rules };
+	verification: ProjectError | { profile: string; rules: RuleRead };
 	malformed: string[];
 	assignments: Assignments;
 };
@@ -1080,6 +1092,31 @@ function presetEdit(
 		throw Error("Unknown preset subject");
 	return { ...draft, [kind]: editedMap(draft, before, kind, key, edit) };
 }
+function listNotices({
+	verification,
+	location,
+	personalError,
+	fileNotice,
+}: Pick<
+	Snapshot,
+	"verification" | "location" | "personalError" | "fileNotice"
+>): ListNotices {
+	const notices: ListNotices = {};
+	if (location?.git && location.sharedRoot !== location.taskRoot)
+		notices.linkedWorktree = true;
+	if (fileNotice) notices.fileNotice = fileNotice;
+	if (personalError && location)
+		notices.personalNotice = {
+			code: personalError,
+			address: location.personalFile,
+		};
+	if ("rules" in verification) {
+		const { rules } = verification;
+		notices.rulesStatus =
+			"error" in rules ? rules : rules.absent ? "absent" : "loaded";
+	}
+	return notices;
+}
 function sourceError(snapshot: Snapshot) {
 	const notice = snapshot.fileNotice;
 	return notice?.code === "copyFailed" ? undefined : notice;
@@ -1335,6 +1372,7 @@ export function createOperations(
 		const { role, catalog } = data;
 		let entries: CatalogEntry[] = [];
 		let malformed: string[] = [];
+		let catalogFailed = false;
 		if (!ports) return deny("project");
 		const found = await ports.findProject(projectRequest(data));
 		if (
@@ -1351,7 +1389,9 @@ export function createOperations(
 				try {
 					({ entries, malformed } = await ports.readCatalog(found.catalogDir));
 				} catch {
-					return deny("catalog");
+					if (mode !== "list") return deny("catalog");
+					// Keep the refusal, but finish the independent project checks for the menu.
+					catalogFailed = true;
 				}
 			}
 		} else project = data.project;
@@ -1375,6 +1415,7 @@ export function createOperations(
 			project,
 			membership,
 			malformed,
+			catalogFailed,
 			ports,
 		};
 	}
@@ -1471,8 +1512,34 @@ export function createOperations(
 				delete assignments.project;
 			}
 		}
-		if (switches.temporary?.kind === "named" && personal?.version !== 2)
-			return deny(personalError ?? "personalType");
+		const verification: Snapshot["verification"] =
+			"error" in found
+				? found
+				: {
+						profile: found.profile,
+						rules: await ports
+							.readRules(found.sharedRoot)
+							.catch(() => ({ error: "unreadableRules" as const })),
+					};
+		const presetError =
+			switches.temporary?.kind === "named" && personal?.version !== 2
+				? (personalError ?? "personalType")
+				: null;
+		const refusal = target.catalogFailed ? "catalog" : presetError;
+		if (refusal) {
+			const denied = deny(refusal);
+			return mode === "list"
+				? {
+						...denied,
+						...listNotices({
+							verification,
+							location,
+							personalError: presetError ?? personalError,
+							fileNotice,
+						}),
+					}
+				: denied;
+		}
 		let sessionRevision = temporary?.revision ?? 0;
 		// Only a valid library proves absence. Never mutate the owner for a transported overlay.
 		if (deletedReference(personal, switches)) {
@@ -1509,15 +1576,7 @@ export function createOperations(
 				protocolVersion: data.protocolVersion,
 				sessionRevision,
 				...(fileNotice ? { fileNotice } : {}),
-				verification:
-					"error" in found
-						? found
-						: {
-								profile: found.profile,
-								rules: await ports
-									.readRules(found.sharedRoot)
-									.catch(() => ({ error: "unreadableRules" as const })),
-							},
+				verification,
 				context: { cwd, user, session, project },
 				malformed,
 				assignments,
@@ -1547,15 +1606,33 @@ export function createOperations(
 			fix: errors[code][1] + suffix,
 		});
 		const { model, thinking } = fields;
-		if (snapshot.personalError && blockedByPersonal(fields))
-			return deny(snapshot.personalError);
 		const problemFile = sourceError(snapshot);
-		if (problemFile && blockedByShared(fields))
-			return { ...fields, ...diagnostic(problemFile) };
-		if (model.value !== null && !modelId(model.value))
+		const sourceIssue =
+			snapshot.personalError && blockedByPersonal(fields)
+				? snapshot.personalError
+				: problemFile && blockedByShared(fields)
+					? problemFile
+					: undefined;
+		if (!sourceIssue && model.value !== null && !modelId(model.value))
 			return deny("invalidModel");
-		if (thinking.value !== null && !level(thinking.value))
-			return deny("invalidThinking");
+		if (sourceIssue || (thinking.value !== null && !level(thinking.value))) {
+			// Missing or invalid Thinking must not unlock an independently known model.
+			if (
+				editor &&
+				model.value &&
+				modelId(model.value) &&
+				"rules" in snapshot.verification
+			)
+				restriction = restrictionNotice(
+					model.value,
+					snapshot.verification.rules,
+				);
+			return {
+				...fields,
+				...diagnostic(sourceIssue ?? "invalidThinking"),
+				...(restriction ? { restriction } : {}),
+			};
+		}
 		if ("error" in snapshot.verification)
 			return deny(snapshot.verification.error);
 		const { profile, rules } = snapshot.verification;
@@ -1681,7 +1758,7 @@ export function createOperations(
 					protocolVersion: snapshot.protocolVersion,
 					kind: "list",
 					...(activePreset ? { activePreset } : {}),
-					...(snapshot.fileNotice ? { fileNotice: snapshot.fileNotice } : {}),
+					...listNotices(snapshot),
 					groups,
 					malformed,
 					conflicts: [...conflicts],
@@ -1915,6 +1992,7 @@ export function createOperations(
 				snapshot: Snapshot,
 				draft: Layer,
 				selecting = false,
+				previous = snapshot.assignments,
 			): Promise<Editor> {
 				const base = snapshot.assignments[scope] ?? {};
 				const options = { ...snapshot.assignments, [scope]: draft };
@@ -1926,12 +2004,14 @@ export function createOperations(
 					menu &&
 					!("error" in snapshot.verification) &&
 					hasRestrictions(snapshot.verification.rules);
+				const selection = (data: Assignments, id: string | null) =>
+					presetSelection(data, permanent, id, group);
 				async function projection(id: string | null, supported?: string[]) {
 					const resolve = (assignments: Assignments, levels?: string[]) =>
 						describeEditor(
 							snapshot,
 							id,
-							presetSelection(assignments, permanent, id, group),
+							selection(assignments, id),
 							!!permanent,
 							levels,
 						);
@@ -1999,21 +2079,50 @@ export function createOperations(
 				if (restricted) {
 					for (const value of ["pi", undefined]) {
 						let method = proposed;
-						if (value !== assignment.model) {
+						let variant = options;
+						const selected = value === assignment.model;
+						if (!selected) {
 							const map = editedMap(draft, base, kind, name, {
 								field: "model",
 								...(value ? { value } : {}),
 							});
-							const variant = {
+							variant = {
 								...options,
 								[scope]: { ...draft, [kind]: map },
 							};
 							method = await describeEditor(
 								snapshot,
 								role,
-								presetSelection(variant, permanent, role, group),
+								selection(variant, role),
 								!!permanent,
 							);
+						}
+						// Removing a group can expose a role underneath. Compare model sources
+						// before resolving Pi so unchanged exceptions cannot veto the method.
+						if (!method.restriction && members.length) {
+							const before = selected ? previous : options;
+							const affected = await Promise.all(
+								members.map((member) => {
+									const prior = selection(before, member.role).model;
+									const fields = selection(variant, member.role);
+									const { model } = fields;
+									if (
+										prior.scope === model.scope &&
+										prior.source === model.source &&
+										prior.value === model.value
+									)
+										return undefined;
+									return selected
+										? member.proposed
+										: describeEditor(
+												snapshot,
+												member.role,
+												fields,
+												!!permanent,
+											);
+								}),
+							);
+							method = affected.find((row) => row?.restriction) ?? method;
 						}
 						if (method.restriction && method.reason && method.fix)
 							modelIssues.set(value, {
@@ -2090,6 +2199,7 @@ export function createOperations(
 							snapshot,
 							{ ...draft, [kind]: map },
 							field === "model",
+							options,
 						);
 					},
 					async save(options) {

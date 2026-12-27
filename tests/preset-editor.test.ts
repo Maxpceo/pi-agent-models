@@ -27,6 +27,7 @@ import {
 	readRules,
 	storage,
 } from "../src/infrastructure/index.js";
+import { bindMenu } from "../src/menu/index.js";
 import { mockFacts } from "./facts.js";
 
 const project = {
@@ -89,6 +90,8 @@ async function setup(
 		offline: false,
 		badModels: false,
 		sharedError: false,
+		ruleError: false,
+		rulesAbsent: false,
 		readFailure: null as "personal" | "project" | "catalog" | null,
 	};
 	const facts: Facts = async (actions, target) => {
@@ -138,10 +141,14 @@ async function setup(
 				state.readFailure === "project"
 					? { error: "project" }
 					: { ...project, profile: state.profile },
-			readRules: async () => ({
-				deniedModels: [...state.deniedModels],
-				deniedProviders: [],
-			}),
+			readRules: async () =>
+				state.ruleError
+					? { error: "unreadableRules", cause: "access" }
+					: {
+							...(state.rulesAbsent ? { absent: true as const } : {}),
+							deniedModels: [...state.deniedModels],
+							deniedProviders: [],
+						},
 			readCatalog: async () => {
 				if (state.readFailure === "catalog") throw Error();
 				return { entries: state.entries, malformed: [] };
@@ -465,6 +472,34 @@ test("the ten-agent forecast changes nine pairs and preserves the ungrouped Pi r
 });
 
 const v2 = { ...request, protocolVersion: 2 as const };
+test.each([true, false])(
+	"an unreadable temporary preset shows the first rules check (absent=%s)",
+	async (absent) => {
+		const { app, live, state, owner } = await setup(populated());
+		owner.close();
+		live.replace(
+			project,
+			0,
+			{},
+			{ temporary: { kind: "named", id: "p" }, pause: false },
+		);
+		state.readFailure = "personal";
+		state.rulesAbsent = absent;
+		const view = await bindMenu(app)(v2, "en");
+		try {
+			const panel = view.component(vi.fn(), vi.fn(), () => 36);
+			const frame = panel.render(104).join("\n");
+			expect(frame).toContain("Cannot read personal settings");
+			expect(frame).toContain("Enter Reload");
+			const missing = "No rules file. No project restrictions.";
+			const loaded = "Rules loaded.";
+			expect(frame).toContain(absent ? missing : loaded);
+			expect(frame).not.toContain(absent ? loaded : missing);
+		} finally {
+			view.dispose();
+		}
+	},
+);
 test("an unreadable temporary preset never falls back to complete ordinary assignments", async () => {
 	const { app, state, live } = await setup(populated());
 	live.replace(
@@ -475,6 +510,23 @@ test("an unreadable temporary preset never falls back to complete ordinary assig
 	);
 	const input = { ...v2, role: "review" };
 	state.readFailure = "personal";
+	state.ruleError = true;
+	expect(await app.list(v2)).toMatchObject({
+		kind: "denied",
+		personalNotice: {
+			code: "unreadablePersonal",
+			address: project.personalFile,
+		},
+		rulesStatus: { error: "unreadableRules", cause: "access" },
+	});
+	for (const result of [
+		await app.resolveLaunch(input),
+		await app.preview(input),
+	]) {
+		expect(result).not.toHaveProperty("rulesStatus");
+		expect(result).not.toHaveProperty("personalNotice");
+	}
+	state.ruleError = false;
 	expect(await app.resolveLaunch(input)).toMatchObject({
 		kind: "denied",
 		protocolVersion: 2,
