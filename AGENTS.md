@@ -56,10 +56,17 @@ Private plans are not part of the public checkout.
   Get approval for the first push and PR together, then separate approval
   to merge the reviewed revision. Renew it if the revision changes.
   Obtain separate permission to publish a release.
+- Maintainer override: when the maintainer explicitly requests
+  changes without a PR, warn once about the standard workflow.
+  If the maintainer insists, proceed without a PR, including
+  committing and pushing directly to main when requested.
+  Do not ask for repeated confirmation or refuse solely because
+  of the default PR policy. The exception applies only to the
+  requested changes. Keep all security scans and verification.
 
 ## Running and verifying
 
-- TODO: verify the local TypeScript check command once the build manifest exists.
+- See CONTRIBUTING.md for verified local check commands.
 - Start domain, storage, recovery, public API and bug-fix work with a test
   that fails for the expected reason. Run it after the fix and after refactoring.
 - Test modules independently through their interfaces and test their
