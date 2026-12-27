@@ -9,13 +9,15 @@ import {
 	differences,
 	effectivePreset,
 	type Field,
+	hasRestrictions,
 	type Layer,
-	modelRestriction,
 	type PresetChoice as Permanent,
 	type PresetSelection,
 	type PresetSource,
 	presetSelection,
+	type RestrictionNotice,
 	type Rules,
+	restrictionNotice,
 	type Selection,
 	select,
 } from "../domain/index.js";
@@ -25,6 +27,7 @@ import {
 	presetForecast,
 } from "./preset-forecast.js";
 
+export type { RestrictionNotice } from "../domain/index.js";
 export type { PresetGroup, PresetRow } from "./preset-forecast.js";
 export type Context = {
 	project: string;
@@ -135,10 +138,11 @@ export type DiscoveryPorts = {
 		dir: string,
 	) => Promise<{ entries: CatalogEntry[]; malformed: string[] }>;
 };
+type EditorDescription = Description & { restriction?: RestrictionNotice };
 export type Group = {
 	name: string | null;
-	header: Description | null;
-	roles: { role: string; current: Description; differences: Field[] }[];
+	header: EditorDescription | null;
+	roles: { role: string; current: EditorDescription; differences: Field[] }[];
 };
 type FileNotice = {
 	code: (typeof sharedErrors)[LayerError] | "copyFailed";
@@ -305,8 +309,10 @@ export type Editor = Projection & {
 	fileNotice?: FileNotice;
 	name: string;
 	group: string | null;
-	assignmentIssue?: Pick<Description, "reason" | "fix">;
+	assignmentIssue?: Issue;
+	modelIssues: ReadonlyMap<string | undefined, Issue>;
 	members: (Projection & {
+		resetRestriction?: RestrictionNotice;
 		role: string;
 		differences: Field[];
 		projectOverride?: {
@@ -342,7 +348,7 @@ function contextFor(snapshot: Snapshot) {
 				: activePreset,
 	};
 }
-type Issue = { reason: string; fix: string };
+type Issue = { reason: string; fix: string; restriction?: RestrictionNotice };
 export type ActivationChange =
 	| { scope: "personal" | "session"; id: string | null }
 	| {
@@ -352,6 +358,7 @@ export type ActivationChange =
 	  }
 	| { scope: "pause" | "resume" | "reset" };
 export type Activation = {
+	modelIssue: (id: string) => Issue | null;
 	issue: Issue | null;
 	exceptions: Record<Field, number>;
 	kind: "activation";
@@ -412,6 +419,7 @@ export type PresetEditor = {
 	groups: PresetGroup[];
 	impact: { total: number; changed: number; model: number; thinking: number };
 	models: { id: string; issue: Issue | null }[];
+	modelPicker?: { pi: PresetRow["contents"]; currentIssue: Issue | null };
 	changed: boolean;
 	canSave: boolean;
 	canRecheck: boolean;
@@ -603,6 +611,7 @@ export const errors = {
 		"Cannot update the local project copy",
 		"Check profile access. Source: ",
 	],
+	selectionConflict: ["Conflicting edit", "Reopen to review."],
 	changed: [
 		"Personal settings changed during read",
 		"Retry with a stable personal file.",
@@ -1528,10 +1537,12 @@ export function createOperations(
 		snapshot: Snapshot,
 		role: string | null,
 		fields: Record<Field, S>,
-		levels?: string[],
+		editor?: { levels: string[] | undefined },
 	) {
+		let restriction: RestrictionNotice | undefined;
 		const deny = (code: keyof typeof errors, known = fields, suffix = "") => ({
 			...known,
+			...(restriction ? { restriction } : {}),
 			reason: errors[code][0],
 			fix: errors[code][1] + suffix,
 		});
@@ -1565,7 +1576,8 @@ export function createOperations(
 			model: { ...model, value: proof?.model ?? model.value },
 			thinking: { ...thinking, value: proof?.thinking ?? thinking.value },
 		};
-		if (proof) levels?.push(...proof.supported);
+		if (proof) editor?.levels?.push(...proof.supported);
+		if (editor) restriction = restrictionNotice(known.model.value, rules);
 		const issue = assess(known.model.value, known.thinking.value, proof, rules);
 		if (issue === "incompatible")
 			return deny(issue, known, proof?.supported.join(", "));
@@ -1578,6 +1590,16 @@ export function createOperations(
 			actions,
 		};
 	}
+	function restriction(snapshot: Snapshot, model: string): Issue | null {
+		const { verification } = snapshot;
+		if ("error" in verification) return diagnostic(verification.error);
+		if ("error" in verification.rules)
+			return diagnostic(verification.rules.error);
+		const restriction = restrictionNotice(model, verification.rules);
+		return restriction && restriction.kind !== "unverifiedModel"
+			? { ...diagnostic(restriction.kind), restriction }
+			: null;
+	}
 	async function describeEditor(
 		snapshot: Snapshot,
 		role: string | null,
@@ -1589,7 +1611,7 @@ export function createOperations(
 			isolated ? { ...snapshot, fileNotice: undefined } : snapshot,
 			role,
 			fields,
-			levels,
+			{ levels },
 		);
 		return "reason" in result
 			? result
@@ -1600,7 +1622,7 @@ export function createOperations(
 		role: string | null,
 		options: Assignments,
 		group: string | null,
-	): Promise<Description> {
+	): Promise<EditorDescription> {
 		const { source } = libraryState(snapshot);
 		const description = await describeEditor(
 			snapshot,
@@ -1668,6 +1690,12 @@ export function createOperations(
 			owner,
 		);
 	}
+	async function publicDescription(
+		...args: Parameters<typeof describe>
+	): Promise<Description> {
+		const { restriction: _, ...description } = await describe(...args);
+		return description;
+	}
 	async function selected(
 		raw: unknown,
 		owner?: Ownership,
@@ -1695,14 +1723,14 @@ export function createOperations(
 						protocolVersion: input.protocolVersion,
 						kind: "preview",
 						role,
-						current: await describe(
+						current: await publicDescription(
 							snapshot,
 							role,
 							snapshot.assignments,
 							group,
 						),
 						proposed: input.draft
-							? await describe(
+							? await publicDescription(
 									{ ...snapshot, personalError: null, fileNotice: undefined },
 									role,
 									input.draft,
@@ -1894,6 +1922,10 @@ export function createOperations(
 				const { activePreset, source } = libraryState(snapshot);
 				const permanent =
 					scope === "session" || snapshot.protocolVersion === 2 ? source : null;
+				const restricted =
+					menu &&
+					!("error" in snapshot.verification) &&
+					hasRestrictions(snapshot.verification.rules);
 				async function projection(id: string | null, supported?: string[]) {
 					const resolve = (assignments: Assignments, levels?: string[]) =>
 						describeEditor(
@@ -1904,7 +1936,16 @@ export function createOperations(
 							levels,
 						);
 					const current = await resolve(snapshot.assignments);
-					const proposed = await resolve(options, supported);
+					let proposed = await resolve(options, supported);
+					let resetRestriction: RestrictionNotice | undefined;
+					if (restricted && role === null && id !== null && draft.roles?.[id]) {
+						// Only this member is projected, so other roles cannot affect its fallback.
+						const reset = await resolve({
+							...options,
+							[scope]: { ...draft, roles: {} },
+						});
+						resetRestriction = reset.restriction;
+					}
 					// With a permanent preset only changed role pairs can introduce an incompatibility.
 					if (
 						permanent &&
@@ -1913,12 +1954,13 @@ export function createOperations(
 							(current.model.value === proposed.model.value &&
 								current.thinking.value === proposed.thinking.value))
 					) {
-						return {
-							current,
-							proposed: { model: proposed.model, thinking: proposed.thinking },
-						};
+						proposed = { model: proposed.model, thinking: proposed.thinking };
 					}
-					return { current, proposed };
+					return {
+						current,
+						proposed,
+						...(resetRestriction ? { resetRestriction } : {}),
+					};
 				}
 				const { current, proposed } = await projection(role, levels);
 				const members =
@@ -1947,18 +1989,50 @@ export function createOperations(
 						: [];
 				const kind = role === null ? "groups" : "roles";
 				const assignment = { ...draft[kind]?.[name] };
-				// Check newly assigned IDs even when the author's effective pair is personal.
-				const restriction =
+				// Explicit IDs are checked even under an override. Methods use their own effective forecast.
+				const modelIssues = new Map<string | undefined, Issue>();
+				for (const id of new Set([...ids, assignment.model])) {
+					if (!id || id === "pi") continue;
+					const issue = restriction(snapshot, id);
+					if (issue) modelIssues.set(id, issue);
+				}
+				if (restricted) {
+					for (const value of ["pi", undefined]) {
+						let method = proposed;
+						if (value !== assignment.model) {
+							const map = editedMap(draft, base, kind, name, {
+								field: "model",
+								...(value ? { value } : {}),
+							});
+							const variant = {
+								...options,
+								[scope]: { ...draft, [kind]: map },
+							};
+							method = await describeEditor(
+								snapshot,
+								role,
+								presetSelection(variant, permanent, role, group),
+								!!permanent,
+							);
+						}
+						if (method.restriction && method.reason && method.fix)
+							modelIssues.set(value, {
+								reason: method.reason,
+								fix: method.fix,
+								restriction: method.restriction,
+							});
+					}
+				}
+				const assignmentIssue =
 					(scope === "project" || menu) &&
 					assignment.model &&
 					assignment.model !== "pi" &&
 					(assignment.model !== base[kind]?.[name]?.model ||
-						(menu && selecting)) &&
-					!("error" in snapshot.verification)
-						? modelRestriction(assignment.model, snapshot.verification.rules)
-						: null;
+						(menu && selecting))
+						? modelIssues.get(assignment.model)
+						: undefined;
 				const valid =
-					!restriction &&
+					!assignmentIssue &&
 					!proposed.reason &&
 					members.every((m) => !m.proposed.reason) &&
 					validLayer(draft);
@@ -1992,7 +2066,8 @@ export function createOperations(
 						scope === "project" &&
 						snapshot.previous.project === null &&
 						Object.values(base).some((map) => Object.keys(map).length > 0),
-					...(restriction ? { assignmentIssue: diagnostic(restriction) } : {}),
+					modelIssues,
+					...(assignmentIssue ? { assignmentIssue } : {}),
 					...(snapshot.fileNotice ? { fileNotice: snapshot.fileNotice } : {}),
 					group,
 					current,
@@ -2045,14 +2120,6 @@ export function createOperations(
 		});
 		const modelChoices = async () =>
 			(await choices()).filter((id) => text(id) && modelId(id));
-		function restriction(snapshot: Snapshot, model: string) {
-			const verification = snapshot.verification;
-			const issue =
-				"error" in verification
-					? verification.error
-					: modelRestriction(model, verification.rules);
-			return issue ? diagnostic(issue) : null;
-		}
 		return prepare(
 			input,
 			"list",
@@ -2064,7 +2131,10 @@ export function createOperations(
 					};
 				if (!snapshot.location) return refuse("project");
 				const { presets, activePreset } = libraryState(snapshot);
-				function reviewSelection<T>(review: (fresh: Snapshot) => Promise<T>) {
+				function reviewSelection<T>(
+					review: (fresh: Snapshot) => Promise<T>,
+					revisionError: "changed" | "selectionConflict" = "changed",
+				) {
 					return prepare(
 						input,
 						"list",
@@ -2074,7 +2144,7 @@ export function createOperations(
 								fresh.previous.personal !== snapshot.previous.personal ||
 								fresh.sessionRevision !== snapshot.sessionRevision
 							)
-								return refuse("changed");
+								return refuse(revisionError);
 							return review(fresh);
 						},
 						owner,
@@ -2118,7 +2188,10 @@ export function createOperations(
 					},
 					plan(change) {
 						const seed = structuredClone(change);
-						return reviewSelection((fresh) => plan(fresh, seed));
+						return reviewSelection(
+							(fresh) => plan(fresh, seed),
+							"force" in seed ? "selectionConflict" : "changed",
+						);
 					},
 					presets: Object.entries(presets).map(([id, preset]) => ({
 						id,
@@ -2339,6 +2412,7 @@ export function createOperations(
 			let busy = false;
 			return {
 				kind: "activation",
+				modelIssue: (id) => restriction(initial, id),
 				...structuredClone({
 					issue: reviewed.issue,
 					change,
@@ -2574,29 +2648,67 @@ export function createOperations(
 						if (start.kind === "rename" && !("name" in edit))
 							throw Error("Rename only");
 						const updated = presetEdit(draft, before, edit, snapshot);
+						async function reviewEdit(
+							current: Snapshot,
+							problem?: typeof outdated,
+						) {
+							const { editor } = await review(current, updated, problem);
+							// The inheritance preview supplies all picker choices from one rules read.
+							if (
+								!("name" in edit) &&
+								edit.field === "model" &&
+								edit.value === undefined
+							) {
+								const role = "role" in edit ? edit.role : null;
+								const group =
+									"group" in edit
+										? edit.group
+										: (current.members.get(edit.role) ?? null);
+								const layer = presetEdit(
+									draft,
+									before,
+									{ ...edit, value: "pi" },
+									current,
+								);
+								const fields = presetSelection(
+									{},
+									{ kind: "named", layer },
+									role,
+									group,
+								);
+								const assigned =
+									"role" in edit
+										? draft.roles[edit.role]?.model
+										: draft.groups[edit.group]?.model;
+								editor.modelPicker = {
+									pi: await describeEditor(current, role, fields, true),
+									currentIssue:
+										assigned && assigned !== "pi"
+											? restriction(current, assigned)
+											: null,
+								};
+							}
+							return editor;
+						}
 						const refreshed = await prepare(
 							input,
 							"list",
 							async (fresh) => {
 								const issue = stale(fresh);
-								if (!issue) return (await review(fresh, updated)).editor;
-								return (
-									await review(snapshot, updated, {
-										issue: diagnostic(issue),
-										retryRead: !!fresh.personalError,
-									})
-								).editor;
+								if (!issue) return reviewEdit(fresh);
+								return reviewEdit(snapshot, {
+									issue: diagnostic(issue),
+									retryRead: !!fresh.personalError,
+								});
 							},
 							owner,
 						);
 						if (refreshed.kind === "preset") return refreshed;
 						const { reason, fix } = refreshed;
-						return (
-							await review(snapshot, updated, {
-								issue: { reason, fix },
-								retryRead: true,
-							})
-						).editor;
+						return reviewEdit(snapshot, {
+							issue: { reason, fix },
+							retryRead: true,
+						});
 					},
 					cancel() {
 						ended = true;

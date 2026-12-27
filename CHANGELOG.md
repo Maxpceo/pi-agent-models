@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Show project restrictions for every affected agent, including hidden rows,
+  and distinguish the current launch from a replacement draft. Model pickers
+  and member resets explain and disable restricted choices without changing
+  saved settings. Keep inherited values, sources and verification errors
+  visible, and explain when a group default blocks saving. Check Pi’s latest
+  forecast before accepting a choice and list affected members when a group
+  replacement becomes restricted.
+- If another edit changes the target while confirming one model for all,
+  keep the draft and ask the user to reopen instead of retrying the save.
+
 - In protocol 2, preset cards now list permanent and temporary choices before
   Edit and More actions. The pause command now follows Create preset,
   before the first card. The English session commands now read “Skip

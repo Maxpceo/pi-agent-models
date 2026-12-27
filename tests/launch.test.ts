@@ -596,11 +596,27 @@ test("Bash rejects malformed, ambiguous or unsuccessful responses before executi
 	}
 }, 15000);
 
-test.each(["regular", "fullscreen"] as const)(
-	"%s Pi personal preset keyboard and visible frames in RU/EN at five sizes",
-	(mode) => {
+test.each([
+	["regular", "personal presets"],
+	["fullscreen", "personal presets"],
+	["regular", "project restrictions"],
+	["fullscreen", "project restrictions"],
+] as const)(
+	"%s Pi %s keyboard and visible frames in RU/EN at five sizes",
+	(mode, scenario) => {
 		const t = lab();
 		try {
+			if (scenario === "project restrictions") {
+				const { providers } = JSON.parse(t.read("profile/models.json"));
+				providers.other = {
+					...providers.demo,
+					models: [
+						{ id: "family/a", reasoning: true, name: "Same name" },
+						{ id: "b", reasoning: true, name: "Same name" },
+					],
+				};
+				t.write("profile/models.json", JSON.stringify({ providers }));
+			}
 			const before = t.settings();
 			t.write("request.json", JSON.stringify(t.data));
 			const result = spawnSync(
@@ -618,7 +634,9 @@ test.each(["regular", "fullscreen"] as const)(
 					cwd: t.cwd,
 					env: {
 						...t.env,
-						LAB_PRESETS: "1",
+						...(scenario === "personal presets"
+							? { LAB_PRESETS: "1" }
+							: { LAB_RESTRICTIONS: "1" }),
 						LAB_FRAMES: process.env.LAB_FRAMES,
 					},
 					encoding: "utf8",
@@ -1123,11 +1141,16 @@ test("linked task discovery: reverse duplicate order, no verification or child u
 		expect(t.starts()).toHaveLength(12);
 		expect(status()).toEqual(original);
 		expect(t.settings()).toEqual(before);
-		for (const workdir of [linked, cwd]) {
+		const mainSub = join(t.cwd, "src");
+		mkdirSync(mainSub);
+		for (const workdir of [t.cwd, mainSub, linked, cwd]) {
 			const check = attempts(t, workdir);
 			const discovered = {
 				...request,
 				cwd: workdir,
+				...([t.cwd, mainSub].includes(workdir)
+					? { catalog: { architect: "strong" } }
+					: {}),
 				assignments: assignment(t, { model: "pi", thinking: "off" })
 					.assignments,
 			};
@@ -1140,6 +1163,22 @@ test("linked task discovery: reverse duplicate order, no verification or child u
 					);
 				}
 				const snapshot = status();
+				const { role, ...inherited } = { ...discovered, assignments: {} };
+				const child = wire(fixtureFacts(workdir, t.env));
+				const current = await child.api.resolveLaunch({ ...inherited, role });
+				expect(current).toMatchObject({
+					kind: denyMain ? "denied" : "allowed",
+					model: { value: alpha, source: "unset" },
+					thinking: { value: "low", source: "unset" },
+				});
+				const view = await child.menu(inherited, "en");
+				const screen = view.component(vi.fn(), vi.fn()).render(104).join("\n");
+				expect(
+					screen.includes(
+						"architect · 🔒 Project blocks this model · demo/alpha",
+					),
+				).toBe(denyMain);
+				view.dispose();
 				await check(
 					discovered,
 					[alpha, "off"],
@@ -1860,7 +1899,10 @@ test.each([".", "src"])(
 				const reopened = await fresh.open({ kind: "edit", id: ready.id });
 				if (reopened.kind === "denied") throw Error(reopened.reason);
 				const attempt = { ...input, role: "code-reviewer" };
-				const forecast = reopened.groups[0]?.roles[1]?.proposed;
+				const proposed = reopened.groups[0]?.roles[1]?.proposed;
+				if (!proposed) throw Error("Missing forecast");
+				const { restriction, ...forecast } = proposed;
+				expect(restriction).toEqual({ kind: "modelDenied", model: beta });
 				expect(forecast).toMatchObject({
 					reason: expect.stringContaining("Model denied"),
 					model: expectedField(beta, "group"),
@@ -1869,9 +1911,11 @@ test.each([".", "src"])(
 				const before = counts(t);
 				const preview = await api.preview(attempt);
 				expect(preview).toMatchObject({ kind: "preview", current: forecast });
+				expect(preview).not.toHaveProperty("current.restriction");
 				expect(JSON.parse(t.preview(attempt).stdout)).toEqual(preview);
 				const { answer, child } = await t.launch(api, attempt);
 				expect(answer).toMatchObject({ kind: "denied", ...forecast });
+				expect(answer).not.toHaveProperty("restriction");
 				expect(child).toBeNull();
 				expect(t.bash(attempt, cwd).status).toBe(1);
 				expect(JSON.parse(t.read("reply"))).toEqual(answer);
@@ -4048,3 +4092,216 @@ test("connected Bash refuses malformed or foreign snapshots, overrides, discover
 		t.cleanup();
 	}
 }, 15000);
+
+test("equal display names do not extend provider and full-ID denials to allowed siblings", async () => {
+	const t = lab();
+	try {
+		const { providers } = JSON.parse(t.read("profile/models.json"));
+		const named = (id: string) => ({ id, reasoning: true, name: "Same name" });
+		providers.demo.models = [named("alpha"), named("beta"), named("beta-plus")];
+		providers.other = {
+			...providers.demo,
+			models: [named("a"), named("family/b")],
+		};
+		providers.third = { ...providers.demo, models: [named("beta")] };
+		t.write("profile/models.json", JSON.stringify({ providers }));
+		t.write(
+			"project/.pi/agent-models.rules.json",
+			JSON.stringify({
+				version: 1,
+				deniedModels: [beta],
+				deniedProviders: ["other"],
+			}),
+		);
+		const check = attempts(t);
+		for (const [model, reason] of [
+			["other/a", "Provider denied"],
+			["other/family/b", "Provider denied"],
+			[beta, "Model denied"],
+			["demo/beta-plus", undefined],
+			["third/beta", undefined],
+		] as const)
+			await check(assignment(t, { model }), [model, "low"], reason);
+		t.env.CHILD_TRUST = "";
+		await check(assignment(t, {}), [null, null], "trust");
+	} finally {
+		t.cleanup();
+	}
+}, 20000);
+
+test("rules do not cap personal or session xhigh; incompatible and offline are not project denials", async () => {
+	const t = lab();
+	try {
+		const { providers } = JSON.parse(t.read("profile/models.json"));
+		providers.demo.models.push({
+			id: "advanced",
+			reasoning: true,
+			thinkingLevelMap: { xhigh: "xhigh" },
+		});
+		t.write("profile/models.json", JSON.stringify({ providers }));
+		t.write(
+			"project/.pi/agent-models.rules.json",
+			JSON.stringify({
+				version: 1,
+				deniedModels: [beta],
+				deniedProviders: ["other"],
+			}),
+		);
+		const group = { model: "demo/advanced", thinking: "high" };
+		for (const scope of ["personal", "session"] as const) {
+			const input = {
+				...t.data,
+				assignments: {
+					project: { groups: { strong: group } },
+					[scope]: { roles: { architect: { thinking: "xhigh" } } },
+				},
+			};
+			await assignmentLaunch(
+				t,
+				input,
+				expectedField(group.model, "group", "project"),
+				expectedField("xhigh", "role", scope),
+				["--model", group.model, "--thinking", "xhigh"],
+			);
+		}
+		const check = attempts(t);
+		const input = assignment(t, { model: alpha, thinking: "xhigh" });
+		await check(input, [alpha, "xhigh"], "Incompatible Thinking");
+		t.env.OFFLINE_MODEL = alpha;
+		await check(input, [alpha, "xhigh"], "provider offline");
+	} finally {
+		t.cleanup();
+	}
+}, 20000);
+
+test.each([
+	["unset", null, null],
+	["group", "project", null],
+	["role", "project", null],
+	["role", "personal", null],
+	["role", "session", null],
+	["role", "personal", "named"],
+	["role", "session", "named"],
+	["forceAllModel", "personal", "forceAllModel"],
+	["forceAllModel", "session", "forceAllModel"],
+] as const)(
+	"new rules between preview, launch and retry: %s %s %s",
+	async (source, scope, preset) => {
+		const t = lab();
+		try {
+			const { createLiveSession } = await import("../src/application/index.js");
+			const location = await findProject({ cwd: t.cwd });
+			if ("error" in location) throw Error(location.error);
+			t.env.EXPECTED_PROJECT = digest(t.cwd);
+			const live = createLiveSession();
+			const app = wire(fixtureFacts(t.cwd, t.env), fixtureModels, live);
+			const input: DiscoveryInput = {
+				protocolVersion: 2,
+				discovery: true,
+				cwd: t.cwd,
+				role: "architect",
+				session: "sample",
+				user: "demo",
+				catalog: { architect: "strong" },
+				assignments: {},
+			};
+			const pair = { model: alpha, thinking: "off" };
+			const layer =
+				source === "group"
+					? { groups: { strong: pair } }
+					: { roles: { architect: pair } };
+			if (preset) {
+				const choice =
+					preset === "named"
+						? { kind: preset, id: "p" }
+						: { kind: preset, ...pair };
+				mkdirSync(join(t.home, "profile/agent-models/projects"), {
+					recursive: true,
+				});
+				writeFileSync(
+					location.personalFile,
+					JSON.stringify({
+						version: 2,
+						roles: {},
+						groups: {},
+						permanent: scope === "personal" ? choice : null,
+						presets: {
+							p: { name: "Atlas", groups: {}, roles: { architect: pair } },
+						},
+					}),
+				);
+				if (scope === "session")
+					live.replace(location, 0, {}, { temporary: choice, pause: false });
+			} else if (scope === "session") live.replace(location, 0, layer);
+			else if (scope) input.assignments[scope] = layer;
+			const fields = {
+				model: { value: alpha, source, scope, preset },
+				thinking: { value: scope ? "off" : "low", source, scope, preset },
+			};
+			const view = await app.menu(input, "en");
+			expect(view.response).toMatchObject({
+				kind: "preview",
+				current: fields,
+				proposed: null,
+			});
+			expect(view.response).toEqual(await app.api.preview(input));
+			view.dispose();
+			const path = join(t.cwd, ".pi/agent-models.rules.json");
+			for (const provider of [true, false]) {
+				writeFileSync(
+					path,
+					JSON.stringify({
+						version: 1,
+						deniedProviders: provider ? ["demo"] : [],
+						deniedModels: provider ? [] : [alpha],
+					}),
+				);
+				const before = counts(t),
+					panels = t.read("panels");
+				const { answer, child } = await t.launch(app.api, input);
+				expect(answer).toMatchObject({
+					kind: "denied",
+					packageVersion: pkg.version,
+					protocolVersion: 2,
+					role: "architect",
+					...fields,
+					reason: expect.stringContaining(
+						provider ? "Provider denied" : "Model denied",
+					),
+				});
+				expect(answer).not.toHaveProperty("actions");
+				expect(child).toBeNull();
+				const snap = await app.sessionOverlay(input);
+				if (snap.kind === "denied") throw Error(snap.reason);
+				const refused = t.connected(input, snap.value);
+				expect(refused.status).toBe(1);
+				expect(JSON.parse(refused.reply ?? "")).toEqual(answer);
+				expect(counts(t)).toEqual(before);
+				expect(t.read("panels")).toEqual(panels);
+				const denied = await app.menu(input, "en");
+				expect(denied.response).toEqual(await app.api.preview(input));
+				expect(denied.response).toMatchObject({
+					current: { ...fields, reason: expect.stringContaining("denied") },
+				});
+				denied.dispose();
+			}
+			rmSync(path);
+			const { answer, child } = await t.launch(app.api, input);
+			expect(answer).toMatchObject({ kind: "allowed", ...fields });
+			if (!child) throw Error("Missing child");
+			const flags = scope ? ["--model", alpha, "--thinking", "off"] : [];
+			expect(observed(child)).toEqual([alpha, fields.thinking.value]);
+			matchArgs(t.starts().at(-1), flags);
+			const snap = await app.sessionOverlay(input);
+			if (snap.kind === "denied") throw Error(snap.reason);
+			const allowed = t.connected(input, snap.value);
+			expect(JSON.parse(allowed.reply ?? "")).toEqual(answer);
+			expect(allowed.observation.argv).toEqual([...service, ...flags]);
+			expect(observed(allowed)).toEqual([alpha, fields.thinking.value]);
+			live.shutdown();
+		} finally {
+			t.cleanup();
+		}
+	},
+	15000,
+);

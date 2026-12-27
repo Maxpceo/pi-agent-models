@@ -30,6 +30,7 @@ import {
 	part,
 	pgDown,
 	pgUp,
+	restrictionLabel,
 	right,
 	search,
 	type Tone,
@@ -64,6 +65,7 @@ type Picker = {
 	cursor: number;
 	query: string;
 	inherited: PresetRow;
+	preview: Pick<PresetEditor, "models" | "modelPicker">;
 };
 type CardAction =
 	| { kind: "switch"; change: ActivationChange }
@@ -281,20 +283,32 @@ function options(d: Draft, item: Item, picker: Picker) {
 	const value = row.assignment[picker.field];
 	const models = picker.field === "model";
 	const catalog = models
-		? d.card.models.map((m) => m.id)
+		? picker.preview.models.map((m) => m.id)
 		: row.blocked && row.proposed.reason === errors.incompatible[0]
 			? row.supported
 			: row.levels;
+	const issueFor = (v: string | undefined) => {
+		if (!models) return null;
+		if (v !== undefined && v !== "pi")
+			return (
+				picker.preview.models.find((m) => m.id === v)?.issue ??
+				(v === value ? picker.preview.modelPicker?.currentIssue : null)
+			);
+		const method =
+			v === "pi" ? picker.preview.modelPicker?.pi : picker.inherited.contents;
+		return method?.restriction ? method : null;
+	};
 	const unavailable =
-		value !== undefined && value !== "pi" && !catalog.includes(value);
+		(value !== undefined && value !== "pi" && !catalog.includes(value)) ||
+		!!issueFor(value);
 	const values = picker.query
 		? catalog.filter(matches(picker.query))
 		: [...(unavailable ? [value] : []), "pi", undefined, ...catalog];
-	return values.map((v) => ({
+	return values.map((v, i) => ({
 		value: v,
 		checked: v === value,
-		unavailable: unavailable && v === value,
-		issue: models ? d.card.models.find((m) => m.id === v)?.issue : null,
+		unavailable: unavailable && !picker.query && i === 0,
+		issue: issueFor(v),
 	}));
 }
 
@@ -314,6 +328,7 @@ export function presetMenu(
 		thinking: string;
 		cursor: number;
 		dirty: boolean;
+		stale?: boolean;
 		pick?: {
 			field: "model" | "thinking" | "scope";
 			cursor: number;
@@ -350,16 +365,15 @@ export function presetMenu(
 		}
 		const p = d.pick;
 		if (p) {
-			if (key === esc) {
-				if (p.query) p.query = "";
-				else delete d.pick;
+			if (key === esc && !p.query) {
+				delete d.pick;
 				return;
 			}
 			if (p.field === "model" && key !== enter) {
-				const q = search(p.query, key);
+				const q = key === esc ? "" : search(p.query, key);
 				if (q !== p.query) {
 					p.query = q;
-					p.cursor = 0;
+					p.cursor = q ? 0 : Math.max(0, values(d, p.field).indexOf(d.model));
 				}
 			}
 			const list = values(d, p.field);
@@ -402,19 +416,28 @@ export function presetMenu(
 				cursor: Math.max(0, values(d, field).indexOf(d[field])),
 				query: "",
 			};
-		else if (d.model) return switchPreset(lib, selection(d));
+		else if (d.model && !d.stale) return switchPreset(lib, selection(d));
 	}
 	let activation: Activation | undefined;
 	async function switchPreset(lib: PresetLibrary, change: ActivationChange) {
 		const result = await lib.plan(change);
 		if (result.kind === "denied") {
 			if (single) {
-				notice = readError(result);
+				if (result.reason === errors.selectionConflict[0]) {
+					activation = undefined;
+					single.stale = true;
+					notice = [translate().collision];
+				} else notice = readError(result);
 				return;
 			}
 			failure = result;
 			return;
 		}
+		if (single)
+			single.models = single.models.map(({ id }) => ({
+				id,
+				issue: result.modelIssue(id),
+			}));
 		notice = [];
 		activation = result;
 	}
@@ -470,6 +493,12 @@ export function presetMenu(
 								: t[result],
 					]
 				: readError(result);
+		if (result === "changed" && previous && single) {
+			// Recheck the same draft against the original target revision, never merge an external edit.
+			await switchPreset(previous, plan.change);
+			if (activation && activation !== plan) notice = [translate().review];
+			return;
+		}
 		if (mode && result !== "saved") {
 			notice = failureMessage(translate());
 			return;
@@ -695,6 +724,26 @@ export function presetMenu(
 			name.issue = null;
 		}
 	}
+	async function pick(
+		d: Draft,
+		editing: Item,
+		field: Field,
+		previous?: Picker,
+	) {
+		const card = await d.card.edit({ ...subject(editing.entry), field });
+		const next: Picker = {
+			field,
+			cursor: 0,
+			query: previous?.query ?? "",
+			inherited: rowFor(card, editing.entry),
+			preview: card,
+		};
+		const focused = previous && options(d, editing, previous)[previous.cursor];
+		next.cursor = options(d, editing, next).findIndex((o) =>
+			focused ? !o.unavailable && o.value === focused.value : o.checked,
+		);
+		picker = next;
+	}
 	function choose(d: Draft, editing: Item, p: Picker, key: string) {
 		const list = options(d, editing, p);
 		if (key === esc && !p.query) {
@@ -715,6 +764,11 @@ export function presetMenu(
 					...(option.value === undefined ? {} : { value: option.value }),
 				})
 				.then((card) => {
+					if (
+						p.field === "model" &&
+						rowFor(card, editing.entry).contents.restriction
+					)
+						return pick(d, editing, p.field, p);
 					d.card = card;
 					picker = undefined;
 					notice = [];
@@ -748,16 +802,7 @@ export function presetMenu(
 			if (itemChanged(d, editing)) item = undefined;
 			return;
 		}
-		return d.card.edit({ ...subject(editing.entry), field }).then((card) => {
-			const next = {
-				field,
-				cursor: 0,
-				query: "",
-				inherited: rowFor(card, editing.entry),
-			};
-			next.cursor = options(d, editing, next).findIndex((o) => o.checked);
-			picker = next;
-		});
+		return pick(d, editing, field);
 	}
 	function filter(d: Draft, query: string) {
 		if (!d.query) d.previous = d.cursor;
@@ -1562,15 +1607,17 @@ export function presetMenu(
 					on,
 					unavailable || !!issue,
 				);
-				if (unavailable && v) write(`  ${v}`, "warn");
-				if (issue)
+				if (unavailable && v && v !== "pi") write(`  ${v}`, "warn");
+				if (issue?.restriction)
+					write("  " + restrictionLabel(t, issue.restriction), "warn");
+				else if (issue)
 					for (const message of warning(issue, true)) write(message, "warn");
 				if (v === undefined)
 					write(
 						`  ${[inherited.value, source(t, inherited, entry.group.name)].filter(Boolean).join(" · ")}`,
 						"sub",
 					);
-				if (v === "pi" || v === "off")
+				if (!issue && (v === "pi" || v === "off"))
 					write(`  ${v === "pi" ? t.piHint : t.offHint}`, "sub");
 				if (on) until = body.length;
 			}
@@ -1766,7 +1813,7 @@ export function presetMenu(
 			if (activation.issue)
 				for (const msg of warning(activation.issue, true)) write(msg, "warn");
 			const blocked = rows.find((r) => r.changes.length && r.proposed.reason);
-			if (blocked) {
+			if (blocked && !activation.issue?.restriction) {
 				write(
 					blocked.role +
 						" · " +
@@ -1816,20 +1863,29 @@ export function presetMenu(
 							? t.whereTitle
 							: "Thinking",
 				);
-				if (p.field === "model") query(p.query, t.searchModel);
+				if (p.field === "model") {
+					query(p.query, t.searchModel);
+					keys = hint(t.select, !!p.query);
+				}
 				const list = values(d, p.field);
 				if (!list.length) write(t.noResults);
 				list.forEach((value, i) => {
 					const label =
 						p.field === "scope" ? scopeName(value) : value || t.piDefault;
 					const issue =
-						p.field === "model" && d.models.find((m) => m.id === value)?.issue;
+						p.field === "model"
+							? d.models.find((m) => m.id === value)?.issue
+							: null;
 					action(
 						(value === d[p.field] ? "✓ " : "") + label,
 						i === p.cursor,
 						!!issue,
 					);
-					if (issue) for (const msg of warning(issue, true)) write(msg, "warn");
+					if (issue?.restriction)
+						write("  " + restrictionLabel(t, issue.restriction), "warn");
+					else if (issue)
+						for (const msg of warning(issue, true)) write(msg, "warn");
+					if (i === p.cursor) until = body.length;
 				});
 			} else {
 				title(t.allModel, t.draft);
@@ -1841,7 +1897,7 @@ export function presetMenu(
 				action("Thinking: " + (d.thinking || t.piDefault), d.cursor === 1);
 				action(t.whereTitle + ": " + scopeName(d.scope), d.cursor === 2);
 				if (d.scope === "personal") write(t.scopeEffect, "sub");
-				action(t.forecast, d.cursor === 3, !d.model);
+				action(t.forecast, d.cursor === 3, !d.model || d.stale);
 			}
 		} else if (start !== undefined) startView(library, start);
 		else libraryView(library);
@@ -1876,7 +1932,10 @@ export function presetMenu(
 			if (command) visible.push(command);
 		}
 		if (page !== undefined) keys = `Enter ${t.focus}  ${t.back}`;
-		else if (locked) keys = `↑↓  ${t.back}`;
+		else if (locked) {
+			const clear = picker?.query || single?.pick?.query;
+			keys = `↑↓  ${clear ? `Esc ${t.clear}` : t.back}`;
+		}
 		return {
 			view: [...head, ...visible, listKeys(keys)],
 			confirmed: confirm && page === undefined,

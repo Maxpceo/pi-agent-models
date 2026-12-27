@@ -45,6 +45,7 @@ import {
 	part,
 	pgDown,
 	pgUp,
+	restrictionLabel,
 	right,
 	search,
 	type Tone,
@@ -134,6 +135,7 @@ function pauseFrame(
 type Continuation = {
 	section:
 		| "notice"
+		| "restrictions"
 		| "name"
 		| Field
 		| "modelSource"
@@ -302,7 +304,10 @@ function paint(
 				? "accent"
 				: s.startsWith("──")
 					? "edge"
-					: s.includes("◆") || s.includes("Git") || s.startsWith("!")
+					: s.includes("◆") ||
+							s.includes("Git") ||
+							s.startsWith("!") ||
+							s.includes("🔒")
 						? "warn"
 						: s.includes("Thinking")
 							? "violet"
@@ -394,6 +399,13 @@ const removed = (item: Editor["members"][number]) =>
 	fields.some(
 		(k) => item.before[k] !== undefined && item.assignment[k] === undefined,
 	);
+function resetDenied(card: Editor, index: number, forecast?: Editor) {
+	const member = card.members[index];
+	if (!member || removed(member)) return;
+	return forecast
+		? forecast.members[index]?.proposed.restriction
+		: member.resetRestriction;
+}
 const hasOverride = (member: Editor["members"][number]) =>
 	fields.some((key) => member.before[key] !== undefined);
 type Action =
@@ -463,9 +475,22 @@ export function bindMenu(operations: Operations) {
 		) {
 			let t = translations(initialLanguage, language ?? locale);
 			function warning(
-				{ reason, fix }: Pick<Description, "reason" | "fix">,
+				{
+					reason,
+					fix,
+					restriction,
+				}: Pick<Editor["proposed"], "reason" | "fix" | "restriction">,
 				card: boolean,
 			) {
+				if (
+					restriction &&
+					(restriction.kind !== "unverifiedModel" ||
+						reason === errors.unverified[0])
+				)
+					return [
+						restrictionLabel(t, restriction, card),
+						...(card ? [t.chooseModel] : []),
+					];
 				if (!reason) return [];
 				for (const code of [
 					"sharedChanged",
@@ -525,7 +550,10 @@ export function bindMenu(operations: Operations) {
 					[errors.locked[0]]: [t.locked],
 				};
 				const message = warnings[reason] ?? [t.unverified, t.verifyChild];
-				return card ? message : message.slice(0, 1);
+				const details = card ? message : message.slice(0, 1);
+				return restriction
+					? [restrictionLabel(t, restriction), ...details]
+					: details;
 			}
 			const scopeName = (scope: EditScope) =>
 				scope === "session"
@@ -913,11 +941,22 @@ export function bindMenu(operations: Operations) {
 				return field === "model" && modelQuery
 					? values.filter(matches(modelQuery))
 					: [
-							...(unavailable(card, field, assigned) ? [assigned] : []),
+							...(unavailable(card, field, assigned) ||
+							(field === "model" && card.modelIssues.has(assigned))
+								? [assigned]
+								: []),
 							"pi",
 							undefined,
 							...values,
 						];
+			}
+			function pickerIssue(
+				card: Editor,
+				value: string | undefined,
+				index = choice,
+			) {
+				const source = index === choice && forecast ? forecast : card;
+				return source.modelIssues.get(value);
 			}
 			async function predict(card: Editor) {
 				const id = ++generation;
@@ -935,6 +974,7 @@ export function bindMenu(operations: Operations) {
 					const values = options(card, dialog);
 					if (!values.length) return;
 					const value = values[choice];
+					if (dialog === "model" && card.modelIssues.has(value)) return;
 					const next =
 						card.assignment[dialog] === value
 							? card
@@ -1130,7 +1170,12 @@ export function bindMenu(operations: Operations) {
 				retryRefresh = target;
 				await receive(card, await card.save({ previewOnly: true }), target);
 			}
-			const prohibited = () => forecast?.assignmentIssue;
+			const defaultIssue = (card: Editor) =>
+				choice === 0 || choice === 2
+					? card.modelIssues.get(undefined)
+					: choice === 3
+						? card.modelIssues.get("pi")
+						: undefined;
 			function startSave() {
 				// Keep the refusal on the card until the user asks for a fresh summary.
 				if (status === shownStatus) status = undefined;
@@ -1191,13 +1236,17 @@ export function bindMenu(operations: Operations) {
 							choice = move(key, choice, values.length);
 							return predict(card);
 						}
-						if (key === enter && unavailable(card, previous, values[choice]))
+						if (
+							key === enter &&
+							(unavailable(card, previous, values[choice]) ||
+								(previous === "model" && pickerIssue(card, values[choice])))
+						)
 							return;
-						if (key === enter && forecast === card && !prohibited()) {
+						if (key === enter && forecast === card) {
 							dialog = undefined;
 							return;
 						}
-						if (key === enter && forecast && !prohibited() && canEdit()) {
+						if (key === enter && forecast && canEdit()) {
 							editor = forecast;
 							dialog = undefined;
 							status = undefined;
@@ -1209,7 +1258,13 @@ export function bindMenu(operations: Operations) {
 							choice = move(key, choice, card.members.length);
 							return predict(card);
 						}
-						if (key === enter && forecast && visible && canEdit()) {
+						if (
+							key === enter &&
+							forecast &&
+							visible &&
+							!resetDenied(card, choice, forecast) &&
+							canEdit()
+						) {
 							editor = forecast;
 							dialog = undefined;
 							status = undefined;
@@ -1218,7 +1273,12 @@ export function bindMenu(operations: Operations) {
 					}
 					if (previous === "defaults") {
 						choice = move(key, choice, 5 + Number(!!card.members.length));
-						if (key !== enter || (retryRefresh && choice !== 5)) return;
+						if (
+							key !== enter ||
+							(retryRefresh && choice !== 5) ||
+							defaultIssue(card)
+						)
+							return;
 						dialog = undefined;
 						if (choice === 5) {
 							dialog = "member";
@@ -1306,7 +1366,7 @@ export function bindMenu(operations: Operations) {
 					choice = 0;
 					return predict(card);
 				} else if (key === "r") {
-					if (!canEdit()) return;
+					if (card.modelIssues.has(undefined) || !canEdit()) return;
 					return card.edit({}).then((next) => {
 						editor = next;
 						status = undefined;
@@ -1339,11 +1399,13 @@ export function bindMenu(operations: Operations) {
 					return;
 				}
 				if (focus.startsWith("reset:")) {
-					const member = card.members[Number(focus.slice(6))];
-					if (!member || retryRefresh) return;
+					const index = Number(focus.slice(6));
+					const member = card.members[index];
+					if (!member || retryRefresh || resetDenied(card, index)) return;
 					return card
 						.edit({ member: member.role, undo: removed(member) })
 						.then((next) => {
+							if (resetDenied(card, index, next)) return;
 							editor = next;
 							status = undefined;
 						});
@@ -1895,6 +1957,16 @@ export function bindMenu(operations: Operations) {
 							scopeName(card.scope),
 							...lines(title),
 						];
+					if (resetDenied(card, choice, forecast))
+						return viewport(
+							[cut(title), scopeName(card.scope), bar],
+							lines(
+								...warning(next.proposed, true),
+								...labels(next.proposed, card.name),
+							),
+							0,
+							t.back,
+						);
 					if (!v2 && card.activePreset) {
 						const rows = exactRows(
 							title,
@@ -2026,7 +2098,8 @@ export function bindMenu(operations: Operations) {
 				function pickerView(card: Editor, field: Field) {
 					const values = options(card, field);
 					const model = field === "model";
-					const issue = prohibited();
+					const issue =
+						model && values.length > 0 && pickerIssue(card, values[choice]);
 					const title = model ? t.chooseModelTitle : "Thinking";
 					const receipt = [
 						...(card.activePreset
@@ -2056,7 +2129,7 @@ export function bindMenu(operations: Operations) {
 						);
 					}
 					const disabled = issue || unavailable(card, field, values[choice]);
-					const foot = `${!forecast && values.length ? t.busy : disabled ? "↑↓" : `↑↓ ${wide ? `${t.move}  ` : ""}Enter ${values.length ? t.select : t.clear}`}  ${model && modelQuery ? `Esc ${t.clear}` : t.back}`;
+					const foot = `${disabled ? "↑↓" : !forecast && values.length ? t.busy : `↑↓ ${wide ? `${t.move}  ` : ""}Enter ${values.length ? t.select : t.clear}`}  ${model && modelQuery ? `Esc ${t.clear}` : t.back}`;
 					const source = inherited?.[field];
 					const inherit =
 						source?.source.startsWith("group") && !card.members.length
@@ -2075,23 +2148,26 @@ export function bindMenu(operations: Operations) {
 					let focusEnd: number | undefined;
 					values.forEach((v, i) => {
 						if (i === choice) index = body.length;
-						// Only the leading placeholder can be absent from the catalog.
-						if (i === 0 && unavailable(card, field, v)) {
-							body.push(
-								...lines(option(t.choiceUnavailable, i === choice), `  ${v}`),
-							);
-							return;
-						}
+						const problem = model ? pickerIssue(card, v, i) : undefined;
+						const missing = i === 0 && unavailable(card, field, v);
+						const placeholder =
+							missing ||
+							(problem &&
+								!modelQuery &&
+								i === 0 &&
+								v === card.assignment[field]);
 						const label = option(
-							v === undefined
-								? inherit
-								: v === "pi"
-									? model
-										? t.piModel
-										: t.piThinking
-									: v,
+							placeholder
+								? t.choiceUnavailable
+								: v === undefined
+									? inherit
+									: v === "pi"
+										? model
+											? t.piModel
+											: t.piThinking
+										: v,
 							choice === i,
-							card.assignment[field] === v,
+							card.assignment[field] === v && !placeholder && !problem,
 						);
 						if (v === "pi" || v === undefined)
 							body.push(
@@ -2100,6 +2176,17 @@ export function bindMenu(operations: Operations) {
 								),
 							);
 						else body.push(...lines(label));
+						if (placeholder && v && v !== "pi") body.push(...lines(`  ${v}`));
+						if (problem) {
+							const message = warning(problem, false).join(" ");
+							body.push(...wrapNotice(message, w - 2).map((s) => "  " + s));
+						}
+						if (v === undefined && inherited && (v2 || !card.activePreset)) {
+							const f = fieldLabels(inherited, card.group)[model ? 0 : 1];
+							body.push(...lines(`  ${f.label} · ${f.source}`));
+						}
+						if (problem && i === choice) focusEnd = body.length;
+						if (missing || problem) return;
 						if (v === "pi" || v === "off")
 							body.push(
 								...wrapNotice(v === "pi" ? t.piHint : t.offHint, w - 2).map(
@@ -2136,15 +2223,8 @@ export function bindMenu(operations: Operations) {
 							body.push(...result.map((text) => `  ${text}`));
 							focusEnd ??= body.length;
 						}
-						if (v === undefined && inherited && (v2 || !card.activePreset)) {
-							const f = fieldLabels(inherited, card.group)[model ? 0 : 1];
-							body.push(...lines(`  ${f.label} · ${f.source}`));
-						}
 					});
 					if (!values.length) body.push(t.noMatch, `› ${t.clearSearch}`);
-					const warnings = issue
-						? lines(`🔒 ${warning(issue, true).join(" · ")}`)
-						: [];
 					// Receipts can scroll, but not the selected method and its source.
 					if (
 						receipt.length &&
@@ -2156,9 +2236,12 @@ export function bindMenu(operations: Operations) {
 						index += receipt.length;
 						focusEnd += receipt.length;
 					}
-					const header = head.slice(0, Math.max(1, h - warnings.length - 3));
+					const header = head.slice(
+						0,
+						Math.max(1, h - Math.max(3, (focusEnd ?? index + 1) - index + 2)),
+					);
 					return viewport(
-						[...header, ...warnings, bar],
+						[...header, bar],
 						body,
 						index,
 						foot,
@@ -2269,11 +2352,15 @@ export function bindMenu(operations: Operations) {
 								view[head.length + i] = line([part(text, "warn")]);
 						return view;
 					}
-					if (dialog === "defaults")
+					if (dialog === "defaults") {
+						const denied = defaultIssue(card);
 						return choices(
 							[
 								cut(title),
 								t.defaults,
+								...(denied?.restriction
+									? wrapNotice(restrictionLabel(t, denied.restriction, true), w)
+									: []),
 								...(retryRefresh ? lines(...diagnostics) : []),
 							],
 							[
@@ -2285,8 +2372,9 @@ export function bindMenu(operations: Operations) {
 								...(card.members.length ? [t.member] : []),
 							],
 							choice,
-							retryRefresh && choice !== 5 ? t.back : selectHint,
+							denied || (retryRefresh && choice !== 5) ? t.back : selectHint,
 						);
+					}
 					if (dialog === "member") return memberView(card);
 					if (dialog === "save") return saveView(card);
 
@@ -2298,6 +2386,10 @@ export function bindMenu(operations: Operations) {
 						if (focus === action) at = body.length;
 						body.push(...lines(option(text, focus === action)));
 					};
+					const resetIssue =
+						typeof focus === "string" &&
+						focus.startsWith("reset:") &&
+						resetDenied(card, Number(focus.slice(6)));
 					const resetBlocked =
 						retryRefresh &&
 						typeof focus === "string" &&
@@ -2321,6 +2413,59 @@ export function bindMenu(operations: Operations) {
 						body.push(`  ${scope}`);
 					}
 					body.push(...wrapNotice(audience(card.scope), w));
+					if (!retryRefresh) {
+						const affected = card.members.length
+							? card.members
+							: [
+									{
+										role: card.name,
+										current: card.current,
+										proposed: card.proposed,
+									},
+								];
+						const warnings: string[] = [];
+						const remedies = new Set<string>();
+						function warn(label: string, issue: Editor["proposed"]) {
+							const [notice, ...details] = warning(issue, true);
+							warnings.push(`${label} · ${notice}`);
+							if (!card.canSave)
+								for (const detail of details) remedies.add(detail);
+						}
+						if (
+							card.members.length &&
+							card.proposed.restriction &&
+							!card.assignmentIssue
+						)
+							warn(
+								`${card.changed ? t.draft + " · " : ""}${title}`,
+								card.proposed,
+							);
+						for (const row of affected) {
+							const current = row.current.restriction;
+							if (current)
+								warn(
+									`${card.changed ? t.current + " · " : ""}${row.role}`,
+									row.current,
+								);
+							const draft = row.proposed.restriction;
+							if (
+								card.changed &&
+								draft &&
+								(card.members.length > 0 || !card.assignmentIssue) &&
+								(!current ||
+									row.current.model.value !== row.proposed.model.value)
+							)
+								warn(`${t.draft} · ${row.role}`, row.proposed);
+						}
+						if (card.assignmentIssue?.restriction) {
+							warnings.push(
+								`${t.draft} · ${card.name} · ${restrictionLabel(t, card.assignmentIssue.restriction, true)}`,
+							);
+							remedies.add(t.chooseModel);
+						}
+						for (const text of [...warnings, ...remedies])
+							appendLines(body, wrapNotice(text, w));
+					}
 					// A failed refresh leaves only navigation context, not a verified launch.
 					if (retryRefresh) {
 						add("m", t.model);
@@ -2387,6 +2532,17 @@ export function bindMenu(operations: Operations) {
 					const addIssue = (
 						issue: Editor["proposed"] | NonNullable<Editor["assignmentIssue"]>,
 					) => {
+						if (issue.restriction) {
+							if (issue === reason) {
+								explanation = wrapNotice(
+									`${card.changed ? t.draft : t.current} · ${restrictionLabel(t, issue.restriction, true)}`,
+									w,
+								);
+								if (issue.restriction.kind === "unverifiedModel")
+									explanation.push(...lines(...warning(issue, true).slice(1)));
+							}
+							return;
+						}
 						if (
 							card.activePreset &&
 							card.scope === "session" &&
@@ -2449,6 +2605,12 @@ export function bindMenu(operations: Operations) {
 							const label = `${removed(m) ? t.undo : t.removeIndividual} · ${m.role}`;
 							add(`reset:${i}`, retryRefresh ? ellipsize(label, w - 2) : label);
 						}
+						if (resetIssue && focus === `reset:${i}`) {
+							body.push(
+								...wrapNotice(restrictionLabel(t, resetIssue, true), w),
+							);
+							focusEnd = body.length;
+						}
 						if (resetBlocked && focus === `reset:${i}`) {
 							body.push(...lines(...diagnostics));
 							focusEnd = body.length;
@@ -2491,6 +2653,7 @@ export function bindMenu(operations: Operations) {
 										cut(`${fieldName(k)}: ${display(card.assignment[k])}`),
 									),
 							);
+						else if (reason.restriction) pinned.push(...explanation);
 						else if (inlineRows.size) {
 							// Only the action view moves the warning. Detail pages keep every row.
 							body = body.filter((_, i) => !inlineRows.has(i));
@@ -2517,6 +2680,7 @@ export function bindMenu(operations: Operations) {
 						at,
 						(focus === "s" && disabled) ||
 							resetBlocked ||
+							resetIssue ||
 							(stale === "collision" && typeof focus === "number") ||
 							(retryRefresh && (focus === "m" || focus === "t"))
 							? t.back
@@ -2704,30 +2868,23 @@ export function bindMenu(operations: Operations) {
 						}
 						return [...rows, row];
 					}
-					// A filter can hide every refused launch, even when the visible role is exempt.
-					const denied = disable
-						? response.groups.flatMap((g) =>
-								g.roles.filter(
-									({ current }) =>
-										current.model.source === "forceAllModel" &&
-										(current.reason === errors.modelDenied[0] ||
-											current.reason === errors.providerDenied[0]),
-								),
-							)
-						: [];
-					const refusal = denied[0]?.current;
-					const policy = refusal
-						? warning(refusal, false)[0] +
-							": " +
-							denied.map((r) => r.role).join(", ")
+					// A warning describes a launch, never a group header or the filtered subset.
+					const roster = response.groups.flatMap((g) => g.roles);
+					const denied = roster.flatMap(({ role, current }) =>
+						current.restriction
+							? [`${role} · ${restrictionLabel(t, current.restriction, true)}`]
+							: [],
+					);
+					const policy = denied.length
+						? `${wide ? t.projectRestrictions + " · " : ""}${t.cannotLaunch} ${denied.length} ${t.of} ${roster.length}.`
 						: "";
-					if (refusal && measure(policy) > w) messages.push(["status", policy]);
-					const errorsList = [...messages, ...issues].flatMap(
-						([section, text]) =>
-							continuationLines(
-								section,
-								section === "status" ? wrapWords(text, w) : lines(text),
-							),
+					const policyRows = denied.map((text) => wrapWords(text, w));
+					const policyLines = policyRows.flat();
+					let errorsList = [...messages, ...issues].flatMap(([section, text]) =>
+						continuationLines(
+							section,
+							section === "status" ? wrapWords(text, w) : lines(text),
+						),
 					);
 					const searchLine =
 						searching && !query ? "⌕ ▏" : queryBar(query, t.search);
@@ -2771,6 +2928,18 @@ export function bindMenu(operations: Operations) {
 					}
 					if (policy) head.push(line([part(cut(policy), "warn", true)]));
 					const compactWarning = !!policy && h < 19;
+					// Reserve the focused record and its sources. Longer summaries begin the pageable list.
+					const policyFits =
+						policyLines.length <=
+						h - head.length - (active ? (wide ? 10 : 12) : 5);
+					if (policyFits)
+						for (const text of policyLines)
+							head.push(line([part(text, "warn")]));
+					else if (!active) {
+						const details = continuationLines("restrictions", policyLines);
+						for (const row of errorsList) details.push(row);
+						errorsList = details;
+					}
 					const extraHeader = head.length - headerStart;
 					if (active || query)
 						head.push(
@@ -2881,6 +3050,18 @@ export function bindMenu(operations: Operations) {
 						(wide ? 3 : slots.model + slots.thinking);
 					const capacity = bodyRoom - Number(errorsList.length > 0);
 					const starts = [0];
+					if (!policyFits)
+						for (const parts of policyRows) {
+							for (const text of parts) {
+								table.push(line([part(text, "warn")]));
+								if (
+									table.length - (starts.at(-1) ?? 0) >=
+									Math.max(1, capacity)
+								)
+									starts.push(table.length);
+							}
+							if (starts.at(-1) !== table.length) starts.push(table.length);
+						}
 					let focusIndex = 0,
 						maxRecord = 0,
 						maxExtra = 0;
@@ -2915,10 +3096,10 @@ export function bindMenu(operations: Operations) {
 								]
 							: [part(text, tone, bold)];
 					}
-					let expandedHeight = 0;
+					let expandedHeight = table.length;
 					function record(
 						id: string,
-						d: Description | null,
+						d: Group["header"],
 						team: string | null,
 						selected: boolean,
 						marks?: (keyof Fields)[],
@@ -2947,11 +3128,20 @@ export function bindMenu(operations: Operations) {
 								? wide
 									? []
 									: [t.presetProtocol]
-								: d
-									? warning(d, false)
-									: [];
-						let messages = lines(...notices);
-						if (messages.length && messages.length > capacity - 3) {
+								: d?.restriction
+									? countLabel
+										? []
+										: [restrictionLabel(t, d.restriction)]
+									: d
+										? warning(d, false)
+										: [];
+						let messages = d?.restriction
+							? notices.flatMap((s) => wrapNotice(s, w))
+							: lines(...notices);
+						if (
+							messages.length &&
+							messages.length > capacity - (d?.restriction ? 2 : 3)
+						) {
 							more("notice", messages);
 							messages = [cut(notices[0] ?? "")];
 						}

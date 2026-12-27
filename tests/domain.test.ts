@@ -3,6 +3,7 @@ import {
 	type Assignments,
 	assess,
 	buildCatalog,
+	restrictionNotice,
 	select,
 } from "../src/domain/index.js";
 import sample from "./fixtures/architect.json" with { type: "json" };
@@ -213,4 +214,35 @@ test("group differences compare only known values", async () => {
 			header,
 		),
 	).toEqual(["model", "thinking"]);
+});
+
+test("editor distinguishes an unknown Pi choice from a confirmed denial and a rule read error", () => {
+	expect(restrictionNotice(null, rules)).toEqual({ kind: "unverifiedModel" });
+	expect(
+		restrictionNotice(null, {
+			deniedModels: ["demo/beta"],
+			deniedProviders: [],
+		}),
+	).toEqual({ kind: "unverifiedModel" });
+	expect(
+		restrictionNotice(null, { deniedModels: [], deniedProviders: [] }),
+	).toBeUndefined();
+	expect(restrictionNotice(null, { error: "unreadableRules" })).toBeUndefined();
+	expect(restrictionNotice("blocked/family/a", rules)).toEqual({
+		kind: "providerDenied",
+		provider: "blocked",
+	});
+	expect(restrictionNotice("demo/beta", rules)).toEqual({
+		kind: "modelDenied",
+		model: "demo/beta",
+	});
+	expect(restrictionNotice("demo/beta-plus", rules)).toBeUndefined();
+	expect(
+		assess(
+			"demo/beta-plus",
+			"xhigh",
+			{ ...access, supported: ["high", "xhigh"] },
+			rules,
+		),
+	).toBeNull();
 });

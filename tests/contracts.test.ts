@@ -3262,7 +3262,7 @@ test("a forbidden shared assignment is diagnosed separately from the personal fo
 	try {
 		const edit = await card();
 		const view = await edit("p", "\x1b[B", "\x1b[B", "\r", ...selectBeta);
-		expect(view).toContain("Model denied");
+		expect(view).toContain("🔒 Project blocks this model");
 		expect(view).toContain("demo/beta");
 		const kept = await edit(esc, esc);
 		expect(kept).toMatch(/Model +demo\/alpha +demo\/alpha\n +Personal · Role/);
@@ -5280,7 +5280,7 @@ test("an older model preview cannot replace the last typed choice; provider deni
 		await older;
 		expect(await press(enter)).toContain("demo/small");
 		expect(await press("m", "\x15", "blocked", enter)).toContain(
-			"Provider denied",
+			"🔒 Project blocks provider blocked",
 		);
 		expect(await press(esc, esc, "s", enter)).toContain("demo/small");
 		await press(enter);
@@ -6510,7 +6510,8 @@ test("End in an unfiltered picker shows the denied provider and preserves the ex
 			endKey,
 		);
 		expect(last).toContain("› blocked/no");
-		expect(last).toContain("Provider denied");
+		expect(last).toContain("🔒 Project blocks provider");
+		expect(last).toMatch(/provider +│\n│ +blocked/);
 		expect(last).toContain("🔒");
 		expect(await press(enter)).toBe(last);
 		expect(await press(esc)).toContain("off");
@@ -6793,7 +6794,7 @@ test("session mask cannot hide a prohibited personal selection in the menu", asy
 			),
 		);
 		const denied = await press(enter, "m", endKey);
-		expect(denied).toContain("Model denied");
+		expect(denied).toContain("🔒 Project blocks this model");
 		expect(await press(enter)).toEqual(denied);
 		expect(await press(esc, "s")).toContain("Save changes");
 		expect(existsSync(file)).toBe(false);
@@ -7293,7 +7294,7 @@ test("a forbidden original model is not a shortcut around picker restrictions", 
 		);
 		await press(enter, ...selectBeta);
 		expect(await press("m", "\x15", "original", enter)).toContain(
-			"Model denied",
+			"🔒 Project blocks this model",
 		);
 		expect(await press(esc, esc, "s")).toContain("demo/beta");
 	} finally {
@@ -10738,4 +10739,450 @@ test("connected CLI validates its own project and replaces inherited session inp
 		kind: "allowed",
 		model: { scope: "session", source: "role" },
 	});
+});
+
+const policyFile = join(cwd, ".pi/agent-models.rules.json");
+function policy(deniedProviders: string[], deniedModels: string[]) {
+	const raw =
+		JSON.stringify({ version: 1, deniedProviders, deniedModels }, null, 2) +
+		"\n";
+	writeFileSync(policyFile, raw);
+	return raw;
+}
+function restrictedRoster(defaults = { model: "other/family/a" }) {
+	const { file } = editing();
+	const app = wire(
+		async (actions, target) =>
+			mockFacts({
+				model:
+					actions.model.action === "send"
+						? actions.model.value
+						: defaults.model,
+				thinking:
+					actions.thinking.action === "send" ? actions.thinking.value : "low",
+			})(actions, target),
+		async () => ["other/family/a", "other/b", "demo/beta", "demo/beta-plus"],
+	);
+	const { role, ...list } = input;
+	const data = {
+		...list,
+		protocolVersion: 2 as const,
+		catalog: {
+			architect: "strong",
+			reviewer: "strong",
+			auditor: "strong",
+			writer: "strong",
+		},
+		assignments: {
+			project: {
+				groups: { strong: { model: "other/family/a", thinking: "high" } },
+				roles: {
+					auditor: { model: "demo/beta" },
+					writer: { model: "demo/beta-plus" },
+				},
+			},
+		},
+	};
+	return { file, app, data, role };
+}
+test("current restrictions survive search and folding; replacing one model releases only that role", async () => {
+	const { file, app, data, role } = restrictedRoster();
+	const raw = policy(["other"], ["demo/beta"]);
+	try {
+		const { press, size, frame } = terminal(
+			await app.menu(data, "en"),
+			104,
+			36,
+		);
+		for (const screen of [
+			frame(),
+			await press("writer"),
+			await press("zzz"),
+			await press(esc, "\x1b[D"),
+		]) {
+			expect(screen).toContain("Cannot launch: 3 of 4.");
+			for (const name of ["architect", "reviewer"])
+				expect(screen).toContain(`${name} · 🔒 Project blocks provider other`);
+			expect(screen).toContain(
+				"auditor · 🔒 Project blocks this model · demo/beta",
+			);
+			expect(screen).not.toContain("writer · 🔒");
+		}
+		const card = await press("\x1b[C", down, enter);
+		expect(card).toContain("architect · 🔒 Project blocks provider other");
+		expect(card.indexOf("Project blocks provider other")).toBeLessThan(
+			card.indexOf("Selection"),
+		);
+		expect(card).toContain("Choose an allowed model.");
+		const choices = await press(enter);
+		expect(choices).toContain("› Current choice unavailable");
+		expect(choices).not.toContain("✓");
+		for (const key of [homeKey, down]) {
+			const blocked = await press(key);
+			expect(blocked).not.toContain("Enter Select");
+			expect(await press(enter)).toBe(blocked);
+		}
+		const filtered = await press("other");
+		expect(filtered.match(/Project blocks provider other/g)).toHaveLength(2);
+		expect(await press("\x1bOM")).toBe(filtered);
+		const draft = await press(esc, "beta", endKey, enter);
+		expect(draft).toContain(
+			"Now · architect · 🔒 Project blocks provider other",
+		);
+		expect(draft).toContain("demo/beta-plus");
+		expect(draft).toContain("After saving");
+		expect(existsSync(file)).toBe(false);
+		const after = await press("s", enter, enter);
+		expect(after).toContain("Cannot launch: 2 of 4.");
+		expect(after).not.toContain("architect · 🔒");
+		expect(JSON.parse(readFileSync(file, "utf8")).roles.architect).toEqual({
+			model: "demo/beta-plus",
+		});
+		expect(await app.api.resolveLaunch({ ...data, role })).toMatchObject({
+			kind: "allowed",
+			model: { value: "demo/beta-plus", scope: "personal" },
+			thinking: { value: "high", scope: "project", source: "group" },
+		});
+		expect(readFileSync(policyFile, "utf8")).toBe(raw);
+		size.width = 38;
+		size.height = 16;
+		expect(frame()).toContain("Cannot launch: 2 of 4.");
+	} finally {
+		rmSync(policyFile);
+	}
+});
+test("a hidden project ID banned after confirmation stays in the draft; the actual launch remains allowed", async () => {
+	const { file, app, data, role } = restrictedRoster();
+	writeFileSync(
+		file,
+		JSON.stringify({ ...emptyPersonal, roles: { architect: pair } }),
+	);
+	policy([], []);
+	try {
+		const { press } = terminal(await app.menu(data, "en"), 104, 36);
+		const shared = join(cwd, ".pi/agent-models.json");
+		await press(enter, "p", down, down, enter, "m", "beta", enter, "s", enter);
+		policy([], ["demo/beta"]);
+		const refused = await press(enter);
+		expect(refused).toContain(
+			"Draft · architect · 🔒 Project blocks this model · demo/beta",
+		);
+		expect(refused).toContain("› Save changes");
+		expect(refused).toMatch(/Save to +Shared project settings/);
+		expect(existsSync(shared)).toBe(false);
+		expect(await app.api.resolveLaunch({ ...data, role })).toMatchObject({
+			kind: "allowed",
+			model: { value: "demo/alpha", scope: "personal" },
+		});
+		expect(await press("m", "\x15", "beta", enter)).toContain(
+			"Project blocks this model",
+		);
+	} finally {
+		rmSync(policyFile);
+	}
+});
+test("unknown Pi under restrictions is not a confirmed project denial and editor metadata stays private", async () => {
+	editing();
+	const app = wire(undefined, async () => ["demo/beta"]);
+	const { role, ...list } = input;
+	const data = { ...list, assignments: {} };
+	policy(["other"], []);
+	try {
+		const { frame, press } = terminal(await app.menu(data, "en"), 104, 36);
+		expect(frame()).toContain(
+			"architect · 🔒 Cannot verify the model against project rules",
+		);
+		expect(await press(enter)).toContain(
+			"Cannot verify the model against project rules",
+		);
+		expect(await app.api.preview({ ...data, role })).toEqual({
+			kind: "preview",
+			...version,
+			current: {
+				model: { scope: null, source: "unset", value: null, preset: null },
+				thinking: { scope: null, source: "unset", value: null, preset: null },
+				reason: "Unverified child pair",
+				fix: "Verify the child model and Thinking.",
+			},
+			proposed: null,
+		});
+	} finally {
+		rmSync(policyFile);
+	}
+});
+
+test("restriction pages remain reachable in both directions beside a named preset with no matches", async () => {
+	const { app, data, file } = restrictedRoster();
+	const names = Array.from({ length: 10 }, (_, i) => `agent-${i}`);
+	const catalog = Object.fromEntries(names.map((name) => [name, "strong"]));
+	writeFileSync(
+		file,
+		JSON.stringify({
+			...emptyPersonal,
+			version: 2,
+			permanent: { kind: "named", id: "p" },
+			presets: { p: { name: "Atlas", groups: {}, roles: {} } },
+		}),
+	);
+	policy(["other"], []);
+	try {
+		const { press } = terminal(await app.menu({ ...data, catalog }, "en"));
+		const first = await press("zzz");
+		expect(first).toContain("Cannot launch: 10 of 10.");
+		let page = first;
+		for (const key of [pgDown, pgUp]) {
+			const pages = [page];
+			for (let i = 0; i < 20; i++) {
+				page = await press(key);
+				if (page === pages.at(-1)) break;
+				pages.push(page);
+			}
+			for (const name of names)
+				expect(pages.join("\n")).toContain(`${name} · 🔒`);
+			expect(pages.join("\n")).toContain("Atlas");
+		}
+		expect(page).toEqual(first);
+	} finally {
+		rmSync(policyFile);
+	}
+});
+
+test.each([
+	[
+		"untrusted",
+		"Child project trust not verified",
+		"Confirm trust for the child project.",
+	],
+	[
+		"failed",
+		"Child verification failed",
+		"Check the child profile and settings.",
+	],
+])(
+	"restriction notice retains the %s verification reason and remedy",
+	async (failure, reason, fix) => {
+		editing();
+		const app = wire(async (actions, target) => {
+			if (failure === "failed") throw Error("verification failed");
+			const facts = await mockFacts(pair)(actions, target);
+			return facts && { ...facts, trusted: false };
+		});
+		const { role: _, ...list } = input;
+		policy(["other"], []);
+		try {
+			const { press } = terminal(
+				await app.menu({ ...list, assignments: {} }, "en"),
+				104,
+				36,
+			);
+			const card = await press(enter);
+			expect(card).toContain("Cannot verify the model against project rules");
+			expect(card).toContain(reason);
+			expect(card).toContain(fix);
+			expect(card).not.toContain("Choose an allowed model.");
+		} finally {
+			rmSync(policyFile);
+		}
+	},
+);
+
+test("ordinary picker locks a newly denied Pi forecast under unchanged rules", async () => {
+	const defaults = { model: "other/family/a" };
+	const { app, data, file } = restrictedRoster(defaults);
+	policy([], ["other/b"]);
+	try {
+		const { press } = terminal(await app.menu(data, "en"), 104, 36);
+		await press(enter, enter);
+		defaults.model = "other/b";
+		const blocked = await press(homeKey);
+		expect(blocked).toContain("› Use Pi’s default model");
+		expect(blocked).not.toContain("Enter Select");
+		expect(blocked).toMatch(
+			/› Use Pi’s default model.*\n.*🔒 Project blocks this model/,
+		);
+		expect(await press(enter)).toEqual(blocked);
+		expect(await press(esc)).not.toContain("Draft");
+		expect(existsSync(file)).toBe(false);
+	} finally {
+		rmSync(policyFile);
+	}
+});
+
+test("a newly denied group replacement lists affected members but not allowed overrides", async () => {
+	const { app, data } = restrictedRoster();
+	policy([], []);
+	try {
+		const { press } = terminal(await app.menu(data, "en"), 160, 49);
+		await press(
+			up,
+			enter,
+			"p",
+			down,
+			down,
+			enter,
+			"m",
+			"other/b",
+			enter,
+			"s",
+			enter,
+		);
+		policy([], ["other/b"]);
+		const refused = await press(enter);
+		expect(refused).toContain("› Save changes");
+		expect(refused).toMatch(/Save to +Shared project settings/);
+		for (const name of ["strong", "architect", "reviewer"])
+			expect(refused).toContain(
+				`Draft · ${name} · 🔒 Project blocks this model · other/b`,
+			);
+		for (const name of ["auditor", "writer"])
+			expect(refused).not.toContain(`${name} · 🔒`);
+		expect(await press(enter)).toEqual(refused);
+		expect(existsSync(join(cwd, ".pi/agent-models.json"))).toBe(false);
+	} finally {
+		rmSync(policyFile);
+	}
+});
+
+test("restricted group default explains a Thinking-only save refusal without counting allowed members", async () => {
+	const { app, data } = restrictedRoster();
+	policy(["other"], []);
+	try {
+		const { frame, press } = terminal(
+			await app.menu({ ...data, catalog: { writer: "strong" } }, "en"),
+			160,
+			49,
+		);
+		expect(frame()).not.toContain("Cannot launch:");
+		const draft = await press(
+			up,
+			enter,
+			"p",
+			down,
+			down,
+			enter,
+			"t",
+			homeKey,
+			down,
+			down,
+			enter,
+			"s",
+		);
+		expect(draft).toContain("Draft");
+		expect(draft).toContain("› Save changes");
+		expect(draft).not.toContain("writer · 🔒");
+		expect(draft).toContain("Group: strong · 🔒 Project blocks provider other");
+		expect(await press(enter)).toEqual(draft);
+	} finally {
+		rmSync(policyFile);
+	}
+});
+
+test.each(["inline", "dialog"])(
+	"restricted member reset is disabled %s but undo can restore a prohibited original",
+	async (path) => {
+		const { app, data } = restrictedRoster();
+		const reset = path === "inline" ? [endKey, up, up, up] : ["u", endKey];
+		policy(["other"], []);
+		try {
+			const { press, panel } = terminal(await app.menu(data, "en"), 160, 49);
+			const blocked = await press(up, enter, "p", down, down, enter, ...reset);
+			expect(blocked).toMatch(
+				/› Remove (individual settings|override) · writer/,
+			);
+			expect(blocked.slice(blocked.indexOf("› Remove"))).toContain(
+				"Project blocks provider other",
+			);
+			expect(blocked).not.toContain("Enter Select");
+			expect(await press(enter)).toEqual(blocked);
+			panel.dispose();
+			policy([], ["demo/beta-plus"]);
+			const fresh = terminal(await app.menu(data, "en"), 160, 49);
+			const undo = await fresh.press(
+				up,
+				enter,
+				"p",
+				down,
+				down,
+				enter,
+				...reset,
+				enter,
+				...reset,
+			);
+			expect(undo).toContain("› Undo reset · writer");
+			expect(undo).toContain("Enter Select");
+			expect(await fresh.press(enter)).toContain("No changes");
+		} finally {
+			rmSync(policyFile);
+		}
+	},
+);
+
+test.each([true, false])(
+	"ordinary restricted inheritance uses the focused method (group blocked: %s)",
+	async (groupBlocked) => {
+		const { app, data, file } = restrictedRoster();
+		data.assignments.project.groups.strong.model = "demo/beta";
+		writeFileSync(
+			file,
+			JSON.stringify({
+				...emptyPersonal,
+				roles: { architect: { model: "other/b" } },
+			}),
+		);
+		policy([], [groupBlocked ? "demo/beta" : "other/family/a"]);
+		try {
+			const { press } = terminal(await app.menu(data, "en"), 104, 36);
+			const blocked = await press(
+				enter,
+				enter,
+				homeKey,
+				...(groupBlocked ? [down] : []),
+			);
+			expect(blocked).toContain(
+				groupBlocked ? "› Use group model" : "› Use Pi’s default model",
+			);
+			expect(blocked).toContain("🔒 Project blocks this model");
+			expect(blocked).not.toContain("Enter Select");
+			expect(await press(enter)).toEqual(blocked);
+			expect(blocked).toContain("Model: demo/beta · Project · Group: strong");
+			const allowed = await press(groupBlocked ? up : down);
+			expect(allowed).toContain(
+				groupBlocked ? "› Use Pi’s default model" : "› Use group model",
+			);
+			expect(allowed).toContain("Enter Select");
+			const draft = await press(enter);
+			expect(draft).toContain("Draft");
+			expect(draft).toContain(groupBlocked ? "other/family/a" : "demo/beta");
+			expect(draft).toContain(
+				groupBlocked ? "Personal · Role · Pi" : "Project · Group: strong",
+			);
+		} finally {
+			rmSync(policyFile);
+		}
+	},
+);
+
+test("group warnings use the member forecasts, and disabled methods cannot be applied through Reset", async () => {
+	const { app, data, file } = restrictedRoster();
+	policy(["other"], ["demo/beta"]);
+	try {
+		const { press } = terminal(await app.menu(data, "en"), 104, 36);
+		const card = await press(up, enter);
+		for (const name of ["architect", "reviewer", "auditor"])
+			expect(card).toContain(`${name} · 🔒`);
+		expect(card).not.toContain("writer · 🔒");
+		const choices = await press("m", "other");
+		expect(choices.match(/Project blocks provider other/g)).toHaveLength(2);
+		expect(await press(enter)).toEqual(choices);
+		const allowed = await press(esc, "plus", enter);
+		expect(allowed).toContain("Draft");
+		expect(await press("r")).toEqual(allowed);
+		const defaults = await press(endKey, up, up, enter);
+		expect(defaults).toContain("🔒 Project blocks provider other");
+		expect(defaults).not.toContain("Enter Select");
+		expect(await press(enter)).toEqual(defaults);
+		expect(existsSync(file)).toBe(false);
+	} finally {
+		rmSync(policyFile);
+	}
 });

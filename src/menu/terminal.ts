@@ -1,4 +1,20 @@
+import type { RestrictionNotice } from "../application/index.js";
 import en from "./en.js";
+
+export function restrictionLabel(
+	t: typeof en,
+	notice: RestrictionNotice,
+	showModel = false,
+) {
+	switch (notice.kind) {
+		case "providerDenied":
+			return `🔒 ${t.blocksProvider} ${notice.provider}`;
+		case "modelDenied":
+			return `🔒 ${t.blocksModel}` + (showModel ? ` · ${notice.model}` : "");
+		case "unverifiedModel":
+			return `🔒 ${t.unverifiedModel}`;
+	}
+}
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 // Pi is type-only. Unicode East_Asian_Width W/F outside emoji presentation,
