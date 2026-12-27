@@ -59,7 +59,7 @@ Private plans are not part of the public checkout.
 
 ## Running and verifying
 
-- TODO: verify the local TypeScript check command once the build manifest exists.
+- See CONTRIBUTING.md for verified local check commands.
 - Start domain, storage, recovery, public API and bug-fix work with a test
   that fails for the expected reason. Run it after the fix and after refactoring.
 - Test modules independently through their interfaces and test their

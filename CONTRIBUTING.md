@@ -79,6 +79,8 @@ No global package, provider key or private tools are needed.
   Without a prior report or build, that measurement is the initial baseline.
   Explain coverage drops or add tests. Investigate sustained slowdowns and
   resolve or justify analysis warnings before merge.
+- Run only one coverage-producing check per working copy.
+  Use separate checkouts for concurrent coverage runs.
 
 ## Architecture
 
