@@ -938,6 +938,83 @@ def external_change(ru):
 sizes = [(38, 16), (66, 20), (83, 27), (104, 36), (160, 49)]
 
 
+def verify_recovery():
+    rules = Path('.pi/agent-models.rules.json')
+    shared = Path('.pi/agent-models.json')
+    policy = json.dumps(dict(version=1, deniedProviders=[], deniedModels=['demo/beta']))
+    roster = {k: v for k, v in request.items() if k != 'role'}
+    roster.update(protocolVersion=2, catalog=dict(architect='strong', writer='strong'),
+                  assignments=dict(project=dict(groups=dict(strong=dict(model='demo/alpha', thinking='high')),
+                                                roles=dict(architect=dict(model='demo/beta')))))
+    def show(catalog):
+        data = dict(roster, catalog=catalog)
+        (home/'view.json').write_text(json.dumps(dict(request=data, edit=True)))
+        command('agent-models')
+
+    before = starts()
+    for language in ('ru', 'en'):
+        set_language(language)
+        ru = language == 'ru'
+        retry = '› Повторить чтение файла' if ru else '› Retry reading the file'
+        missing = 'Нет файла правил' if ru else 'No rules file'
+        absent = 'Файл правил отсутствует.' if ru else 'No rules file.'
+        loaded = 'Правила прочитаны.' if ru else 'Rules loaded.'
+        def capture(step):
+            lines = frame(terminal)[0]
+            assert len(lines) == rows and str(home) not in ''.join(lines)
+            if os.environ.get('LAB_FRAMES'):
+                print('Recovery frame:', json.dumps(dict(mode=mode, language=language,
+                      width=cols, height=rows, step=step, lines=lines), ensure_ascii=False))
+
+        for w, h in sizes:
+            resize(w, h)
+            rules.write_text('{' + '\n' * 7 + '"version":}')
+            show(roster['catalog'])
+            key(None, retry, str(rules), 'Ошибка формата в строке 8.' if ru else 'Invalid format on line 8.')
+            check_palette()
+            capture('broken')
+            key(b'\t', '› Агенты' if ru else '› Agents')
+            capture('sections')
+            key(esc, retry, str(rules))
+            capture('return')
+            rules.write_text('{}')
+            key(enter, retry, 'Ошибка формата.' if ru else 'Invalid format.')
+            capture('failed')
+            rules.write_text(policy)
+            key(enter, '›   architect', 'Не запустятся: 1 из 2.' if ru else 'Cannot launch: 1 of 2.')
+            capture('repaired')
+            assert rules.read_text() == policy
+            close()
+
+            shared.write_text('{')
+            rules.write_text('{}')
+            show(roster['catalog'])
+            key(None, retry, str(shared))
+            capture('both')
+            key(down, retry, str(rules))
+            capture('rules-focus')
+            rules.unlink()
+            key(enter, retry, absent, str(shared))
+            capture('assignments')
+            assert shared.read_text() == '{' and not rules.exists()
+            shared.unlink()
+            key(enter, '›   architect', missing if w == 38 or (ru and w == 66) else absent)
+            capture('absent')
+            close()
+
+            rules.symlink_to('missing')
+            show({})
+            key(None, retry, str(rules), 'Не удалось прочитать файл.' if ru else 'Could not read the file.')
+            capture('unreadable-empty')
+            rules.unlink()
+            rules.write_text(json.dumps(dict(version=1, deniedProviders=[], deniedModels=[])))
+            key(enter, loaded, 'Агенты не найдены' if ru else 'No agents found')
+            capture('loaded-empty')
+            close()
+    assert starts() == before and not (home/'panels').read_text()
+    print(mode, 'RU/EN rules recovery PTY frames, five sizes, no menu launches')
+
+
 def verify_restrictions():
     root = Path.cwd().resolve()
     digest = hashlib.sha256(str(root).encode()).hexdigest()
@@ -2259,6 +2336,10 @@ try:
     )
     children.append(agent)
     unchanged()
+    if os.environ.get('LAB_RECOVERY'):
+        verify_recovery()
+        unchanged()
+        sys.exit(0)
     if os.environ.get('LAB_RESTRICTIONS'):
         verify_restrictions()
         unchanged()

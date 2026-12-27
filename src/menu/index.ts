@@ -22,6 +22,7 @@ import {
 } from "../application/index.js";
 import en from "./en.js";
 import { presetLabel, presetMenu } from "./presets.js";
+import { recoveryIssues, recoveryText } from "./recovery.js";
 import ru from "./ru.js";
 import {
 	agentUnit,
@@ -489,6 +490,9 @@ export function bindMenu(operations: Operations) {
 				)
 					return [
 						restrictionLabel(t, restriction, card),
+						...(card && restriction.kind === "unverifiedModel"
+							? [t.verifyChild]
+							: []),
 						...(card ? [t.chooseModel] : []),
 					];
 				if (!reason) return [];
@@ -621,6 +625,11 @@ export function bindMenu(operations: Operations) {
 			}
 			let { response, group, fileNotice, activePreset } = initial,
 				profile = initialLanguage;
+			function readIssues(retry = false) {
+				return "rulesStatus" in response ? recoveryIssues(response, retry) : [];
+			}
+			let recovery = readIssues(),
+				retryIndex = 0;
 			let listStart: ListAnchor | undefined,
 				listHeight: number | undefined,
 				searching = false,
@@ -689,7 +698,7 @@ export function bindMenu(operations: Operations) {
 			let choice = 0,
 				modelQuery = "",
 				forecast: Editor | undefined,
-				inherited: Editor["proposed"] | undefined,
+				inherited: Editor | undefined,
 				generation = 0;
 			let settings: "menu" | "language" | undefined,
 				setting = 0,
@@ -697,7 +706,7 @@ export function bindMenu(operations: Operations) {
 				stale: "changed" | "collision" | undefined,
 				languageNotice = "";
 			let status: ((width: number) => string[]) | undefined,
-				busy: boolean | { receipt: string[] } | "loading" = false,
+				busy: boolean | { receipt: string[] } | "loading" | "rules" = false,
 				reread = false,
 				retryRefresh: MemberFocus | undefined;
 			let shownStatus: typeof status, maskedReceipt: typeof status;
@@ -868,7 +877,7 @@ export function bindMenu(operations: Operations) {
 					languageNotice = `${t.languageSaved}: ${modeName(r.mode)}`;
 				});
 			}
-			async function reload() {
+			async function reload(retry = false) {
 				const pos = position();
 				affected = [];
 				if (!session && operations.begin) {
@@ -877,6 +886,13 @@ export function bindMenu(operations: Operations) {
 					profile = state.initialLanguage;
 					t = translations(profile, language ?? state.locale);
 				} else ({ response, group, fileNotice, activePreset } = await load());
+				recovery = readIssues(retry);
+				retryIndex = 0;
+				if (retry || recovery.length) {
+					listStart = undefined;
+					disableFocused = false;
+					resetView();
+				}
 				restore(pos);
 				reread = false;
 				if (!group) previewGroup = false;
@@ -955,7 +971,12 @@ export function bindMenu(operations: Operations) {
 				value: string | undefined,
 				index = choice,
 			) {
-				const source = index === choice && forecast ? forecast : card;
+				const source =
+					index === choice && forecast
+						? forecast
+						: value === undefined && inherited
+							? inherited
+							: card;
 				return source.modelIssues.get(value);
 			}
 			async function predict(card: Editor) {
@@ -974,15 +995,23 @@ export function bindMenu(operations: Operations) {
 					const values = options(card, dialog);
 					if (!values.length) return;
 					const value = values[choice];
-					if (dialog === "model" && card.modelIssues.has(value)) return;
+					if (
+						dialog === "model" &&
+						value !== undefined &&
+						card.modelIssues.has(value)
+					)
+						return;
 					const next =
-						card.assignment[dialog] === value
+						card.assignment[dialog] === value &&
+						(dialog !== "model" || value !== undefined)
 							? card
 							: await card.edit({
 									field: dialog,
 									...(value === undefined ? {} : { value }),
 								});
-					if (generation === id) forecast = next;
+					if (generation !== id) return;
+					forecast = next;
+					if (value === undefined) inherited = next;
 				}
 			}
 			async function pick(card: Editor, field: Field) {
@@ -996,12 +1025,11 @@ export function bindMenu(operations: Operations) {
 				choice = options(card, field).indexOf(card.assignment[field]);
 				inherited = undefined;
 				const pending = predict(card);
-				const id = generation;
-				const from =
-					card.assignment[field] === undefined
-						? card
-						: await card.edit({ field });
-				if (id === generation) inherited = from.proposed;
+				if (card.assignment[field] !== undefined) {
+					const id = generation;
+					const from = await card.edit({ field });
+					if (id === generation) inherited = from;
+				}
 				await pending;
 			}
 			async function leave() {
@@ -1272,14 +1300,14 @@ export function bindMenu(operations: Operations) {
 						return;
 					}
 					if (previous === "defaults") {
+						if (moving) forecast = undefined;
 						choice = move(key, choice, 5 + Number(!!card.members.length));
 						if (
 							key !== enter ||
 							(retryRefresh && choice !== 5) ||
-							defaultIssue(card)
+							defaultIssue(forecast ?? card)
 						)
 							return;
-						dialog = undefined;
 						if (choice === 5) {
 							dialog = "member";
 							choice = 0;
@@ -1295,6 +1323,11 @@ export function bindMenu(operations: Operations) {
 										: { field },
 							)
 							.then((next) => {
+								if (defaultIssue(next)) {
+									forecast = next;
+									return;
+								}
+								dialog = undefined;
 								editor = next;
 								status = undefined;
 							});
@@ -1368,6 +1401,7 @@ export function bindMenu(operations: Operations) {
 				} else if (key === "r") {
 					if (card.modelIssues.has(undefined) || !canEdit()) return;
 					return card.edit({}).then((next) => {
+						if (next.modelIssues.has(undefined)) return;
 						editor = next;
 						status = undefined;
 						focus = lastEdit = "defaults";
@@ -1384,6 +1418,7 @@ export function bindMenu(operations: Operations) {
 				}
 				if (focus === "defaults") {
 					dialog = "defaults";
+					forecast = undefined;
 					choice = 0;
 					return;
 				}
@@ -2130,7 +2165,7 @@ export function bindMenu(operations: Operations) {
 					}
 					const disabled = issue || unavailable(card, field, values[choice]);
 					const foot = `${disabled ? "↑↓" : !forecast && values.length ? t.busy : `↑↓ ${wide ? `${t.move}  ` : ""}Enter ${values.length ? t.select : t.clear}`}  ${model && modelQuery ? `Esc ${t.clear}` : t.back}`;
-					const source = inherited?.[field];
+					const source = inherited?.proposed[field];
 					const inherit =
 						source?.source.startsWith("group") && !card.members.length
 							? model
@@ -2178,11 +2213,18 @@ export function bindMenu(operations: Operations) {
 						else body.push(...lines(label));
 						if (placeholder && v && v !== "pi") body.push(...lines(`  ${v}`));
 						if (problem) {
-							const message = warning(problem, false).join(" ");
+							const message =
+								card.members.length &&
+								(v === undefined || v === "pi") &&
+								problem.restriction?.kind === "modelDenied"
+									? restrictionLabel(t, problem.restriction, true)
+									: warning(problem, false).join(" ");
 							body.push(...wrapNotice(message, w - 2).map((s) => "  " + s));
 						}
 						if (v === undefined && inherited && (v2 || !card.activePreset)) {
-							const f = fieldLabels(inherited, card.group)[model ? 0 : 1];
+							const f = fieldLabels(inherited.proposed, card.group)[
+								model ? 0 : 1
+							];
 							body.push(...lines(`  ${f.label} · ${f.source}`));
 						}
 						if (problem && i === choice) focusEnd = body.length;
@@ -2353,7 +2395,7 @@ export function bindMenu(operations: Operations) {
 						return view;
 					}
 					if (dialog === "defaults") {
-						const denied = defaultIssue(card);
+						const denied = defaultIssue(forecast ?? card);
 						return choices(
 							[
 								cut(title),
@@ -2807,8 +2849,93 @@ export function bindMenu(operations: Operations) {
 					if (h <= 7) return [...compact.slice(0, h - 1), hint].slice(-h);
 					return footer(compact, [`${pager}  ${hint}`]);
 				}
+				const linked = "linkedWorktree" in response && response.linkedWorktree;
+				const ruleState =
+					"rulesStatus" in response ? response.rulesStatus : undefined;
+				const ruleResult =
+					ruleState === "absent"
+						? t.rulesAbsent
+						: ruleState === "loaded"
+							? t.rulesLoaded
+							: "";
+				function recoveryView(
+					issues: Message[] = [],
+					summary = "",
+					denied: string[] = [],
+				) {
+					const body: ListLine[] = [];
+					const add = (text: string, tone: Tone) => {
+						for (const row of wrapNotice(text.replace(/\p{Cc}/gu, "?"), w))
+							body.push(line([part(row, tone)]));
+					};
+					if (ruleResult) add(ruleResult, "accent");
+					let at = 0;
+					for (const [index, issue] of recovery.entries()) {
+						if (index) body.push(line([part(bar, "edge")]));
+						for (const text of recoveryText(t, issue, linked))
+							add(text, "warn");
+						const selected = index === retryIndex;
+						if (selected) at = body.length;
+						body.push(
+							line(
+								[part(option(t.retryFile, selected), "accent", selected)],
+								selected ? "focus" : "bg",
+							),
+						);
+					}
+					for (const message of info) add(message, "warn");
+					if (
+						response.kind === "denied" &&
+						response.reason === errors.catalog[0]
+					)
+						for (const text of warning(response, true)) add(text, "warn");
+					if (
+						"fileNotice" in response &&
+						response.fileNotice?.code === "copyFailed"
+					) {
+						add(t.copyFailed, "warn");
+						add(response.fileNotice.address, "warn");
+					}
+					for (const [, message] of issues) add(message, "warn");
+					if (response.kind === "list") {
+						if (!response.groups.length && !issues.length) {
+							add(t.empty, "accent");
+							add(t.hint, "sub");
+						} else if (response.groups.length) {
+							body.push(line([part(bar, "edge")]));
+							if (summary) add(summary, "warn");
+							for (const reason of denied) add(reason, "warn");
+							for (const row of rows)
+								add(
+									`${row.role} · ${row.current.model.value ?? t.unknown} · ${row.current.thinking.value ?? t.unknown}`,
+									"sub",
+								);
+						}
+					}
+					const room = h - 3;
+					range = listWindow(
+						Array.from({ length: body.length + 1 }, (_, i) => i),
+						room,
+						at,
+						listStart,
+					);
+					const label =
+						body.length > room
+							? `${pager} ${range.offset + 1}–${range.end}/${body.length}`
+							: "";
+					const hint = range.hidden
+						? `Enter ${t.focus}`
+						: `↑↓ Enter ${t.select}`;
+					return [
+						line([part(tabs, "accent", true)]),
+						line([part(bar.slice(measure(label)), "edge"), part(label, "sub")]),
+						...body.slice(range.offset, range.end),
+						listKeys(`${hint}  Esc ${t.listExit}`),
+					];
+				}
 				function listView() {
 					if (response.kind === "denied") {
+						if (recovery[retryIndex]) return recoveryView();
 						const what =
 							response.reason === errors.invalid[0]
 								? [t.invalid]
@@ -2821,6 +2948,7 @@ export function bindMenu(operations: Operations) {
 								? [permanent(activePreset), `${t.card}: ${response.role}`]
 								: []),
 							...what,
+							...(ruleResult ? wrapNotice(ruleResult, w) : []),
 							...(affected.length
 								? [`${t.affected}: ${affected.join(", ")}`]
 								: []),
@@ -2875,15 +3003,30 @@ export function bindMenu(operations: Operations) {
 							? [`${role} · ${restrictionLabel(t, current.restriction, true)}`]
 							: [],
 					);
-					const policy = denied.length
+					const summary = denied.length
 						? `${wide ? t.projectRestrictions + " · " : ""}${t.cannotLaunch} ${denied.length} ${t.of} ${roster.length}.`
 						: "";
-					const policyRows = denied.map((text) => wrapWords(text, w));
+					if (recovery[retryIndex])
+						return recoveryView(issues, summary, denied);
+					const failure = typeof ruleState === "object" ? ruleState : undefined;
+					const retryHint = `${disable ? "Home ↑" : "Home"} · ${t.retryFile}`;
+					const policy = failure ? retryHint : summary;
+					if (recovery.length && !failure)
+						messages.unshift(["restrictions", retryHint]);
+					const policyRows = failure
+						? recoveryText(t, failure, linked).map((text) =>
+								wrapNotice(text, w),
+							)
+						: denied.map((text) => wrapWords(text, w));
 					const policyLines = policyRows.flat();
 					let errorsList = [...messages, ...issues].flatMap(([section, text]) =>
 						continuationLines(
 							section,
-							section === "status" ? wrapWords(text, w) : lines(text),
+							section === "restrictions"
+								? wrapNotice(text, w)
+								: section === "status"
+									? wrapWords(text, w)
+									: lines(text),
 						),
 					);
 					const searchLine =
@@ -2980,14 +3123,18 @@ export function bindMenu(operations: Operations) {
 											]),
 									...(busy ? [] : [action(t.retryRead)]),
 								];
-						const hint = disableFocused
+						let hint = disableFocused
 							? "Enter " + t.turnOff + "  " + t.back
 							: query
 								? `↑↓ ${wide ? `${t.move}  ` : ""}Enter ${t.select}  ${closeHint}`
 								: t.dismiss;
 						// Only diagnostics scroll. The sole command stays visible and active.
 						const room = h - head.length - before.length - after.length - 2;
-						let divider = bar;
+						let divider = ruleResult
+							? measure(ruleResult) <= w
+								? ruleResult
+								: t.rulesMissing
+							: bar;
 						if (problems.length > room) {
 							const bounds = listWindow(
 								Array.from({ length: problems.length + 1 }, (_, i) => i),
@@ -2998,7 +3145,15 @@ export function bindMenu(operations: Operations) {
 							);
 							range = { ...bounds, hidden: false };
 							const label = `${pager} ${bounds.offset + 1}–${bounds.end}/${problems.length}`;
-							if (!busy) divider = bar.slice(measure(label)) + label;
+							if (!busy) {
+								const result =
+									ruleState === "absent" ? t.rulesMissing : ruleResult;
+								divider = bar.slice(measure(label)) + label;
+								if (result && measure(result + label) < w)
+									divider = pair(result, label, w);
+								else if (result && measure(hint + result) < w)
+									hint = pair(hint, result, w);
+							}
 						}
 						return [
 							...head,
@@ -3022,6 +3177,8 @@ export function bindMenu(operations: Operations) {
 						pad(id, col) + pad(a, levelWidth) + b;
 					const heading = columns(`  ${t.heading}`, t.model, "Thinking");
 					const table: ListLine[] = [];
+					// Title, search, divider and two footer rows (one with a compact warning).
+					const listRoom = h - 5 - extraHeader + Number(compactWarning);
 					const slots = { model: 1, thinking: 1 };
 					// Reserve space from the whole catalog, including hidden members.
 					if (!wide) {
@@ -3040,14 +3197,18 @@ export function bindMenu(operations: Operations) {
 								break;
 						}
 					}
-					// Title, search, divider and two footer rows. Wide lists also have
-					// a tab, next-launch explanation and column headings.
-					const bodyRoom =
-						h -
-						5 -
-						extraHeader +
-						Number(compactWarning) -
-						(wide ? 3 : slots.model + slots.thinking);
+					// Keep the name, up to two value rows and a denial above the sources.
+					const minimumRecord = 3 + Number(denied.length > 0);
+					const compactSources =
+						!wide && listRoom - minimumRecord < slots.model + slots.thinking;
+					if (compactSources) {
+						slots.model = 1;
+						slots.thinking = 1;
+					}
+					const sourceRows = compactSources ? 1 : 2;
+					const sourceIndent = compactSources ? 9 : 10;
+					// Wide lists have a tab, next-launch explanation and column headings.
+					const bodyRoom = listRoom - (wide ? 3 : slots.model + slots.thinking);
 					const capacity = bodyRoom - Number(errorsList.length > 0);
 					const starts = [0];
 					if (!policyFits)
@@ -3124,17 +3285,19 @@ export function bindMenu(operations: Operations) {
 									overflow.push(row);
 						}
 						const notices =
-							activePreset && !v2
-								? wide
-									? []
-									: [t.presetProtocol]
-								: d?.restriction
-									? countLabel
+							failure && d?.reason === errors[failure.error][0]
+								? []
+								: activePreset && !v2
+									? wide
 										? []
-										: [restrictionLabel(t, d.restriction)]
-									: d
-										? warning(d, false)
-										: [];
+										: [t.presetProtocol]
+									: d?.restriction
+										? countLabel
+											? []
+											: [restrictionLabel(t, d.restriction)]
+										: d
+											? warning(d, false)
+											: [];
 						let messages = d?.restriction
 							? notices.flatMap((s) => wrapNotice(s, w))
 							: lines(...notices);
@@ -3317,30 +3480,25 @@ export function bindMenu(operations: Operations) {
 									}
 								}
 								const sources = [m, l].map(
-									(f) => pad(fieldName(f.key), 10) + f.source,
+									(f) => pad(fieldName(f.key), sourceIndent) + f.source,
 								);
 								const wrapped = sources.map((text) => wrapWords(text, w));
-								if (wrapped.some((parts) => parts.length > 2)) {
+								if (wrapped.some((parts) => parts.length > sourceRows)) {
 									const full = wrapped.flat();
 									if (block.length + full.length <= recordRoom) {
 										for (const text of full) emit(part(text, "sub"));
 									} else {
-										more("modelSource", wrapped[0] ?? [], 10);
-										more("thinkingSource", wrapped[1] ?? [], 10);
+										more("modelSource", wrapped[0] ?? [], sourceIndent);
+										more("thinkingSource", wrapped[1] ?? [], sourceIndent);
 									}
 								}
 								if (selected)
-									pinned = wrapped.map((parts, i) =>
-										parts.length <= 2
-											? parts
-											: [
-													parts[0] ?? "",
-													ellipsize(
-														sources[i]?.slice(parts[0]?.length) ?? "",
-														w,
-													),
-												],
-									);
+									pinned = wrapped.map((parts, i) => {
+										if (parts.length <= sourceRows) return parts;
+										const first = parts.slice(0, sourceRows - 1);
+										const rest = sources[i]?.slice(first.join("").length) ?? "";
+										return [...first, cut(rest)];
+									});
 							}
 							for (const message of messages) emit(part(message, "warn"));
 						}
@@ -3405,7 +3563,7 @@ export function bindMenu(operations: Operations) {
 										[
 											part(
 												pinned[i]?.[j] ??
-													(j ? "" : pad(fieldName(key), 10) + "—"),
+													(j ? "" : pad(fieldName(key), sourceIndent) + "—"),
 												i ? "violet" : "ink",
 											),
 										],
@@ -3413,10 +3571,22 @@ export function bindMenu(operations: Operations) {
 									),
 								);
 						}
-					if (!compactWarning)
+					if (!compactWarning) {
+						const result =
+							ruleState === "absent" && measure(t.difference + ruleResult) >= w
+								? t.rulesMissing
+								: ruleResult;
+						const legend =
+							measure(t.difference + result) < w
+								? t.difference
+								: t.shortDifference;
 						foot.push(
-							line([part("◆ ", "warn"), part(t.difference.slice(2), "sub")]),
+							line([
+								part("◆ ", "warn"),
+								part(pair(legend.slice(2), result, w - 2), "sub"),
+							]),
 						);
+					}
 					const available = h - foot.length - 1;
 					// Prefer the removal instructions over extra list rows, never over the focused record.
 					const reserve =
@@ -3564,6 +3734,8 @@ export function bindMenu(operations: Operations) {
 						range,
 					};
 				}
+				if (busy === "rules")
+					return { view: [t.title, ...wrapNotice(t.rulesChecking, w)], range };
 				const view =
 					typeof busy === "object"
 						? lines(...busy.receipt)
@@ -3658,7 +3830,7 @@ export function bindMenu(operations: Operations) {
 					!editor &&
 					!details &&
 					!settings &&
-					response.kind === "list";
+					(response.kind === "list" || !!recovery[retryIndex]);
 				// Multiple keys may arrive between Pi redraws. Resolve the same window
 				// render would show now, never the offset of a previous frame.
 				if (
@@ -3714,7 +3886,7 @@ export function bindMenu(operations: Operations) {
 				hidden = false;
 				confirmed = false;
 				let task: Promise<void> | undefined;
-				let progress: true | "loading" = true;
+				let progress: true | "loading" | "rules" = true;
 				const prediction = dialog === "model" || dialog === "thinking";
 				if (settings) task = configure(key, visible);
 				else if (
@@ -3739,7 +3911,34 @@ export function bindMenu(operations: Operations) {
 						return close();
 					}
 				} else if (details) return;
-				else if (response.kind === "denied") {
+				else if (recovery[retryIndex]) {
+					if (key === enter) {
+						listStart = undefined;
+						status = undefined;
+						progress = "rules";
+						task = reload(true);
+					} else if (direction(key) || key === home || key === end) {
+						listStart = undefined;
+						retryIndex = move(
+							key,
+							retryIndex,
+							recovery.length + Number(!!rows.length || !!singleActive()),
+						);
+						if (!recovery[retryIndex]) {
+							if (!rows.length) navigate(home);
+							else if (key === end) navigate(end);
+						}
+					}
+				} else if (
+					recovery.length &&
+					(singleActive()
+						? disableFocused && direction(key) < 0
+						: key === home || (direction(key) < 0 && cursor === 0 && onHeader))
+				) {
+					listStart = undefined;
+					disableFocused = false;
+					retryIndex = key === home ? 0 : recovery.length - 1;
+				} else if (response.kind === "denied") {
 					if (response.reason === errors.invalid[0]) return;
 					if (
 						key === enter &&
@@ -3794,7 +3993,10 @@ export function bindMenu(operations: Operations) {
 					return task
 						.catch(() => {
 							if (presets) presets.failed();
-							else status = () => [t.writeFailed];
+							else
+								status = () => [
+									progress === "rules" ? t.readFailed : t.writeFailed,
+								];
 						})
 						.finally(() => {
 							if (!prediction) busy = false;

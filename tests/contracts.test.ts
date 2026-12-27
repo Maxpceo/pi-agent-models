@@ -4367,6 +4367,52 @@ test.each([
 	},
 );
 
+test.each(["missing", "unreadable"] as const)(
+	"%s Git catalog keeps the rules warning and retry independent",
+	async (catalog) => {
+		const { app } = editing();
+		const root = mkdtempSync(join(sandbox, "catalog-"));
+		expect(spawnSync("git", ["init", "-q", root]).status).toBe(0);
+		const folder = join(root, ".pi/agents");
+		const rules = join(root, ".pi/agent-models.rules.json");
+		mkdirSync(join(root, ".pi"));
+		writeFileSync(rules, "{}");
+		if (catalog === "unreadable") writeFileSync(folder, "not a directory");
+		const request = {
+			protocolVersion: 2,
+			discovery: true,
+			cwd: catalog === "missing" ? root : join(root, ".pi"),
+			user: "demo",
+			session: "sample",
+			assignments: {},
+		} as const;
+		const { frame, press } = terminal(await app.menu(request, "en"), 104, 36);
+		const before = frame();
+		expect(before).toContain("Catalog read failed");
+		expect(before).not.toContain("No agents found");
+		expect(before.match(/\.pi\/agent-models\.rules\.json/g)).toHaveLength(1);
+		expect(before).toContain("Invalid format.");
+		expect(before).toContain("All launches and retries are paused.");
+		expect(before).toContain("› Retry reading the file");
+		rmSync(rules);
+		const after = await press(enter);
+		expect(after).toContain("No rules file. No project restrictions.");
+		expect(after).not.toContain("Retry reading the file");
+		expect(after).toContain("Catalog read failed");
+		expect(after).toContain("Enter Reload");
+		const denied = await app.api.resolveLaunch({ ...request, role: "review" });
+		expect(denied).toMatchObject({
+			kind: "denied",
+			reason: "Catalog read failed",
+		});
+		expect(denied).not.toHaveProperty("rulesStatus");
+		expect(denied).not.toHaveProperty("actions");
+		rmSync(folder, { force: true });
+		mkdirSync(folder);
+		expect(await press(enter)).toContain("No agents found");
+	},
+);
+
 test("catalog read failure, empty catalog and zero matches have separate keyboard recovery", async () => {
 	const { app } = editing();
 	const root = mkdtempSync(join(sandbox, "repair-"));
@@ -10892,9 +10938,9 @@ test("unknown Pi under restrictions is not a confirmed project denial and editor
 		expect(frame()).toContain(
 			"architect · 🔒 Cannot verify the model against project rules",
 		);
-		expect(await press(enter)).toContain(
-			"Cannot verify the model against project rules",
-		);
+		const card = await press(enter);
+		expect(card).toContain("Cannot verify the model against project rules");
+		expect(card).toContain("Verify the child model and Thinking.");
 		expect(await app.api.preview({ ...data, role })).toEqual({
 			kind: "preview",
 			...version,
@@ -10980,6 +11026,108 @@ test.each([
 			expect(card).toContain(reason);
 			expect(card).toContain(fix);
 			expect(card).not.toContain("Choose an allowed model.");
+		} finally {
+			rmSync(policyFile);
+		}
+	},
+);
+
+test.each(["model", "both", "Pi", "r"])(
+	"reset %s cannot install a newly denied Pi forecast",
+	async (method) => {
+		const defaults = { model: "other/family/a" };
+		const { app, data, file } = restrictedRoster(defaults);
+		data.assignments.project.groups.strong.model = "pi";
+		policy([], ["other/b"]);
+		try {
+			const { press } = terminal(await app.menu(data, "en"), 104, 36);
+			const draft = await press(enter, "m", "plus", enter);
+			expect(draft).toContain("Draft");
+			if (method !== "r") {
+				await press(endKey, up, up, enter);
+				if (method !== "model") await press(down, down);
+				if (method === "Pi") await press(down);
+			}
+			defaults.model = "other/b";
+			if (method === "r") expect(await press("r")).toBe(draft);
+			else {
+				const denied = await press(enter);
+				expect(denied).toContain("🔒 Project blocks this model · other/b");
+				expect(denied).not.toContain("Enter Select");
+				const kept = await press(esc);
+				expect(kept).toContain("Draft");
+				expect(kept).toContain("demo/beta-plus");
+			}
+			expect(existsSync(file)).toBe(false);
+		} finally {
+			rmSync(policyFile);
+		}
+	},
+);
+
+test.each([true, false])(
+	"focused inheritance shows the same fresh Pi ID as its lock (override: %s)",
+	async (override) => {
+		const defaults = { model: "other/family/a" };
+		const { app, data, file } = restrictedRoster(defaults);
+		data.assignments.project.groups.strong.model = "pi";
+		if (override)
+			writeFileSync(
+				file,
+				JSON.stringify({
+					...emptyPersonal,
+					roles: { architect: { model: "demo/beta-plus" } },
+				}),
+			);
+		policy([], ["other/b"]);
+		try {
+			const { press } = terminal(await app.menu(data, "en"), 104, 36);
+			await press(enter, enter, homeKey);
+			defaults.model = "other/b";
+			const blocked = await press(down);
+			expect(blocked).toContain("› Use group model");
+			expect(blocked).not.toContain("Enter Select");
+			expect(blocked).toContain(
+				"Model: other/b · Project · Group: strong · Pi",
+			);
+			expect(await press(enter)).toEqual(blocked);
+		} finally {
+			rmSync(policyFile);
+		}
+	},
+);
+
+test.each([false, true])(
+	"group inheritance checks newly exposed denied roles but not unchanged exceptions (exception: %s)",
+	async (exception) => {
+		const { app, data, file } = restrictedRoster();
+		writeFileSync(
+			file,
+			JSON.stringify({
+				...emptyPersonal,
+				groups: { strong: { model: "demo/beta-plus", thinking: "off" } },
+				roles: exception ? { auditor: { model: "demo/beta" } } : {},
+			}),
+		);
+		policy([], ["demo/beta"]);
+		try {
+			const { press } = terminal(await app.menu(data, "en"), 160, 49);
+			await press(up, enter);
+			const picker = await press("m", homeKey, down);
+			expect(picker).toContain("› Use project model");
+			if (exception) {
+				expect(picker).toContain("Enter Select");
+				expect(await press(enter)).toContain("Draft");
+			} else {
+				expect(picker).not.toContain("Enter Select");
+				expect(await press(enter)).toEqual(picker);
+				const card = await press(esc);
+				expect(await press("r")).toBe(card);
+				const reset = await press(endKey, up, up, enter, down, down);
+				expect(reset).toContain("🔒 Project blocks this model · demo/beta");
+				expect(await press(enter)).toBe(reset);
+				expect(await press(up, enter)).toContain("Draft");
+			}
 		} finally {
 			rmSync(policyFile);
 		}
@@ -11184,5 +11332,495 @@ test("group warnings use the member forecasts, and disabled methods cannot be ap
 		expect(existsSync(file)).toBe(false);
 	} finally {
 		rmSync(policyFile);
+	}
+});
+
+test("rules recovery distinguishes an empty document from absence and refreshes the current roster without a launch", async () => {
+	const { app, data, role } = restrictedRoster();
+	const { storage } = await import("../src/infrastructure/index.js");
+	const reads = vi.spyOn(storage, "read");
+	try {
+		const missing = await app.menu(data, "en");
+		expect(terminal(missing, 104, 36).frame()).toContain(
+			"No rules file. No project restrictions.",
+		);
+		missing.dispose();
+		policy([], []);
+		const empty = await app.menu(data, "en");
+		const loaded = terminal(empty, 104, 36).frame();
+		expect(loaded).toContain("Rules loaded.");
+		expect(loaded).not.toContain("No rules file");
+		empty.dispose();
+		writeFileSync(policyFile, '{\n"version":1,\n}');
+		const { panel, press, frame, close } = terminal(
+			await app.menu(data, "en"),
+			104,
+			36,
+		);
+		const before = frame();
+		expect(
+			before.match(/Could not check project restrictions\./g),
+		).toHaveLength(1);
+		expect(before).toContain("Invalid format on line 3.");
+		expect(before).toContain("All launches and retries are paused.");
+		expect(before).toContain("› Retry reading the file");
+		expect(await press("\t", esc)).toBe(before);
+		const gate = Promise.withResolvers<void>();
+		reads.mockClear().mockImplementationOnce(async () => {
+			await gate.promise;
+			return null;
+		});
+		const pending = panel.handleInput(enter);
+		try {
+			await panel.handleInput(enter);
+			expect(frame()).toContain("Checking project restrictions…");
+			writeFileSync(policyFile, "{}");
+		} finally {
+			gate.resolve();
+			await pending;
+		}
+		expect(reads).toHaveBeenCalledTimes(2);
+		expect(frame()).toContain("Invalid format.");
+		expect(frame()).not.toContain("line 3");
+		const raw = policy(["other"], ["demo/beta"]);
+		const after = await press(enter);
+		expect(after).toContain("›   architect");
+		expect(after).toContain("Cannot launch: 3 of 4.");
+		expect(after).not.toContain("Retry reading the file");
+		expect(readFileSync(policyFile, "utf8")).toBe(raw);
+		await press(esc);
+		expect(close).toHaveBeenCalledOnce();
+		expect(await app.api.resolveLaunch({ ...data, role })).toMatchObject({
+			kind: "denied",
+			reason: expect.stringContaining("Provider denied"),
+		});
+		expect(
+			await app.api.resolveLaunch({ ...data, role: "writer" }),
+		).toMatchObject({
+			kind: "allowed",
+			model: { value: "demo/beta-plus" },
+			thinking: { value: "high" },
+		});
+	} finally {
+		reads.mockRestore();
+		rmSync(policyFile, { force: true });
+	}
+});
+
+test("rules recovery sanitizes invalid assignments before measuring the roster", async () => {
+	const { app, data } = restrictedRoster();
+	data.assignments.project.groups.strong.model = "demo/b\tad";
+	writeFileSync(policyFile, "{");
+	try {
+		const { frame } = terminal(await app.menu(data, "en"), 104, 36);
+		expect(frame()).not.toContain("\t");
+		expect(frame()).toContain("architect · demo/b?ad · high");
+	} finally {
+		rmSync(policyFile);
+	}
+});
+
+function brokenCatalog() {
+	const root = mkdtempSync(join(sandbox, "broken-catalog-"));
+	const dir = join(root, ".pi/agents");
+	mkdirSync(dir, { recursive: true });
+	for (const name of ["a.md", "b.md"])
+		writeFileSync(
+			join(dir, name),
+			"---\nname: duplicate\ndescription: valid\n---",
+		);
+	for (let i = 0; i < 15; i++) writeFileSync(join(dir, `bad-${i}.md`), "bad");
+	return {
+		request: {
+			protocolVersion: 2,
+			discovery: true,
+			cwd: root,
+			user: "demo",
+			session: "sample",
+			assignments: {},
+		} as const,
+		file: join(root, ".pi/agent-models.rules.json"),
+	};
+}
+
+test("rules recovery keeps catalog conflicts and malformed descriptions instead of reporting an empty roster", async () => {
+	const { request, file } = brokenCatalog();
+	writeFileSync(file, "{");
+	const { frame } = terminal(await example.menu(request, "en"), 104, 36);
+	expect(frame()).toContain("› Retry reading the file");
+	expect(frame()).toContain("Name conflict: duplicate");
+	expect(frame()).toContain("Invalid description: bad-0.md");
+	expect(frame()).not.toContain("No agents found");
+});
+
+test.each(["en", "ru"] as const)(
+	"%s rules recovery keeps absence and loaded status while paging catalog diagnostics",
+	async (lang) => {
+		const { request, file } = brokenCatalog();
+		const { press, frame } = terminal(await example.menu(request, lang));
+		const absent = lang === "ru" ? "Нет файла правил" : "No rules file";
+		const loaded = lang === "ru" ? "Правила прочитаны." : "Rules loaded.";
+		for (const status of [absent, loaded]) {
+			if (status === loaded) {
+				writeFileSync(
+					file,
+					JSON.stringify({ version: 1, deniedProviders: [], deniedModels: [] }),
+				);
+				await press(enter);
+			}
+			const first = frame();
+			const next = await press(pgDown);
+			expect(next).not.toEqual(first);
+			for (const page of [first, next]) {
+				expect(page).toMatch(/PgUp\/PgDn \d+–\d+\/16/);
+				expect(page).toContain(status);
+			}
+		}
+	},
+);
+
+test("rules recovery retains a failed local copy notice without another retry command", async () => {
+	const { app, data } = restrictedRoster();
+	const { storage } = await import("../src/infrastructure/index.js");
+	const copy = vi.spyOn(storage, "remember").mockResolvedValue(false);
+	const path = join(cwd, ".pi/agent-models.json");
+	writeFileSync(path, JSON.stringify(emptyPersonal));
+	writeFileSync(policyFile, "{");
+	try {
+		const { frame } = terminal(await app.menu(data, "en"), 104, 36);
+		expect(frame()).toContain("Cannot update the local copy");
+		expect(content(frame().split("\n")).join("")).toContain(path);
+		expect(frame().match(/Retry reading the file/g)).toHaveLength(1);
+	} finally {
+		copy.mockRestore();
+		rmSync(path);
+		rmSync(policyFile);
+	}
+});
+
+test("invalid Thinking cannot unlock a denied inherited project model", async () => {
+	const { app, data, file } = restrictedRoster();
+	data.assignments.project.groups.strong.thinking = "invalid";
+	writeFileSync(
+		file,
+		JSON.stringify({
+			...emptyPersonal,
+			roles: { architect: { model: "demo/beta-plus" } },
+		}),
+	);
+	policy([], ["other/family/a"]);
+	try {
+		const { press } = terminal(await app.menu(data, "en"), 104, 36);
+		const picker = await press(enter, "m", homeKey, down);
+		expect(picker).toContain("› Use group model");
+		expect(await press(enter)).toEqual(picker);
+		expect(picker).toContain("🔒 Project blocks this model");
+		expect(picker).not.toContain("Enter Select");
+		const answer = await app.api.resolveLaunch({ ...data, role: "reviewer" });
+		expect(answer).toMatchObject({
+			kind: "denied",
+			model: { source: "group", scope: "project", value: "other/family/a" },
+			reason: "Invalid Thinking",
+		});
+		expect(answer).not.toHaveProperty("actions");
+		expect(answer).not.toHaveProperty("restriction");
+	} finally {
+		rmSync(policyFile);
+	}
+});
+
+test("compact restriction list keeps the keyboard hint with a permanent model and two session Pi defaults", async () => {
+	const { app, data, file } = restrictedRoster();
+	writeFileSync(
+		file,
+		JSON.stringify({
+			...emptyPersonal,
+			version: 2,
+			presets: {},
+			permanent: { kind: "forceAllModel", model: pair.model },
+		}),
+	);
+	const session = { roles: { architect: { model: "pi", thinking: "pi" } } };
+	policy([], ["other/family/a"]);
+	try {
+		const view = await app.menu(
+			{ ...data, assignments: { ...data.assignments, session } },
+			"en",
+		);
+		const list = terminal(view, 38, 16).frame();
+		expect(list).toContain("Enter Open  Esc Exit");
+		expect(list).toContain("Home · Turn off single model");
+		expect(list).toContain("Cannot launch: 1 of 4.");
+		expect(list).toContain("›   architect");
+		expect(list).toMatch(/other\/family\/a ◆ +low/);
+		expect(list).toContain("🔒 Project blocks this model");
+		const sources = content(list.split("\n")).join(" ");
+		expect(sources).toMatch(/Model +Pi default · This session/);
+		expect(sources).toMatch(/Thinking +Pi default · This session/);
+	} finally {
+		rmSync(policyFile);
+	}
+});
+
+test("a missing Thinking source cannot unlock a denied personal group model", async () => {
+	const { app, data, file } = restrictedRoster();
+	const path = join(cwd, ".pi/agent-models.json");
+	writeFileSync(
+		file,
+		JSON.stringify({
+			...emptyPersonal,
+			roles: { architect: { model: "demo/beta-plus" } },
+			groups: { strong: { model: "demo/beta" } },
+		}),
+	);
+	writeFileSync(path, "{");
+	policy([], ["demo/beta"]);
+	try {
+		const { press } = terminal(await app.menu(data, "en"), 104, 36);
+		const picker = await press(enter, "m", homeKey, down);
+		expect(picker).toContain("› Use group model");
+		expect(picker).toContain("🔒 Project blocks this model");
+		expect(picker).not.toContain("Enter Select");
+		expect(await press(enter)).toEqual(picker);
+		const request = { ...data, role: "reviewer" };
+		const answer = await app.api.resolveLaunch(request);
+		expect(answer).toMatchObject({
+			kind: "denied",
+			model: { source: "group", scope: "personal", value: "demo/beta" },
+			thinking: { source: "unset", scope: null, value: null },
+			reason: "Invalid project settings JSON",
+		});
+		expect(answer).not.toHaveProperty("restriction");
+		expect(answer).not.toHaveProperty("actions");
+		expect(await app.api.preview(request)).not.toHaveProperty(
+			"current.restriction",
+		);
+	} finally {
+		rmSync(path);
+		rmSync(policyFile);
+	}
+});
+
+test.each([pair, { model: pair.model }])(
+	"rules recovery counts known denied personal models separately from broken project assignments: %j",
+	async (assignment) => {
+		const { app, data, file } = restrictedRoster();
+		const path = join(cwd, ".pi/agent-models.json");
+		writeFileSync(
+			file,
+			JSON.stringify({ ...emptyPersonal, roles: { architect: assignment } }),
+		);
+		writeFileSync(path, "{");
+		writeFileSync(policyFile, "{");
+		try {
+			const { press } = terminal(await app.menu(data, "en"), 104, 36);
+			policy([], [pair.model]);
+			const after = await press(down, enter);
+			expect(after).toContain("Invalid project settings JSON");
+			expect(after).toContain("› Retry reading the file");
+			expect(after).toContain("Cannot launch: 1 of 4.");
+			expect(after).toContain(
+				"architect · 🔒 Project blocks this model · demo/alpha",
+			);
+		} finally {
+			rmSync(path);
+			rmSync(policyFile);
+		}
+	},
+);
+
+test("rules recovery leaves Home and Up available to turn off a single model from the list", async () => {
+	const { app, data, file } = restrictedRoster();
+	writeFileSync(
+		file,
+		JSON.stringify({
+			...emptyPersonal,
+			version: 2,
+			presets: {},
+			permanent: { kind: "forceAllModel", model: pair.model },
+		}),
+	);
+	writeFileSync(policyFile, "{");
+	try {
+		const { frame, press } = terminal(await app.menu(data, "en"), 104, 36);
+		expect(frame()).toContain("› Retry reading the file");
+		const list = await press(down);
+		expect(list).toContain("Home · Turn off single model");
+		expect(list).toContain("Home ↑ · Retry reading the file");
+		expect(await press(up, up)).toContain("› Turn off single model");
+		expect(await press(up)).toContain("› Retry reading the file");
+		expect(await press(endKey, homeKey, enter)).toContain(
+			"Ordinary assignments",
+		);
+	} finally {
+		rmSync(policyFile);
+	}
+});
+
+test("rules recovery works without agents, across resizing and after Esc", async () => {
+	const { app, data, role } = restrictedRoster();
+	writeFileSync(policyFile, "{");
+	try {
+		const view = await app.menu({ ...data, catalog: {} }, "ru");
+		const { press, frame, size } = terminal(view);
+		expect(frame()).toContain("› Повторить чтение файла");
+		expect(frame()).toContain(".pi/agent-models.rules.json");
+		size.width = 37;
+		await press(enter);
+		size.width = 38;
+		expect(frame()).toContain("› Повторить чтение файла");
+		await press(esc);
+		expect(await app.api.resolveLaunch({ ...data, role })).toMatchObject({
+			kind: "denied",
+			reason: expect.stringContaining("Invalid project rules"),
+		});
+		const again = terminal(
+			await app.menu({ ...data, catalog: {} }, "ru"),
+			83,
+			27,
+		);
+		expect(again.frame()).toContain("Агенты не найдены");
+		rmSync(policyFile);
+		const result = await again.press(enter);
+		expect(result).toContain(
+			"Файл правил отсутствует. Ограничений проекта нет.",
+		);
+		expect(result).toContain("Агенты не найдены");
+		expect(existsSync(policyFile)).toBe(false);
+	} finally {
+		rmSync(policyFile, { force: true });
+	}
+});
+
+test.each(["rules", "assignments"])(
+	"rules recovery keeps assignment diagnostics independent: first repair %s",
+	async (first) => {
+		const { app, data, role } = restrictedRoster();
+		const path = join(cwd, ".pi/agent-models.json");
+		writeFileSync(path, "{");
+		writeFileSync(policyFile, "{}");
+		try {
+			const { press, frame } = terminal(await app.menu(data, "en"), 104, 36);
+			expect(frame()).toContain("Invalid project settings JSON");
+			expect(frame()).toContain(".pi/agent-models.json");
+			expect(frame()).toContain("All launches and retries are paused.");
+			expect(frame()).toContain(".pi/agent-models.rules.json");
+			const selected = () =>
+				frame()
+					.split("\n")
+					.findIndex((line) => line.includes("› Retry reading the file"));
+			const assignment = selected();
+			expect(assignment).toBeGreaterThan(0);
+			await press(down);
+			expect(selected()).toBeGreaterThan(assignment);
+			if (first === "rules") {
+				policy([], []);
+				const result = await press(enter);
+				expect(result).toContain("Rules loaded.");
+				expect(result).toContain("Invalid project settings JSON");
+				expect(result).toContain("› Retry reading the file");
+				expect(result).not.toContain("All launches and retries");
+				expect(readFileSync(path, "utf8")).toBe("{");
+				expect(await app.api.resolveLaunch({ ...data, role })).toMatchObject({
+					kind: "denied",
+					reason: "Invalid project settings JSON",
+				});
+				rmSync(path);
+			} else {
+				rmSync(path);
+				const result = await press(homeKey, enter);
+				expect(result).toContain("› Retry reading the file");
+				expect(result).not.toContain("Invalid project settings JSON");
+				expect(await app.api.resolveLaunch({ ...data, role })).toMatchObject({
+					kind: "denied",
+					reason: expect.stringContaining("Invalid project rules"),
+				});
+				policy([], []);
+			}
+			expect(await press(enter)).toContain("›   architect");
+		} finally {
+			rmSync(path, { force: true });
+			rmSync(policyFile, { force: true });
+		}
+	},
+);
+
+test("rules recovery identifies access and uncertain absence, never guessing from an unknown read failure", async () => {
+	const source = await import("../src/infrastructure/index.js");
+	const read = vi
+		.spyOn(source, "readRules")
+		.mockResolvedValueOnce({ error: "unreadableRules", cause: "access" })
+		.mockResolvedValueOnce({ error: "unreadableRules", cause: "uncertain" })
+		.mockRejectedValueOnce(Error("sensitive"));
+	try {
+		const { app, data } = restrictedRoster();
+		const { press, frame, size } = terminal(await app.menu(data, "en"));
+		expect(frame()).toContain("Access denied.");
+		expect(frame()).not.toContain("sensitive");
+
+		expect(content((await press(enter)).split("\n")).join(" ")).toContain(
+			"Cannot confirm that the file is absent.",
+		);
+
+		expect(await press(enter)).toContain("Could not read the file.");
+		expect(frame()).not.toMatch(/sensitive|Access denied|No rules file/);
+		expect(await press(down)).toContain("›   architect");
+		expect(frame()).not.toContain("Cannot read project rules");
+		expect(await press(homeKey)).toContain("› Retry reading the file");
+		size.width = 104;
+		size.height = 36;
+		expect(frame()).toContain("Check the file and your access");
+		policy([], []);
+		expect(await press(enter)).toContain("Rules loaded.");
+		expect(read).toHaveBeenCalledTimes(4);
+	} finally {
+		read.mockRestore();
+		rmSync(policyFile, { force: true });
+	}
+});
+
+test("rules recovery keeps a personal read error first and returns from a scrolled retry without issuing another read", async () => {
+	const { app, data, file } = restrictedRoster();
+	const { storage } = await import("../src/infrastructure/index.js");
+	const original = storage.read;
+	const reads = vi
+		.spyOn(storage, "read")
+		.mockImplementation(async (path) =>
+			path === file ? { error: "changed" } : original(path),
+		);
+	writeFileSync(policyFile, "{}");
+	try {
+		const { frame, size, press } = terminal(
+			await app.menu(data, "en"),
+			104,
+			36,
+		);
+		expect(frame()).toContain("Settings changed. Retry.");
+		expect(frame()).toContain("› Retry reading the file");
+		size.width = 38;
+		size.height = 16;
+		frame();
+		const page = await press(pgDown, pgDown);
+		expect(page).toContain("Enter Show focus");
+		expect(await press(enter)).toContain("› Retry reading the file");
+		expect(reads).toHaveBeenCalledTimes(2);
+		const warning = await press(down);
+		expect(warning).toContain("› Retry reading the file");
+		expect(warning).toContain(".pi/agent-models.rules.json");
+		policy([], []);
+		size.width = 160;
+		size.height = 49;
+		const after = await press(enter);
+		expect(content(after.split("\n")).join("")).toContain(file);
+		expect(after).toContain("Rules loaded.");
+		expect(after).toContain("Settings changed. Retry.");
+		expect(await press(endKey)).toContain("›   writer");
+		expect(frame()).toContain("Home · Retry reading the file");
+		expect(await press(homeKey)).toContain("› Retry reading the file");
+		reads.mockRestore();
+		expect(await press(enter)).toContain("›   writer");
+	} finally {
+		reads.mockRestore();
+		rmSync(policyFile, { force: true });
 	}
 });

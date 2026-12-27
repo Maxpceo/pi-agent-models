@@ -2,9 +2,19 @@
 
 ## Unreleased
 
+- Distinguish missing project rules from a valid file with empty lists.
+  A single warning explains why launches and retries are paused, even with
+  no agents. Retry the read after repairing the file outside the menu, without
+  restarting Pi. Linked worktrees identify the main worktree in repair
+  instructions. Assignment errors remain separate, even when a known model
+  is blocked and only Thinking depends on the broken file.
+- Keep prohibited inherited models disabled even when Thinking is invalid.
+  At 38×16, keep keyboard hints visible when session Pi defaults override
+  one model for all and the project blocks Pi’s model.
+
 - Show project restrictions for every affected agent, including hidden rows,
   and distinguish the current launch from a replacement draft. Model pickers
-  and member resets explain and disable restricted choices without changing
+  and resets explain and disable restricted choices without changing
   saved settings. Keep inherited values, sources and verification errors
   visible, and explain when a group default blocks saving. Check Pi’s latest
   forecast before accepting a choice and list affected members when a group

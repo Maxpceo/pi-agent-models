@@ -1,8 +1,9 @@
 import { constants, type Stats } from "node:fs";
 import { lstat, open, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
-import type { Rules } from "../domain/index.js";
+import type { RuleRead } from "../application/index.js";
 import { metadata, within } from "./paths.js";
+import { syntaxLine } from "./syntax-line.js";
 
 // The only valid document is a flat object with exactly three keys. Count
 // members before JSON.parse can collapse duplicates (including escaped keys).
@@ -23,11 +24,13 @@ function identifiers(values: unknown, pattern: RegExp): values is string[] {
 		values.every((value) => typeof value === "string" && pattern.test(value))
 	);
 }
-function parseRules(bytes: Uint8Array): Rules {
+function parseRules(bytes: Uint8Array): RuleRead {
+	let text = "";
 	try {
-		const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+		text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+		const document = JSON.parse(text);
 		if (memberCount(text) === 3) {
-			const { version, deniedProviders, deniedModels } = JSON.parse(text);
+			const { version, deniedProviders, deniedModels } = document;
 			if (
 				version === 1 &&
 				identifiers(deniedProviders, /^[a-zA-Z0-9._-]+$/) &&
@@ -35,8 +38,11 @@ function parseRules(bytes: Uint8Array): Rules {
 			)
 				return { deniedProviders, deniedModels };
 		}
-	} catch {
-		return { error: "invalidRules" };
+	} catch (error) {
+		if (error instanceof SyntaxError) {
+			const line = syntaxLine(error.message, text);
+			if (line) return { error: "invalidRules", line };
+		}
 	}
 	return { error: "invalidRules" };
 }
@@ -64,8 +70,13 @@ async function inspect(root: string, path: string, entry: Stats) {
 	};
 }
 
-export async function readRules(sharedRoot: string): Promise<Rules> {
-	const absent = { deniedProviders: [], deniedModels: [] };
+export async function readRules(sharedRoot: string): Promise<RuleRead> {
+	const absent: RuleRead = {
+		deniedProviders: [],
+		deniedModels: [],
+		absent: true,
+	};
+	const uncertain = { error: "unreadableRules", cause: "uncertain" } as const;
 	const unreadable = { error: "unreadableRules" } as const;
 	try {
 		const root = await inspect(sharedRoot, sharedRoot, await lstat(sharedRoot));
@@ -76,7 +87,7 @@ export async function readRules(sharedRoot: string): Promise<Rules> {
 		if (!folder)
 			return !(await metadata(dir)) && (await root.unchanged())
 				? absent
-				: unreadable;
+				: uncertain;
 		const parent = await inspect(sharedRoot, dir, folder);
 		if (!parent.target.isDirectory()) return unreadable;
 		const stable = async () =>
@@ -84,7 +95,7 @@ export async function readRules(sharedRoot: string): Promise<Rules> {
 		const path = join(dir, "agent-models.rules.json");
 		const entry = await metadata(path);
 		if (!entry)
-			return !(await metadata(path)) && (await stable()) ? absent : unreadable;
+			return !(await metadata(path)) && (await stable()) ? absent : uncertain;
 		const rules = await inspect(sharedRoot, path, entry);
 		if (!rules.target.isFile() || !(await stable())) return unreadable;
 		const file = await open(
@@ -114,7 +125,10 @@ export async function readRules(sharedRoot: string): Promise<Rules> {
 		} finally {
 			await file.close();
 		}
-	} catch {
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException)?.code;
+		if (code === "EACCES" || code === "EPERM")
+			return { ...unreadable, cause: "access" };
 		return unreadable;
 	}
 }

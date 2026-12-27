@@ -134,9 +134,16 @@ Provider IDs and full model IDs match exactly:
 The rules apply to inherited values too, not to Thinking levels. A missing file
 means no restrictions only when absence can be verified. Invalid JSON, missing,
 extra or repeated keys, wrong versions, unreadable files, broken links, targets
-outside the shared root and special files block launches. Repair the file or
-restore access, then retry. The core never writes rules or reuses a previous
-permission. No migration is required.
+outside the shared root and special files pause all integrated launches and
+retries in every project session. Esc does not bypass this check.
+
+Repair the file or restore access outside the menu, then press Enter on
+**Retry reading the file**. If assignments also failed, their retry appears
+first. Use ↓ to reach the rules warning. The menu refreshes the list without
+launching anything, writing rules or restarting Pi. **Rules loaded** includes
+valid files with empty lists; **No rules file** means absence was confirmed.
+Availability and Thinking compatibility still apply. The next launch checks
+the file again. No migration is required.
 
 The warning above the agent list counts all affected launches, even when you
 search or collapse a group. Use PgUp/PgDn for details. Open an agent to see
