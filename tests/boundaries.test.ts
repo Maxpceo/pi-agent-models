@@ -5,6 +5,67 @@ import { join, resolve } from "node:path";
 import { expect, test } from "vitest";
 
 test.each([
+	[
+		'import { ProjectTrustStore } from "@earendil-works/pi-coding-agent";',
+		"",
+		"startup",
+		"loader.ts",
+	],
+	[
+		'import { SettingsManager } from "@earendil-works/pi-coding-agent";',
+		"",
+		"startup",
+		"setup.ts",
+	],
+	[
+		'import { ProjectTrustStore } from "@earendil-works/pi-coding-agent";',
+		"external dependency",
+		"startup",
+		"wire.ts",
+	],
+	[
+		'import { AgentSession } from "@earendil-works/pi-coding-agent";',
+		"external dependency",
+		"startup",
+		"loader.ts",
+	],
+	[
+		'import("@earendil-works/pi-coding-agent");',
+		"external dependency",
+		"startup",
+		"setup.ts",
+	],
+	["import(path);", "dynamic dependency", "startup", "loader.ts"],
+	[
+		"async function locate(){} async function run(){ const target=await locate(); return import(target.menu); }",
+		"dynamic dependency",
+		"startup",
+		"setup.ts",
+	],
+	[
+		"async function run(locate){ const target=await locate(); return import(target.menu); }",
+		"dynamic dependency",
+		"startup",
+		"loader.ts",
+	],
+	[
+		"async function locate(){} async function run(){ const target=await locate(); return import(target.cli); }",
+		"dynamic dependency",
+		"startup",
+		"loader.ts",
+	],
+	[
+		"async function locate(){} async function run(){ let target=await locate(); return import(target.menu); }",
+		"dynamic dependency",
+		"startup",
+		"loader.ts",
+	],
+	[
+		"async function locate(){} async function run(){ const target=await locate(); await import(target.menu); return import(target.menu); }",
+		"dynamic dependency",
+		"startup",
+		"loader.ts",
+	],
 	['import "yaml";', "", "infrastructure", "catalog.ts"],
 	['import "yaml";', "external dependency yaml", "infrastructure"],
 	['import "yaml";', "external dependency yaml", "domain", "catalog.ts"],

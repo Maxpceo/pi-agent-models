@@ -27,13 +27,11 @@ Next launch · sources are shown below each value
 ↑↓ Move  Enter Open  Esc Exit                                  ←→ Group
 ```
 
-This is a development example, not an installer or a real launcher integration.
-Only the isolated test harness registers the menu and supplies verified child
-settings. It doesn't intercept launches or change the main chat or running agents.
-Agent discovery is opt-in. No consumer checkout or credentials
-are needed. The planned profile loader would expose the menu only in connected
-projects. A compatible launcher adapter would still be required. There is no
-installer. The offline menu includes a personal preset library.
+The profile loader runs in every Pi project, but opens the menu only in a
+connected, trusted project. It does not intercept launches or change the main
+chat or running agents. Launching requires a compatible adapter. Only the
+isolated example supplies verified child settings. No consumer checkout or
+credentials are needed to run it.
 
 ## Try it
 
@@ -55,6 +53,35 @@ Pi at 38×16, 66×20, 83×27, 104×36 and 160×49.
 Enter opens details, Esc returns and Esc again closes the menu. These versions describe the test
 setup, not a support matrix. For the full checks, including Git hooks, follow
 [Contributing](CONTRIBUTING.md). See [architecture and integration boundaries](CONTRIBUTING.md#architecture).
+
+## Test a local Git release
+
+No public release exists yet. Run `npm test -- tests/installation.test.ts` to
+try the [isolated installation](tests/installation.test.ts). It creates local
+Git tags with compiled entries and redirects Git to that fixture. It uses a
+temporary Pi profile, not yours. Do not point the installer at a live project.
+
+In that fixture, `RELEASE` is the absolute path to the verified tag checkout
+with `dist` already included. With Pi on PATH and persistent trust in the
+main worktree, run **one command at the project root**:
+
+```sh
+node "$RELEASE/dist/startup/install.js"
+```
+
+Type `yes` to pin the Git package in `.pi/settings.json` and add a loader
+under `extensions/agent-models` in the Pi profile. Any other answer cancels
+before Pi starts. This creates no assignments or rules. The profile contains
+no fallback core. The project package supplies the menu, ESM export and bin.
+
+Start `pi` normally and open `/agent-models` from the root or a subdirectory.
+Linked worktrees need persistent trust too and the same declaration as the
+main worktree. The loader checks active and saved trust, the project package
+path, local Git tag, checkout and version. If verification fails, check those
+before retrying. These local checks do not authenticate a publisher.
+Without standard markers outside Git, a trusted adapter must provide the same
+absolute project root and role directory before opening and launching; see
+the [example](tests/installation.test.ts). A pin alone is not a root marker.
 
 ## Find project agents
 

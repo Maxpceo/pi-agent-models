@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Test a prebuilt Git package with one opt-in installer. A profile loader
+  checks Pi trust, project paths and the main worktree's pinned release
+  before opening `/agent-models` from a root or subdirectory. A trusted
+  adapter can supply explicit paths outside Git. No release is published.
+
 - Show which agents need unreadable shared assignments, separately from
   personal settings and rules errors. Keep unverified Pi defaults distinct
   from available choices. Retry after manual repair without
