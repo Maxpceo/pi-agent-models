@@ -1007,6 +1007,14 @@ def verify_recovery():
                 key(enter, retry, str(shared))
             key(enter, retry, str(shared), 'Файл всё ещё повреждён.' if ru else 'The file is still damaged.')
             capture(step + '-retry')
+            if cols >= 66:
+                view = ' '.join(' '.join(frame(terminal)[0]).replace('│', ' ').split())
+                explanation = (
+                    'Без файла нельзя определить модель или Thinking этих агентов.'
+                    if ru else
+                    'Their model or Thinking cannot be determined without this file.'
+                )
+                assert explanation in view
             close()
             assert personal.read_text() == overrides and shared.read_text() == damaged
 
