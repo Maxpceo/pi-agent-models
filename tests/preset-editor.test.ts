@@ -491,6 +491,7 @@ test.each([true, false])(
 			const frame = panel.render(104).join("\n");
 			expect(frame).toContain("Cannot read personal settings");
 			expect(frame).toContain("Enter Reload");
+			expect(frame).toContain("detective");
 			const missing = "No rules file. No project restrictions.";
 			const loaded = "Rules loaded.";
 			expect(frame).toContain(absent ? missing : loaded);
@@ -615,6 +616,25 @@ test("single model validates hidden supplied assignments, not a paused pair unti
 		}
 	}
 });
+test("temporary single model with Pi Thinking does not need the damaged library", async () => {
+	const { app, live, state } = await setup(populated());
+	live.replace(
+		project,
+		0,
+		{},
+		{ temporary: { kind: "forceAllModel", model: "demo/alpha" }, pause: false },
+	);
+	state.readFailure = "personal";
+	const launch = () => app.resolveLaunch({ ...v2, role: "detective" });
+	expect(await launch()).toMatchObject({
+		model: { source: "forceAllModel", scope: "session" },
+		thinking: { source: "unset" },
+		actions: { thinking: { action: "omit" } },
+	});
+	state.ruleError = true;
+	expect(await launch()).toMatchObject({ kind: "denied" });
+});
+
 test("single model replaces the selection, omits unset Thinking and forecasts ordinary assignments before disabling", async () => {
 	const { owner, app, state } = await setup(populated());
 	const plan = async (scope: "personal" | "session", enable: boolean) => {
@@ -1537,6 +1557,68 @@ test("first preset save cannot publish an invalid hidden personal assignment", a
 	expect(ready.assignmentIssue?.reason).toContain("Invalid personal");
 	expect(await ready.save()).toBe("changed");
 	expect(replace).not.toHaveBeenCalled();
+});
+
+test("recovery requires a damaged target and preserves temporary selections after closing the menu", async () => {
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "recovery-")));
+	const cwd = join(home, "root");
+	vi.stubEnv("HOME", home);
+	vi.stubEnv("PI_CODING_AGENT_DIR", join(home, "profile"));
+	const live = createLiveSession();
+	try {
+		mkdirSync(join(cwd, ".pi/agents"), { recursive: true });
+		const location = await findProject({ cwd });
+		if ("error" in location) throw Error();
+		const file = location.personalFile;
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(file, JSON.stringify(populated()));
+		const input = { ...v2, cwd, catalog: { detective: "strong" } };
+		const app = createOperations(
+			"0.1.0",
+			mockFacts(pair),
+			{ findProject, readCatalog, readRules },
+			storage,
+			async () => ["demo/alpha"],
+			undefined,
+			live,
+		);
+		const session = await app.begin?.(input);
+		if (!session || "kind" in session) throw Error();
+		const lib = await session.library(input);
+		if (lib.kind !== "library") throw Error();
+		const activation = await lib.plan({ scope: "session", id: "p" });
+		if (activation.kind !== "activation") throw Error();
+		expect(await activation.save()).toBe("saved");
+		session.close();
+		const other = createOperations(
+			"0.1.0",
+			mockFacts(pair),
+			{ findProject, readCatalog, readRules },
+			storage,
+			async () => ["demo/alpha"],
+		);
+		const owner = await other.begin?.(input);
+		if (!owner || "kind" in owner) throw Error();
+		writeFileSync(file + ".bak", JSON.stringify(ordinary));
+		expect(await owner.recovery?.()).toBeNull();
+		writeFileSync(file, "{");
+		const plan = await owner.recovery?.();
+		expect(plan?.document).toEqual(ordinary);
+		expect(await plan?.save()).toBe("locked");
+		expect(readFileSync(file, "utf8")).toBe("{");
+		live.shutdown();
+		vi.stubEnv("PI_CODING_AGENT_DIR", join(home, "other"));
+		expect(await plan?.save()).toBe("changed");
+		expect(readFileSync(file, "utf8")).toBe("{");
+		vi.stubEnv("PI_CODING_AGENT_DIR", join(home, "profile"));
+		expect(await plan?.save()).toBe("saved");
+		expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(ordinary);
+		owner.close();
+	} finally {
+		live.shutdown();
+		vi.unstubAllEnvs();
+		rmSync(home, { recursive: true, force: true });
+	}
 });
 
 test("real protected publication from a subdirectory reopens at root with unchanged preview, API and CLI choices", async () => {

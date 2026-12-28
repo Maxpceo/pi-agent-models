@@ -1,5 +1,10 @@
-import { type List, rulePath } from "../application/index.js";
-import type en from "./en.js";
+import {
+	type List,
+	type RecoveryPlan,
+	rulePath,
+} from "../application/index.js";
+import en from "./en.js";
+import { targetName } from "./presets.js";
 
 type Issue =
 	| NonNullable<List["personalNotice"] | List["fileNotice"]>
@@ -14,8 +19,8 @@ export function recoveryIssues(
 	const { rulesStatus, personalNotice, fileNotice } = notices;
 	const failure = typeof rulesStatus === "object" ? rulesStatus : undefined;
 	const issues: Issue[] = [];
-	if (failure || retry) {
-		if (personalNotice) issues.push(personalNotice);
+	if (personalNotice) issues.push(personalNotice);
+	if (failure || retry || personalNotice) {
 		if (fileNotice && fileNotice.code !== "copyFailed") issues.push(fileNotice);
 		if (failure) issues.push(failure);
 	}
@@ -49,4 +54,73 @@ export function recoveryText(t: typeof en, issue: Issue, linked: boolean) {
 		t.rulesFailed,
 		`${prefix}${rulePath} · ${cause} ${t.rulesPaused} ${action}`,
 	];
+}
+
+export function backupReview(
+	t: typeof en,
+	{ document: doc, time }: RecoveryPlan,
+) {
+	const date = new Intl.DateTimeFormat(t === en ? "en-GB" : "ru-RU", {
+		dateStyle: "medium",
+		timeStyle: "long",
+	}).format(time);
+	const choice = doc.version === 2 ? doc.permanent : null;
+	const active =
+		choice?.kind === "named" && doc.version === 2
+			? doc.presets[choice.id]
+			: undefined;
+	const selected = active
+		? targetName(active.name)
+		: choice?.kind === "forceAllModel"
+			? choice.model + " · " + (choice.thinking ?? t.piDefault)
+			: t.ordinarySelection;
+	const presets = doc.version === 2 ? Object.values(doc.presets) : [];
+	const counts = (layer: Pick<typeof doc, "groups" | "roles">) =>
+		[
+			t.group + ": " + Object.keys(layer.groups).length,
+			t.role + ": " + Object.keys(layer.roles).length,
+		].join(" · ");
+	const summary = [
+		date,
+		counts(doc) + " · " + t.presets + ": " + presets.length,
+		t.backupSelection + ": " + selected,
+	];
+	const sections = [{ label: t.personal, value: counts(doc) }];
+	const field = (value?: string) =>
+		value === "pi" ? t.piDefault : (value ?? "—");
+	const layerToShow = active ?? doc;
+	let shown = choice?.kind === "forceAllModel";
+	function add(name: string, layer: Pick<typeof doc, "groups" | "roles">) {
+		for (const key of ["roles", "groups"] as const) {
+			for (const [id, pair] of Object.entries(layer[key])) {
+				const label =
+					(key === "roles" ? t.role : t.group) + ": " + targetName(id);
+				if (!shown && layerToShow === layer) {
+					summary.push(
+						label + " · " + field(pair.model) + " · " + field(pair.thinking),
+					);
+					shown = true;
+				}
+				sections.push({
+					label: name + " · " + label,
+					value:
+						t.model +
+						": " +
+						field(pair.model) +
+						" · Thinking: " +
+						field(pair.thinking),
+				});
+			}
+		}
+	}
+	add(t.personal, doc);
+	for (const preset of presets) {
+		sections.push({
+			label: t.preset + " · " + targetName(preset.name),
+			value: counts(preset),
+		});
+		add(targetName(preset.name), preset);
+	}
+	summary.push(t.replacePersonal);
+	return { summary, sections };
 }

@@ -304,6 +304,18 @@ export default {
 	rulesMissing: "No rules file",
 	shortDifference: "◆ Differs from group",
 	rulesAbsent: "No rules file. No project restrictions.",
+	restoreBackup: "Restore from backup",
+	noBackup: "No usable backup. Restore unavailable.",
+	replacePersonal:
+		"Replace personal settings for this project? Later changes will be lost.",
+	restoredPersonal: "Personal settings restored",
+	recoveryBusy:
+		"Cannot protect active presets. Close sessions using them and retry.",
+	recoveryFailed: "Restore failed. Retry reading the file.",
+	unverifiedRecovery:
+		"Could not verify the replacement. Recheck the file before retrying.",
+	backupSelection: "Permanent selection",
+	ordinarySelection: "Regular assignments",
 	retryFile: "Retry reading the file",
 	dependentPaused:
 		"Only dependent launches are paused by this file. Repair it outside the menu and retry.",

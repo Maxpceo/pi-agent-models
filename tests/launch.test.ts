@@ -4375,6 +4375,109 @@ test.each([
 	15000,
 );
 
+test("personal recovery keeps independent launch parity and never authorizes a banned backup model", async () => {
+	const t = lab();
+	const { createLiveSession } = await import("../src/application/index.js");
+	const live = createLiveSession();
+	try {
+		const cwd = join(t.cwd, "src");
+		mkdirSync(cwd);
+		const project = await findProject({ cwd });
+		if ("error" in project) throw Error();
+		t.env.EXPECTED_PROJECT = digest(t.cwd);
+		const file = project.personalFile;
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(file, "{");
+		const doc = {
+			version: 1,
+			roles: { architect: { model: alpha, thinking: "high" } },
+			groups: {},
+		};
+		writeFileSync(file + ".bak", JSON.stringify(doc));
+		const policy = join(t.cwd, ".pi/agent-models.rules.json");
+		const rules = () =>
+			writeFileSync(
+				policy,
+				JSON.stringify({
+					version: 1,
+					deniedModels: [alpha],
+					deniedProviders: [],
+				}),
+			);
+		rules();
+		const input: DiscoveryInput = {
+			protocolVersion: 2,
+			discovery: true,
+			cwd,
+			role: "architect",
+			user: "demo",
+			session: "sample",
+			catalog: { architect: "strong" },
+			assignments: {},
+		};
+		const app = wire(fixtureFacts(cwd, t.env), fixtureModels, live);
+		const attempt = async (allowed: boolean) => {
+			const before = counts(t);
+			const menu = await app.menu(input, "en");
+			const preview = await app.api.preview(input);
+			expect(menu.response).toEqual(preview);
+			menu.dispose();
+			const { answer, child } = await t.launch(app.api, input);
+			const overlay = await app.sessionOverlay(input);
+			if (overlay.kind === "denied") throw Error();
+			const cli = t.connected(input, overlay.value);
+			expect(JSON.parse(cli.reply ?? "")).toEqual(answer);
+			if (!allowed) {
+				expect(child).toBeNull();
+				expect(cli.status).toBe(1);
+				expect(counts(t)).toEqual(before);
+			} else {
+				const fields = {
+					model: { scope: "session", value: beta, source: "forceAllModel" },
+					thinking: { source: "unset", scope: null, value: "low" },
+				};
+				expect(preview).toMatchObject({ kind: "preview", current: fields });
+				expect(answer).toMatchObject({ kind: "allowed", ...fields });
+				if (!child) throw Error();
+				expect(observed(child)).toEqual([beta, "low"]);
+				expect(cli.observation.argv).toEqual([...service, "--model", beta]);
+			}
+			return answer;
+		};
+		await attempt(false);
+		live.replace(
+			project,
+			0,
+			{},
+			{ temporary: { kind: "forceAllModel", model: beta }, pause: false },
+		);
+		await attempt(true);
+		writeFileSync(policy, "{");
+		await attempt(false);
+		rules();
+		const { role: _, ...list } = input;
+		const view = await app.menu({ ...list, cwd: t.cwd }, "en");
+		try {
+			const panel = view.component(vi.fn(), vi.fn(), () => 36);
+			for (const key of ["\x1b[B", "\r", "\x1b[B", "\r"]) {
+				panel.render(104);
+				await panel.handleInput(key);
+			}
+			expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(doc);
+		} finally {
+			view.dispose();
+		}
+		await attempt(true);
+		live.replace(project, 1, {}, { temporary: null, pause: false });
+		expect(await attempt(false)).toMatchObject({
+			reason: expect.stringContaining("Model denied"),
+		});
+	} finally {
+		live.shutdown();
+		t.cleanup();
+	}
+}, 45000);
+
 test("rules recovery in two live sessions: no personal or temporary exception after preview, on start or on retry", async () => {
 	const t = lab();
 	const { createLiveSession } = await import("../src/application/index.js");

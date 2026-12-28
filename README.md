@@ -281,6 +281,14 @@ are empty. A preview `draft` still replaces all layers for
 personal saves and dependent launches; a session supplying both fields does not
 need this layer. There is no automatic recovery.
 
+For damaged personal settings, retry reading after a manual repair, or choose
+**Restore from backup** when available. Check the date, selection and details
+(PgDn). Cancel is selected by default. Confirm only if you want to replace
+all personal settings for this project. A changed file or backup stops the
+replacement. End Pi sessions using temporary named presets (including this
+one if necessary), then reopen the menu to retry.
+The backup is never used directly for launches. Project rules still apply.
+
 Keep the profile and `~/.pi/agent-models-locks/` outside Git. Saves on a local
 filesystem recheck changes under a project lock, preserve the previous valid
 bytes in `<id>.json.bak` before replacement, and rename a complete file.

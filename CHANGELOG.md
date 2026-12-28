@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Restore damaged personal settings from a verified backup after explicit
+  confirmation. Protect temporary preset references across sessions and allow
+  a session-wide model with Pi Thinking to run independently of damaged
+  personal settings when all launch checks pass.
 - Distinguish missing project rules from a valid file with empty lists.
   A single warning explains why launches and retries are paused, even with
   no agents. Retry the read after repairing the file outside the menu, without

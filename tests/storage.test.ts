@@ -52,6 +52,61 @@ afterEach(() => {
 	vi.unstubAllEnvs();
 	rmSync(home, { recursive: true, force: true });
 });
+test("personal recovery rechecks both versions, preserves the backup and respects live readers", async () => {
+	mkdirSync(dirname(file), { recursive: true });
+	const copy = file + ".bak";
+	const damaged = Buffer.from([255, 0]);
+	writeFileSync(file, damaged);
+	expect(await storage.inspectRecovery?.(project)).toBeNull();
+	writeFileSync(copy, raw);
+	const plan = await storage.inspectRecovery?.(project);
+	if (!plan) throw Error();
+	const run = () =>
+		storage.lock(project, () =>
+			plan.restore({
+				active: () => true,
+				begin: () => true,
+				published: vi.fn(),
+			}),
+		);
+	if (!storage.holdLibrary) throw Error();
+	const first = await storage.holdLibrary(project);
+	const second = await storage.holdLibrary(project);
+	first();
+	expect(await run()).toBe("locked");
+	const other = {
+		...project,
+		personalFile: join(home, "second", "projects", "other.json"),
+	};
+	mkdirSync(dirname(other.personalFile), { recursive: true });
+	writeFileSync(other.personalFile, damaged);
+	writeFileSync(other.personalFile + ".bak", raw);
+	const independent = await storage.inspectRecovery?.(other);
+	if (!independent) throw Error();
+	expect(
+		await storage.lock(other, () =>
+			independent.restore({
+				active: () => true,
+				begin: () => true,
+				published: vi.fn(),
+			}),
+		),
+	).toBe("saved");
+	second();
+	writeFileSync(copy, "{}");
+	expect(await run()).toBe("changed");
+	writeFileSync(copy, raw);
+	writeFileSync(file, "{}");
+	expect(await run()).toBe("changed");
+	writeFileSync(file, damaged);
+	chmodSync(file, 0o400);
+	expect(await run()).toBe("permission");
+	chmodSync(file, 0o600);
+	expect(await run()).toBe("saved");
+	expect(readFileSync(file, "utf8")).toBe(raw);
+	expect(readFileSync(copy, "utf8")).toBe(raw);
+});
+
 test("only absence seeds personal settings; preserve exact previous bytes and refuse stale replacement", async () => {
 	expect(await storage.read(file)).toBeNull();
 	const change = (old: string | null) =>
@@ -1096,6 +1151,92 @@ const library = {
 	presets: { p1: preset, p2: { name: "Other", roles: {}, groups: {} } },
 	permanent: { kind: "named" as const, id: "p1" },
 };
+test.each(["reader", "before", "after"])(
+	"personal recovery survives linked process termination: %s",
+	async (point) => {
+		const { main, linked, git } = testWorktrees();
+		const cwd = join(linked, "src");
+		mkdirSync(cwd);
+		const p = await findProject({ cwd: main });
+		if ("error" in p) throw Error();
+		const target = p.personalFile;
+		mkdirSync(dirname(target), { recursive: true });
+		writeFileSync(target, point === "reader" ? JSON.stringify(library) : "{");
+		writeFileSync(target + ".bak", raw);
+		const child = spawn(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				`
+		import fs from "node:fs/promises";
+		import {syncBuiltinESMExports} from "node:module";
+		const [point,cwd,target]=JSON.parse(process.argv[1]);
+		setTimeout(()=>process.exit(2),15000);
+		const pause=()=>{process.send("ready");return new Promise(()=>{});};
+		const rename=fs.rename;
+		fs.rename=async(a,b)=>{
+			if(b===target && point==="before")return pause();
+			await rename(a,b);
+			if(b===target && point==="after")return pause();
+		};
+		syncBuiltinESMExports();
+		const {createLiveSession,createOperations}=await import("./dist/application/index.js");
+		const {findProject,readCatalog,readRules,storage}=await import("./dist/infrastructure/index.js");
+		const input={cwd,protocolVersion:2,user:"demo",session:"sample",catalog:{architect:"strong"},discovery:true,assignments:{}};
+		const facts=async(actions,target)=>({actions,target,piVersion:"1.10.0",trusted:true,availability:"available",model:"demo/alpha",thinking:"low",supported:["low","high","off"]});
+		const app=createOperations("0.1.0",facts,{findProject,readCatalog,readRules},storage,async()=>["demo/alpha"],undefined,createLiveSession());
+		const owner=await app.begin(input);
+		if(point==="reader"){
+			const lib=await owner.library(input);
+			const plan=await lib.plan({scope:"session",id:"p2"});
+			if(await plan.save()!=="saved")throw Error("activation failed");
+			owner.close();
+			await pause();
+		} else await (await owner.recovery()).save();
+	`,
+				JSON.stringify([point, cwd, target]),
+			],
+			{
+				stdio: ["ignore", "ignore", "inherit", "ipc"],
+				env: {
+					HOME: point === "reader" ? join(home, "isolated") : home,
+					PATH: process.env.PATH,
+					PI_CODING_AGENT_DIR: join(home, "profile"),
+				},
+			},
+		);
+		const exited = once(child, "exit");
+		const restore = async () => {
+			const plan = await storage.inspectRecovery?.(p);
+			if (!plan) throw Error();
+			return storage.lock(p, () =>
+				plan.restore({
+					active: () => true,
+					begin: () => true,
+					published: vi.fn(),
+				}),
+			);
+		};
+		try {
+			await once(child, "message", { signal: AbortSignal.timeout(6000) });
+			if (point === "reader") {
+				writeFileSync(target, "{");
+				expect(await restore()).toBe("locked");
+			}
+		} finally {
+			child.kill("SIGKILL");
+			await exited;
+		}
+		expect(readFileSync(target, "utf8")).toBe(point === "after" ? raw : "{");
+		expect(readFileSync(target + ".bak", "utf8")).toBe(raw);
+		if (point !== "after") expect(await restore()).toBe("saved");
+		for (const root of [main, linked])
+			expect(git(root, "status", "--porcelain")).toBe("");
+	},
+	12000,
+);
+
 async function presetRevision(change: PresetChange, target = project) {
 	const release = await storage.acquireEditor(target);
 	if (typeof release !== "function") throw Error(release);
