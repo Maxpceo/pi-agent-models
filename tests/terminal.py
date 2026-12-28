@@ -939,6 +939,7 @@ sizes = [(38, 16), (66, 20), (83, 27), (104, 36), (160, 49)]
 
 
 def verify_recovery():
+    fixture = json.loads((Path(__file__).parent / 'fixtures/shared-recovery.json').read_text())
     rules = Path('.pi/agent-models.rules.json')
     shared = Path('.pi/agent-models.json')
     policy = json.dumps(dict(version=1, deniedProviders=[], deniedModels=['demo/beta']))
@@ -956,6 +957,8 @@ def verify_recovery():
         set_language(language)
         ru = language == 'ru'
         retry = '› Повторить чтение файла' if ru else '› Retry reading the file'
+        recheck = ('› Повторить проверку правил', 'Перечитать правила и назначения.') if ru else (
+            '› Recheck project rules', 'Reload rules and assignments.')
         missing = 'Нет файла правил' if ru else 'No rules file'
         absent = 'Файл правил отсутствует.' if ru else 'No rules file.'
         loaded = 'Правила прочитаны.' if ru else 'Rules loaded.'
@@ -965,6 +968,99 @@ def verify_recovery():
             if os.environ.get('LAB_FRAMES'):
                 print('Recovery frame:', json.dumps(dict(mode=mode, language=language,
                       width=cols, height=rows, step=step, lines=lines), ensure_ascii=False))
+
+        digest = hashlib.sha256(str(Path.cwd().resolve()).encode()).hexdigest()
+        personal = language_file.parent / 'projects' / (digest + '.json')
+        personal.parent.mkdir(parents=True, exist_ok=True)
+        copy_file = language_file.parent / 'shared' / (digest + '.json')
+        project = json.dumps(dict(version=1, roles={}, groups=dict(strong=dict(model='demo/alpha', thinking='high'))))
+        damaged = '{' + '\n' * 23 + '"version":}'
+        agents = '› Агенты' if ru else '› Agents'
+        presets = '› Пресеты' if ru else '› Presets'
+        first = b'\x1b[H'
+
+        catalog = {
+            'architect': 'strong', 'detective': 'standard', 'code-reviewer': 'strong',
+            'code-simplifier': 'standard', 'typescript-supervisor': 'standard',
+            'test-supervisor': 'cheap', 'documentation-expert': 'cheap',
+            'plan-consistency-reviewer': 'cheap', 'plan-dead-zone-reviewer': 'cheap',
+            'plan-edge-reviewer': None,
+        }
+        overrides = json.dumps(dict(version=1, groups={}, roles={
+            'code-reviewer': dict(model='openai-codex/gpt-5.3-codex', thinking='xhigh'),
+            'documentation-expert': dict(model='anthropic/claude-sonnet-4-6', thinking='off'),
+        }))
+
+        def shared_error(step):
+            show(catalog)
+            key(None, str(shared), retry, 'Ошибка формата в строке 24.' if ru else 'Invalid format on line 24.',
+                'Чтение не меняет общий файл и личные настройки.' if ru
+                else 'Reading leaves the shared file and your personal settings intact.',
+                '8 из 10.' if ru else '8 of 10.',
+                'После исправления файла в проекте загрузите его снова.' if ru
+                else 'Reload the file once it has been fixed in the project.')
+            check_palette()
+            capture(step)
+            if cols == 38:
+                key(pgdn, 'К выбору' if ru else 'Show focus')
+                capture(step + '-page')
+                key(enter, retry, str(shared))
+            key(enter, retry, str(shared), 'Файл всё ещё повреждён.' if ru else 'The file is still damaged.')
+            capture(step + '-retry')
+            close()
+            assert personal.read_text() == overrides and shared.read_text() == damaged
+
+        def language_roundtrip(section, steps, step):
+            original = frame(terminal)[0]
+            key(b'\t', section)
+            for _ in range(steps):
+                key(down)
+            key(None, '› Language / Язык')
+            capture(step + '-settings')
+            key(enter, 'Language / Язык', 'Auto', '→')
+            capture(step + '-language')
+            key(esc, '› Language / Язык')
+            key(esc)
+            assert frame(terminal)[0] == original, step
+            # The full agent list can contain the absolute temporary project path.
+            if section == presets:
+                capture(step + '-return')
+
+        def independent_agents(tag):
+            settings = json.dumps(dict(version=2, groups={}, permanent=None,
+                roles=dict(reviewer=dict(model='demo/alpha', thinking='high'),
+                           writer=dict(model='demo/extended', thinking='off')),
+                presets={name.lower(): dict(name=name, groups={}, roles={}) for name in ('Atlas', 'Orion')}))
+            personal.write_text(settings)
+            show(dict(architect='strong', reviewer='strong', writer='strong'))
+            key(None, retry, str(shared), '1 из 3.' if ru else '1 of 3.')
+            expected = ['Можно запустить без этого файла' if ru else 'Available without this file',
+                        'reviewer · demo/alpha · high', 'writer · demo/extended · off']
+            visible_rows = []
+            for page in range(3):
+                if page:
+                    key(pgdn)
+                capture(f'{tag}-available-{page}')
+                visible_rows.extend(screen(terminal))
+                if all(label in visible_rows for label in expected):
+                    break
+            assert all(label in visible_rows for label in expected), (tag, cols, language)
+            key(down, '›   architect')
+            key(b'er', '›   reviewer', 'er▏')
+            key(down, '›   writer', 'er▏')
+            language_roundtrip(agents, 3, tag + '-filtered')
+            key(b'\t', agents)
+            key(down, presets)
+            key(enter, '› ＋')
+            key(end, '› Отменить все настройки' if ru else '› Clear all session settings')
+            key(up, 'Orion', '› ▸')
+            language_roundtrip(presets, 2, tag + '-library')
+            key(esc, retry, str(shared))
+            key(down, '›   writer', 'er▏')
+            key(first, retry, 'Esc Выход' if ru else 'Esc Exit')
+            close()
+            assert personal.read_text() == settings and shared.read_text() == damaged
+            personal.unlink()
 
         for w, h in sizes:
             resize(w, h)
@@ -1002,6 +1098,90 @@ def verify_recovery():
             capture('absent')
             close()
 
+            # A corrupt optional file is not an absent file, even without a copy.
+            copy_file.unlink(missing_ok=True)
+            shared.write_text(damaged)
+            personal.write_text(overrides)
+            shared_error('no-copy')
+            assert shared.read_text() == damaged and not copy_file.exists()
+            shared.write_text(project)
+            show(roster['catalog'])
+            key(None, '›   architect', 'demo/alpha', 'high')
+            capture('view-only')
+            close()
+            assert shared.read_text() == copy_file.read_text() == project
+            shared.write_text(damaged)
+            shared_error('verified-copy')
+            assert copy_file.read_text() == project
+            personal.unlink()
+            for with_rules in (False, True):
+                tag = 'with-rules' if with_rules else 'without-rules'
+                if with_rules:
+                    rules.write_text(policy)
+                independent_agents(tag)
+                show(roster['catalog'])
+                key(None, retry, str(shared))
+                capture(tag + '-copy')
+                key(down, '›   architect')
+                key(b'ri', '›   writer', 'ri▏')
+                language_roundtrip(agents, 3, tag + '-agents')
+                key(b'\t', agents)
+                key(down, presets)
+                key(enter, '› ＋')
+                language_roundtrip(presets, 2, tag + '-presets')
+                key(esc, retry, str(shared))
+                key(down, '›   writer', 'ri▏')
+                key(esc, '›   architect')
+                key(first, retry)
+                key(enter, retry, str(shared))
+                capture(tag + '-copy-retry')
+                assert shared.read_text() == damaged and copy_file.read_text() == project
+                if not with_rules:
+                    close()
+                    continue
+                rules.write_text('{}')
+                key(enter, retry, str(shared))
+                key(b'\t', agents)
+                key(end, *recheck)
+                capture('settings-retry')
+                rules.write_text(policy)
+                key(enter, retry, str(shared), loaded)
+                capture('settings-result')
+                shared.write_text(project)
+                key(enter, '›   architect', 'demo/alpha', 'high')
+                capture('shared-repaired')
+                model = '› Модель' if ru else '› Model'
+                key(enter, model, 'architect')
+                capture('card')
+                key(down, '› Thinking')
+                key(enter, '› ✓', 'high')
+                capture('thinking')
+                key(esc, '› Thinking')
+                key(b'p', '› Мои настройки' if ru else '› My settings')
+                key(down, '› Только эта сессия' if ru else '› This session only')
+                capture('scope')
+                key(enter, 'Только эта сессия' if ru else 'This session only')
+                key(b'm', '› ✓')
+                key(b'extended', '› demo/extended')
+                capture('model-search')
+                key(enter, 'Черновик' if ru else 'Draft', 'demo/extended')
+                capture('draft')
+                key(esc, '› Остаться' if ru else '› Stay')
+                capture('cancel')
+                key(down, '› Отменить' if ru else '› Discard')
+                key(enter, '›   architect', 'demo/alpha', 'high')
+                key(b'\t', agents)
+                key(down, presets)
+                key(down, '› Одна модель для всех' if ru else '› One model for all')
+                key(enter, 'Thinking')
+                capture('one-model')
+                key(esc, '›   architect', 'demo/alpha', 'high')
+                close()
+                assert shared.read_text() == copy_file.read_text() == project
+                assert rules.read_text() == policy and not personal.exists()
+                shared.unlink()
+                rules.unlink()
+
             rules.symlink_to('missing')
             show({})
             key(None, retry, str(rules), 'Не удалось прочитать файл.' if ru else 'Could not read the file.')
@@ -1012,9 +1192,6 @@ def verify_recovery():
             capture('loaded-empty')
             close()
 
-            digest = hashlib.sha256(str(Path.cwd().resolve()).encode()).hexdigest()
-            personal = language_file.parent / 'projects' / (digest + '.json')
-            personal.parent.mkdir(parents=True, exist_ok=True)
             backup = Path(str(personal) + '.bak')
             original = json.dumps(dict(version=1, roles=dict(architect=dict(model='demo/alpha')), groups={}))
             personal.write_text('{')
@@ -1034,7 +1211,88 @@ def verify_recovery():
             close()
             personal.unlink()
             backup.unlink()
+
+            # A restored preset supplies both launches while the shared file still needs repair.
+            personal.write_text('{')
+            saved = json.dumps(fixture['personal'])
+            backup.write_text(saved)
+            shared.write_text(damaged)
+            rules.write_text(json.dumps(fixture['rules']))
+            show({'architect': 'strong', 'code-reviewer': 'strong'})
+            key(None, retry)
+            key(down, '› ' + action)
+            key(enter, '› Отмена' if ru else '› Cancel', 'Review')
+            key(down, '› ' + action)
+            receipt = 'Личные настройки восстановлены' if ru else 'Personal settings restored'
+            key(enter, retry, str(shared), receipt)
+            check_palette()
+            visible_rows = screen(terminal)
+            assert visible_rows[visible_rows.index(retry) + 1] == receipt
+            preset = 'Постоянно: Review' if ru else 'Permanent: Review'
+            available = 'Можно запустить без этого файла' if ru else 'Available without this file'
+            for page in range(3):
+                if page:
+                    key(pgdn)
+                    visible_rows.extend(screen(terminal))
+                capture(f'restored-preset-{page}')
+                if 'code-reviewer · demo/alpha · low' in visible_rows:
+                    break
+            assert visible_rows.index(preset) < visible_rows.index(available)
+            assert 'architect · demo/beta · low' in visible_rows
+            assert 'code-reviewer · demo/alpha · low' in visible_rows
+            close()
+            assert personal.read_text() == saved == backup.read_text()
+            assert shared.read_text() == damaged and json.loads(rules.read_text()) == fixture['rules']
+            backup.unlink()
+
+            # Independently repair a personal file, the rules, then the shared file.
+            personal.write_text('{')
+            shared.write_text(damaged)
+            rules.write_text('{}')
+            show(roster['catalog'])
+            key(None, retry, 'Неверный JSON личных настроек' if ru else 'Invalid personal settings JSON')
+            key(down, retry, str(shared))
+            key(down, retry, str(rules))
+            personal.write_text(original)
+            key(enter, retry, str(shared))
+            key(down, retry, str(rules))
+            key(b'\t', agents)
+            key(down, presets)
+            key(enter, '› ＋')
+            key(b'\t', presets)
+            key(end, *recheck)
+            capture('presets-retry')
+            rules.unlink()
+            key(enter, retry, absent, str(shared))
+            assert shared.read_text() == damaged and copy_file.read_text() == project
+            shared.write_text(project)
+            key(enter, '›   architect', 'demo/alpha', 'high')
+            capture('all-repaired')
+            close()
+            assert personal.read_text() == original and shared.read_text() == project
+            shared.unlink()
+            personal.unlink()
     assert starts() == before and not (home/'panels').read_text()
+
+    # A view-only Pi process exits before the original becomes unreadable.
+    def view_and_exit(peer):
+        output = bytearray()
+        command('agent-models', peer)
+        peer_keys(peer, output)(None, '›   architect', 'demo/alpha', 'high')
+        close(peer, output)
+
+    copy_file.unlink()
+    shared.write_text(project)
+    run_peer(Path.cwd(), view_and_exit)
+    assert project == copy_file.read_text() == shared.read_text()
+    shared.write_text(damaged)
+    show(roster['catalog'])
+    key(None, retry, str(shared))
+    key(enter, retry, str(shared))
+    close()
+    assert project == copy_file.read_text() and damaged == shared.read_text()
+    assert len(starts()) == len(before) + 1 and not (home/'panels').read_text()
+    shared.unlink()
     print(mode, 'RU/EN rules recovery PTY frames, five sizes, no menu launches')
 
 

@@ -47,24 +47,29 @@ async function regular(path: string) {
 const libraryKey = (project: Project) =>
 	createHash("sha256").update(project.personalFile).digest("hex") + ".library";
 const safeOpen = constants.O_NOFOLLOW | constants.O_NONBLOCK;
-async function content(file: string) {
+async function entry(file: string) {
 	const dir = dirname(file);
-	if (
-		!(await directory(dirname(dir))) ||
-		!(await directory(dir)) ||
-		!(await regular(file))
-	)
-		return null;
+	if ((await directory(dirname(dir))) && (await directory(dir)))
+		return regular(file);
+}
+async function content(file: string) {
+	const initial = await entry(file);
+	if (!initial) return (await entry(file)) ? ("changed" as const) : null;
 	const handle = await open(file, constants.O_RDONLY | safeOpen);
 	try {
 		const before = await handle.stat({ bigint: true });
 		const bytes = await handle.readFile();
+		const current = await entry(file);
 		const after = await handle.stat({ bigint: true });
 		if (
 			!before.isFile() ||
+			before.size !== after.size ||
 			before.mtimeNs !== after.mtimeNs ||
 			before.ctimeNs !== after.ctimeNs ||
-			Number(after.ino) !== (await regular(file))?.ino
+			Number(after.dev) !== initial.dev ||
+			Number(after.ino) !== initial.ino ||
+			current?.dev !== initial.dev ||
+			current.ino !== initial.ino
 		)
 			return "changed" as const;
 		return bytes;

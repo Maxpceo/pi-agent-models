@@ -636,33 +636,32 @@ export function bindMenu(operations: Operations) {
 			}
 			let { response, group, fileNotice, activePreset } = initial,
 				profile = initialLanguage;
-			function readIssues(retry = false) {
+			function readIssues() {
 				const issues =
-					"rulesStatus" in response ? recoveryIssues(response, retry) : [];
+					"rulesStatus" in response ? recoveryIssues(response) : [];
 				return backup && issues.length
 					? [issues[0], "restore" as const, ...issues.slice(1)]
 					: issues;
 			}
 			let restoring = false,
 				acceptBackup = false;
+			const restoredPersonal = () => [t.restoredPersonal];
 			async function applyBackup() {
 				const result = await backup?.save();
 				restoring = acceptBackup = false;
-				const message =
-					result === "saved"
-						? t.restoredPersonal
-						: result === "locked"
-							? t.recoveryBusy
-							: result === "unverifiedRecovery" ||
-									result === "stageFailed" ||
-									result === "renameFailed" ||
-									result === "permission" ||
-									result === "unsafeLocation" ||
-									result === "changed"
-								? t[result]
-								: t.recoveryFailed;
+				const failure =
+					result === "locked"
+						? t.recoveryBusy
+						: result === "unverifiedRecovery" ||
+								result === "stageFailed" ||
+								result === "renameFailed" ||
+								result === "permission" ||
+								result === "unsafeLocation" ||
+								result === "changed"
+							? t[result]
+							: t.recoveryFailed;
 				await reload(true);
-				status = () => [message];
+				status = result === "saved" ? restoredPersonal : () => [failure];
 			}
 			let recovery = readIssues(),
 				retryIndex = 0;
@@ -759,10 +758,12 @@ export function bindMenu(operations: Operations) {
 				confirmed = false;
 				hidden = false;
 			}
-			const agentsLabel = () =>
+			const agentCount = () =>
 				response.kind === "list"
-					? `${t.agents} ${response.groups.reduce((n, g) => n + g.roles.length, 0)}`
-					: t.agents;
+					? response.groups.reduce((n, g) => n + g.roles.length, 0)
+					: 0;
+			const agentsLabel = () =>
+				response.kind === "list" ? `${t.agents} ${agentCount()}` : t.agents;
 			const modeName = (mode: LanguageMode) =>
 				mode === "auto"
 					? `Auto — ${languageName[language ?? profile?.auto ?? "en"]}`
@@ -856,6 +857,22 @@ export function bindMenu(operations: Operations) {
 				await reload();
 				disableFocused = restoreDisable && !!singleActive();
 			}
+			const languageIndex = () => (hasLibrary() ? (v2 ? 3 : 2) : 1);
+			const retryRules = () =>
+				!editor &&
+				"rulesStatus" in response &&
+				typeof response.rulesStatus === "object";
+			let lastRetry: "rules" | "shared" | undefined;
+			async function retryFiles() {
+				const previous = retryRules()
+					? "rules"
+					: fileNotice?.code === "invalidShared"
+						? "shared"
+						: undefined;
+				settings = presets = status = undefined;
+				await reload(true);
+				lastRetry = previous;
+			}
 			function configure(key: string, visible: boolean) {
 				if (!profile) return;
 				resetView();
@@ -865,7 +882,11 @@ export function bindMenu(operations: Operations) {
 					return;
 				}
 				if (settings === "menu") {
-					setting = move(key, setting, hasLibrary() ? (v2 ? 4 : 3) : 2);
+					setting = move(
+						key,
+						setting,
+						languageIndex() + 1 + Number(retryRules()),
+					);
 					if (key !== enter) return;
 					if (!setting && !editor) {
 						settings = undefined;
@@ -923,7 +944,8 @@ export function bindMenu(operations: Operations) {
 					t = translations(profile, language ?? state.locale);
 				} else ({ response, group, fileNotice, activePreset } = await load());
 				await inspect(response);
-				recovery = readIssues(retry);
+				recovery = readIssues();
+				lastRetry = undefined;
 				retryIndex = 0;
 				if (retry || recovery.length) {
 					listStart = undefined;
@@ -1554,9 +1576,10 @@ export function bindMenu(operations: Operations) {
 					if (profile && !profile.save)
 						messages.push(["languageRead", t.languageRead]);
 				}
-				for (const text of status?.(w) ?? (stale ? [t[stale]] : []))
-					messages.push(["status", text]);
-				const info = messages.map(([, text]) => text);
+				const languageInfo = messages.map(([, text]) => text);
+				const feedback = status?.(w) ?? (stale ? [t[stale]] : []);
+				for (const text of feedback) messages.push(["status", text]);
+				const info = [...languageInfo, ...feedback];
 				const disable = singleActive();
 				const pairSuffix = disable
 					? " · " + (disable.thinking ?? t.piDefault)
@@ -2140,7 +2163,13 @@ export function bindMenu(operations: Operations) {
 							...(hasLibrary() ? [action(t.presets, 1)] : []),
 							...(hasLibrary() && v2 ? [action(t.allModel, 2)] : []),
 							line([part(settingsTitle, "accent")]),
-							action("Language / Язык", hasLibrary() ? (v2 ? 3 : 2) : 1),
+							action("Language / Язык", languageIndex()),
+							...(retryRules()
+								? [
+										action(t.recheckRules, languageIndex() + 1),
+										line([part(`  ${t.reloadSettings}`, "sub")]),
+									]
+								: []),
 							...(busy ? [] : [listKeys(hint)]),
 						];
 					}
@@ -2896,15 +2925,22 @@ export function bindMenu(operations: Operations) {
 						: ruleState === "loaded"
 							? t.rulesLoaded
 							: "";
+				const col = Math.floor((w - 2) * 0.36) + 2,
+					levelWidth = Math.floor((w - 2) * 0.35);
+				const columns = (id: string, a: string, b: string) =>
+					pad(id, col) + pad(a, levelWidth) + b;
 				function recoveryView(
 					issues: Message[] = [],
 					summary = "",
 					denied: string[] = [],
 				) {
 					const body: ListLine[] = [];
-					const add = (text: string, tone: Tone) => {
-						for (const row of wrapNotice(text.replace(/\p{Cc}/gu, "?"), w))
-							body.push(line([part(row, tone)]));
+					const add = (text: string, tone: Tone, indent = "") => {
+						for (const row of wrapNotice(
+							text.replace(/\p{Cc}/gu, "?"),
+							w - indent.length,
+						))
+							body.push(line([part(indent + row, tone)]));
 					};
 					const onlyPersonal =
 						"personalNotice" in response &&
@@ -2912,7 +2948,27 @@ export function bindMenu(operations: Operations) {
 						recovery.length === (backup ? 2 : 1)
 							? response.personalNotice
 							: null;
-					if (ruleResult) add(ruleResult, "accent");
+					const shared =
+						"fileNotice" in response &&
+						response.fileNotice?.code !== "copyFailed"
+							? response.fileNotice
+							: undefined;
+					const onlyShared = shared && recovery.length === 1;
+					const restored = onlyShared && status === restoredPersonal;
+					const suspended = new Set(
+						"suspendedRoles" in response ? response.suspendedRoles : undefined,
+					);
+					const count = agentCount();
+					// With one affected entry, keep both field sources beside the retry even at 38×16.
+					const single = onlyShared && count === 1 && suspended.size === 1;
+					const toast =
+						onlyShared &&
+						lastRetry === "shared" &&
+						shared.code === "invalidShared"
+							? wrapNotice(t.stillDamaged, w)
+							: [];
+					const rulesFirst = !onlyShared || lastRetry === "rules";
+					if (ruleResult && rulesFirst) add(ruleResult, "accent");
 					let at = 0;
 					for (const [index, issue] of recovery.entries()) {
 						if (!issue) continue;
@@ -2936,8 +2992,17 @@ export function bindMenu(operations: Operations) {
 								"warn",
 							);
 						else
-							for (const text of recoveryText(t, issue, linked))
+							for (const text of recoveryText(t, issue, linked, shared))
 								add(text, "warn");
+						if (onlyShared && count) {
+							const hold = `${t.onHold} ${suspended.size} ${t.of} ${count}.`;
+							add(
+								suspended.size
+									? hold + (single || toast.length ? "" : " " + t.needsFile)
+									: t.noDependents,
+								"warn",
+							);
+						}
 						const selected = index === retryIndex;
 						if (selected) at = body.length;
 						body.push(
@@ -2946,6 +3011,15 @@ export function bindMenu(operations: Operations) {
 								selected ? "focus" : "bg",
 							),
 						);
+						if (issue === shared) {
+							if (restored) add(t.restoredPersonal, "accent");
+							if (!single) add(t.sharedReload, "sub", "  ");
+							if (toast.length && suspended.size && !single)
+								add(t.needsFile, "warn");
+							if (!rulesFirst && !single && ruleResult)
+								add(ruleResult, "accent");
+							if (/:\d+$/u.test(shared.address)) add(t[shared.code], "warn");
+						}
 						if (
 							"personalNotice" in response &&
 							issue === response.personalNotice &&
@@ -2953,9 +3027,45 @@ export function bindMenu(operations: Operations) {
 						)
 							add(t.noBackup, "sub");
 					}
-					if ("suspendedRoles" in response && response.suspendedRoles?.length)
-						add(t.affected + ": " + response.suspendedRoles.join(", "), "warn");
-					for (const message of info) add(message, "warn");
+					const available = new Set<string>();
+					if (onlyShared && response.kind === "list") {
+						for (const { name, roles } of response.groups) {
+							for (const { role, current } of roles) {
+								if (
+									suspended.has(role) ||
+									current.reason ||
+									current.restriction
+								)
+									continue;
+								if (!available.size) {
+									if (activePreset?.kind === "named")
+										add(permanent(activePreset), "accent");
+									add(t.availableWithoutFile, "accent");
+								}
+								available.add(role);
+								const [model, thinking] = fieldLabels(
+									current,
+									name,
+									undefined,
+									true,
+								);
+								add(
+									`${role} · ${model.value} · ${thinking.value}`,
+									"sub",
+									"  ",
+								);
+								add(
+									`${t.model}: ${model.source} · Thinking: ${thinking.source}`,
+									"sub",
+									"  ",
+								);
+							}
+						}
+					}
+					if (suspended.size)
+						add(t.affected + ": " + [...suspended].join(", "), "warn");
+					for (const message of restored ? languageInfo : info)
+						add(message, "warn");
 					if (
 						response.kind === "denied" &&
 						response.reason === errors.catalog[0]
@@ -2974,41 +3084,81 @@ export function bindMenu(operations: Operations) {
 							add(t.empty, "accent");
 							add(t.hint, "sub");
 						} else if (response.groups.length) {
-							body.push(line([part(bar, "edge")]));
+							if (!shared) body.push(line([part(bar, "edge")]));
 							if (summary) add(summary, "warn");
 							for (const reason of denied) add(reason, "warn");
-							const personal = response.personalNotice;
-							const suspended = response.groups
-								.flatMap((g) => g.roles)
-								.filter(
-									(row) =>
-										personal && row.current.reason === errors[personal.code][0],
-								);
-							if (suspended.length)
-								add(
-									t.affected + ": " + suspended.map((r) => r.role).join(", "),
-									"warn",
-								);
-							for (const { role, current } of personal ? suspended : rows) {
-								const model = current.model.value ?? t.unknown;
-								const thinking = current.thinking.value ?? t.unknown;
-								if (personal && !wide) {
-									add(role, "sub");
-									add(t.model.padEnd(10) + model, "sub");
-									add("Thinking  " + thinking, "sub");
-								} else
-									add(
-										role + " · " + model + (personal ? "  " : " · ") + thinking,
-										"sub",
+							for (const group of response.groups) {
+								for (const { role, current } of group.roles) {
+									if (response.suspendedRoles && !suspended.has(role)) {
+										if (!shared || available.has(role)) continue;
+										// Project restrictions already appear above, separately from other refusals.
+										const reasons = warning(current, false).slice(
+											current.restriction ? 1 : 0,
+										);
+										if (reasons.length)
+											add(`${role} · ${reasons.join(" · ")}`, "warn");
+									}
+									const [model, thinking] = fieldLabels(
+										current,
+										group.name,
+										undefined,
+										true,
 									);
+									if (!response.suspendedRoles) {
+										add(`${role} · ${model.value} · ${thinking.value}`, "sub");
+										continue;
+									}
+									if (!wide) {
+										if (count > 1) add(role, "sub");
+										add(t.model.padEnd(10) + model.source, "sub");
+										add("Thinking  " + thinking.source, "sub");
+										if (current.model.value || current.thinking.value)
+											add(model.value + " · " + thinking.value, "sub");
+										continue;
+									}
+									add(`${role} · ${model.value}  ${thinking.value}`, "sub");
+									if (
+										suspended.has(role) &&
+										!current.model.scope &&
+										!current.thinking.scope
+									)
+										continue;
+									const left = wrapNotice(model.source, levelWidth);
+									const right = wrapNotice(
+										thinking.source,
+										w - col - levelWidth,
+									);
+									for (
+										let i = 0;
+										i < Math.max(left.length, right.length);
+										i++
+									) {
+										body.push(
+											line([
+												part(columns("", left[i] ?? "", right[i] ?? ""), "sub"),
+											]),
+										);
+									}
+								}
 							}
 						}
+					}
+					if (single) {
+						add(t.needsFile, "warn");
+						add(t.sharedReload, "sub", "  ");
+						if (ruleResult && !rulesFirst) add(ruleResult, "accent");
 					}
 					if (onlyPersonal) {
 						add(onlyPersonal.address, "sub");
 						add(t.dependentPaused, "sub");
 					}
-					const room = h - 3;
+					const tab = `Tab ${t.sections}`;
+					const compactTitle =
+						onlyShared && measure(`${t.sharedReadFailed} ${tab}`) > w;
+					const title = compactTitle
+						? wrapNotice(t.sharedReadFailed, w)
+						: [onlyShared ? pair(t.sharedReadFailed, tab, w) : tabs];
+					const room = h - title.length - toast.length - 2;
 					range = listWindow(
 						Array.from({ length: body.length + 1 }, (_, i) => i),
 						room,
@@ -3023,10 +3173,16 @@ export function bindMenu(operations: Operations) {
 						? `Enter ${t.focus}`
 						: response.kind === "denied" && recovery[retryIndex] !== "restore"
 							? t.retryRead
-							: `↑↓ Enter ${t.select}`;
+							: `↑↓ ${wide ? t.move + "  " : ""}Enter ${t.select}`;
+					const badge = compactTitle ? tab + " " : "";
 					return [
-						line([part(tabs, "accent", true)]),
-						line([part(bar.slice(measure(label)), "edge"), part(label, "sub")]),
+						...title.map((text) => line([part(text, "accent", true)])),
+						...toast.map((text) => line([part(text, "warn")])),
+						line([
+							part(badge, "sub"),
+							part(bar.slice(measure(badge + label)), "edge"),
+							part(label, "sub"),
+						]),
 						...body.slice(range.offset, range.end),
 						listKeys(`${hint}  Esc ${t.listExit}`),
 					];
@@ -3280,10 +3436,6 @@ export function bindMenu(operations: Operations) {
 							active.group.name,
 							active.differences,
 						);
-					const col = Math.floor((w - 2) * 0.36) + 2,
-						levelWidth = Math.floor((w - 2) * 0.35);
-					const columns = (id: string, a: string, b: string) =>
-						pad(id, col) + pad(a, levelWidth) + b;
 					const heading = columns(`  ${t.heading}`, t.model, "Thinking");
 					const table: ListLine[] = [];
 					// Title, search, divider and two footer rows (one with a compact warning).
@@ -3825,16 +3977,12 @@ export function bindMenu(operations: Operations) {
 					return [...head, ...visible, ...foot];
 				}
 				if (presets && !settings) {
-					const count =
-						response.kind === "list"
-							? response.groups.reduce((n, g) => n + g.roles.length, 0)
-							: 0;
 					const frame = presets.render(
 						w,
 						h,
 						wide,
 						agentsLabel(),
-						count,
+						agentCount(),
 						languageNotice,
 					);
 					confirmed = !busy && frame.confirmed;
@@ -4004,6 +4152,14 @@ export function bindMenu(operations: Operations) {
 						resetView();
 					} else if (direction(key)) acceptBackup = direction(key) > 0;
 					else if (key === enter && visible) task = applyBackup();
+				} else if (
+					settings === "menu" &&
+					key === enter &&
+					setting > languageIndex() &&
+					retryRules()
+				) {
+					progress = "rules";
+					task = retryFiles();
 				} else if (settings) task = configure(key, visible);
 				else if (
 					key === "\t" &&
@@ -4019,7 +4175,11 @@ export function bindMenu(operations: Operations) {
 				else if (editor) task = change(editor, key, visible);
 				else if (key === esc) {
 					if (details) details = false;
-					else if (response.kind === "list" && (query || searching)) {
+					else if (
+						!recovery[retryIndex] &&
+						response.kind === "list" &&
+						(query || searching)
+					) {
 						searching = false;
 						searchList("");
 					} else {
@@ -4035,15 +4195,15 @@ export function bindMenu(operations: Operations) {
 						resetView();
 					} else if (key === enter) {
 						listStart = undefined;
-						status = undefined;
 						progress = "rules";
-						task = reload(true);
+						task = retryFiles();
 					} else if (direction(key) || key === home || key === end) {
 						listStart = undefined;
 						retryIndex = move(
 							key,
 							retryIndex,
-							recovery.length + Number(!!rows.length || !!singleActive()),
+							recovery.length +
+								Number(!!rows.length || !!singleActive() || !!fileNotice),
 						);
 						if (!recovery[retryIndex]) {
 							if (!rows.length) navigate(home);

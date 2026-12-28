@@ -1,0 +1,28 @@
+{
+	"project": {
+		"version": 1,
+		"groups": { "strong": { "model": "demo/alpha", "thinking": "high" } },
+		"roles": { "code-reviewer": { "thinking": "off" } }
+	},
+	"personal": {
+		"version": 2,
+		"groups": {},
+		"roles": {
+			"architect": { "model": "demo/beta" },
+			"code-reviewer": { "thinking": "off" }
+		},
+		"presets": {
+			"review": {
+				"name": "Review",
+				"roles": { "architect": { "model": "demo/beta" } },
+				"groups": { "strong": { "thinking": "pi" } }
+			}
+		},
+		"permanent": { "kind": "named", "id": "review" }
+	},
+	"rules": {
+		"version": 1,
+		"deniedProviders": [],
+		"deniedModels": ["demo/plain"]
+	}
+}

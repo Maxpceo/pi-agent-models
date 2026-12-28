@@ -3,6 +3,8 @@ import {
 	type Assignments,
 	assess,
 	buildCatalog,
+	dependsOnAssignments,
+	presetSelection,
 	restrictionNotice,
 	select,
 } from "../src/domain/index.js";
@@ -22,6 +24,34 @@ const project = sample.assignments.project;
 test("model and Thinking have independent sources", () => {
 	expect(pick({ project })).toEqual({ model: group, thinking: role });
 	expect(pick({ project }, null)).toEqual({ model: none, thinking: role });
+});
+test("assignment dependencies stop at explicit Pi, off or a preset's implicit Pi, never at one known field", () => {
+	for (const pair of [{ model: "pi" }, { thinking: "off" }]) {
+		const fields = pick({ personal: { roles: { architect: pair } } });
+		expect(dependsOnAssignments(fields, "project")).toBe(true);
+	}
+	const mixed = pick({
+		session: { groups: { strong: { model: "pi" } } },
+		personal: { roles: { architect: { thinking: "off" } } },
+	});
+	expect(dependsOnAssignments(mixed, "project")).toBe(false);
+	expect(dependsOnAssignments(mixed, "personal")).toBe(true);
+	const forced = presetSelection(
+		{},
+		{ kind: "forceAllModel", scope: "session", model: "demo/beta" },
+		"architect",
+		"strong",
+	);
+	expect(dependsOnAssignments(forced, "project")).toBe(false);
+	expect(dependsOnAssignments(forced, "personal")).toBe(false);
+	const preset = presetSelection(
+		{},
+		{ kind: "named", layer: {} },
+		"architect",
+		"strong",
+	);
+	expect(dependsOnAssignments(preset, "project")).toBe(false);
+	expect(dependsOnAssignments(preset, "personal")).toBe(true);
 });
 test("scope before role, removing one layer at a time", () => {
 	const a: Assignments = {

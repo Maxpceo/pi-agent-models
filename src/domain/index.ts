@@ -142,6 +142,27 @@ export type PresetSelection = Pick<Selection, "value" | "scope"> & {
 	preset: PresetSource["kind"] | null;
 };
 
+// An ordinary gap needs the next layer. A preset gap goes straight to Pi.
+export function dependsOnAssignments(
+	{ model, thinking }: Record<Field, PresetSelection>,
+	scope: "personal" | "project",
+) {
+	if (scope === "personal") {
+		if (model.scope === "session" && model.preset === "forceAllModel")
+			return false;
+		return (
+			model.scope !== "session" ||
+			thinking.scope !== "session" ||
+			model.preset === "named"
+		);
+	}
+	return [model, thinking].some(
+		(field) =>
+			field.preset === null &&
+			(field.scope === null || field.scope === "project"),
+	);
+}
+
 // A stored selection replaces the entire personal and project fallback, not the session.
 export function presetSelection(
 	assignments: Assignments,

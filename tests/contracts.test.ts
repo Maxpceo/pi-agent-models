@@ -32,6 +32,9 @@ import {
 import { wire as compose, registerMenu } from "../src/startup/wire.js";
 import { mockFacts } from "./facts.js";
 import sample from "./fixtures/architect.json" with { type: "json" };
+import sharedRecovery from "./fixtures/shared-recovery.json" with {
+	type: "json",
+};
 
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), "contract-")));
 const cwd = join(sandbox, "root");
@@ -3581,6 +3584,8 @@ test("a roomy narrow list wraps the entire project path and error line", async (
 			vi.fn(),
 			() => 30,
 		);
+		expect(content(screen.render(38))).toContain("› Retry reading the file");
+		await screen.handleInput(down);
 		expect(content(screen.render(38)).join("")).toContain(`${path}:3`);
 	} finally {
 		rmSync(path);
@@ -3603,6 +3608,12 @@ test("short panels retain project file diagnostics for an independent personal s
 				vi.fn(),
 				() => 22,
 			);
+			if (request === list) {
+				expect(content(screen.render(38))).toContain(
+					"› Retry reading the file",
+				);
+				await screen.handleInput(down);
+			}
 			const shown = content(screen.render(38)).join("");
 			expect(shown).toContain("Invalid project settings JSON");
 			expect(shown).toContain(`${path}:3`);
@@ -7245,6 +7256,8 @@ test.each([true, false])(
 			const { press, frame } = terminal(
 				await app.menu({ ...list, cwd: root }, "en"),
 			);
+			expect(frame()).toContain("› Retry reading the file");
+			expect(await press(down)).toContain(`›   ${role}`);
 			expect(frame()).toContain("PgUp/PgDn");
 			const notices = await readListPages(frame, press, (page) => {
 				if (!page.includes(`›   ${role}`))
@@ -9150,6 +9163,8 @@ test("language saved notice keeps the browsed part of a damaged settings path", 
 	const { press } = terminal(
 		await app.menu({ ...list, catalog: {}, cwd: root }, "en"),
 	);
+	expect(await press()).toContain("› Retry reading the file");
+	expect(await press(down)).toContain("Enter Reload");
 	const page = await press(pgDown);
 	expect(page).toContain("Enter Reload");
 	const section = content(page.split("\n")).filter(
@@ -10185,7 +10200,9 @@ test("a wide list retains the next-launch explanation with a file diagnostic", a
 	writeFileSync(path, "{");
 	try {
 		const { role: _, ...list } = strong;
-		const { frame } = terminal(await app.menu(list, "en"), 66, 16);
+		const { frame, press } = terminal(await app.menu(list, "en"), 66, 16);
+		expect(frame()).toContain("› Retry reading the file");
+		expect(await press(down)).toContain("›   architect");
 		expect(frame()).toContain("Invalid project settings JSON");
 		expect(frame()).toContain(
 			"Next launch · sources are shown below each value",
@@ -10309,6 +10326,12 @@ test.each(["personal", "shared"])(
 					);
 					const page = frame();
 					expect(page).toContain(layer === "personal" ? mine : shared);
+					if (layer === "shared") {
+						expect(content(page.split("\n")).join(" ")).toContain(
+							"Reading leaves the shared file and your personal settings intact.",
+						);
+						expect(page).not.toContain("personal settings are unchanged");
+					}
 					for (const field of ["Model", "Thinking"])
 						expect(page).toContain(
 							field.padEnd(10) +
@@ -11335,6 +11358,261 @@ test("group warnings use the member forecasts, and disabled methods cannot be ap
 	}
 });
 
+test.each(["en", "ru"] as const)(
+	"shared recovery in %s keeps the original intact and names only dependent launches",
+	async (lang) => {
+		const { app, data, file } = restrictedRoster();
+		const path = join(cwd, ".pi/agent-models.json");
+		const damaged = '{\n"version":1,\n}';
+		const personal = JSON.stringify({
+			...emptyPersonal,
+			roles: {
+				architect: { model: pair.model },
+				reviewer: pair,
+				auditor: pair,
+			},
+		});
+		writeFileSync(file, personal);
+		writeFileSync(path, damaged);
+		try {
+			const { frame, press, size, close } = terminal(
+				await app.menu(data, lang),
+			);
+			const en = lang === "en";
+			const retry = en
+				? "› Retry reading the file"
+				: "› Повторить чтение файла";
+			const text = () =>
+				content(frame().split("\n")).join(" ").replace(/\s+/gu, " ");
+			expect(frame()).toContain(retry);
+			expect(frame()).toContain(".pi/agent-models.json");
+			expect(text()).toContain(
+				en
+					? "Invalid format on line 3. Reading leaves the shared file and your personal settings intact."
+					: "Ошибка формата в строке 3. Чтение не меняет общий файл и личные настройки.",
+			);
+			expect(text()).toContain(
+				en ? "Launches on hold: 2 of 4." : "Приостановлены запуски: 2 из 4.",
+			);
+			size.width = 104;
+			size.height = 36;
+			expect(await press(enter)).toContain(retry);
+			expect(frame()).toContain(
+				en
+					? "Affected agents: architect, writer"
+					: "Затронутые агенты: architect, writer",
+			);
+			expect(frame()).toContain(
+				en ? "Available without this file" : "Можно запустить без этого файла",
+			);
+			for (const name of ["reviewer", "auditor"]) {
+				expect(frame()).toContain(`${name} · demo/alpha · high`);
+			}
+			expect(frame()).not.toMatch(
+				/Restore from backup|Восстановить из|Skip shared|Продолжить без/,
+			);
+			expect(readFileSync(path, "utf8")).toBe(damaged);
+			expect(readFileSync(file, "utf8")).toBe(personal);
+			await press(esc);
+			expect(close).toHaveBeenCalledOnce();
+			const again = terminal(await app.menu(data, lang), 104, 36);
+			expect(again.frame()).toContain(retry);
+			const repaired = JSON.stringify({
+				...emptyPersonal,
+				groups: { strong: pair },
+			});
+			writeFileSync(path, repaired);
+			const list = await again.press(enter);
+			expect(list).toContain("›   architect");
+			expect(list).toContain(en ? "My settings" : "Мои настройки");
+			expect(list).toContain(en ? "Project · strong" : "Проект · strong");
+			expect(list).not.toContain(retry);
+			expect(readFileSync(path, "utf8")).toBe(repaired);
+			expect(readFileSync(file, "utf8")).toBe(personal);
+		} finally {
+			rmSync(path, { force: true });
+		}
+	},
+);
+
+test("shared recovery distinguishes independence from unverified Pi defaults", async () => {
+	const { data, file } = restrictedRoster();
+	const path = join(cwd, ".pi/agent-models.json");
+	writeFileSync(path, "{");
+	writeFileSync(
+		file,
+		JSON.stringify({
+			...emptyPersonal,
+			groups: { strong: { model: pair.model, thinking: "pi" } },
+		}),
+	);
+	try {
+		const app = wire(async () => null);
+		const { frame } = terminal(await app.menu(data, "en"), 160, 49);
+		const view = frame();
+		expect(view).not.toContain("Available without this file");
+		expect(view).toContain("No launch depends on this file.");
+		expect(view).not.toContain("All launch settings are known");
+		for (const name of Object.keys(data.catalog)) {
+			expect(view).toContain(`${name} · Launch not verified`);
+		}
+		expect(view).toContain("demo/alpha");
+		expect(view).toContain("Unknown");
+		expect(view).toContain("My settings · strong");
+		expect(view).toContain("Pi default · My settings · strong");
+	} finally {
+		rmSync(path);
+	}
+});
+
+test("shared recovery shows the personal restore receipt beside retry before independent agents at 66×20", async () => {
+	const { data, file, app } = restrictedRoster();
+	const path = join(cwd, ".pi/agent-models.json");
+	const copy = JSON.stringify({ ...emptyPersonal, groups: { strong: pair } });
+	writeFileSync(path, "{");
+	writeFileSync(file, "{");
+	writeFileSync(`${file}.bak`, copy);
+	try {
+		const { press, frame, size } = terminal(await app.menu(data, "en"), 66, 20);
+		expect(await press(down, enter)).toContain("› Cancel");
+		const view = await press(down, enter);
+		expect(readFileSync(file, "utf8")).toBe(copy);
+		expect(readFileSync(path, "utf8")).toBe("{");
+		expect(view).toContain("Personal settings restored");
+		const rows = content(view.split("\n")).map((s) => s.trim());
+		const retry = rows.indexOf("› Retry reading the file");
+		expect(retry).toBeGreaterThanOrEqual(0);
+		expect(rows[retry + 1]).toBe("Personal settings restored");
+		size.height = 49;
+		const expanded = frame();
+		expect(expanded.match(/Personal settings restored/g)).toHaveLength(1);
+		for (const name of Object.keys(data.catalog))
+			expect(expanded).toContain(`${name} · demo/alpha · high`);
+		expect(await press(enter)).not.toContain("Personal settings restored");
+	} finally {
+		rmSync(path);
+	}
+});
+
+test.each(["en", "ru"] as const)(
+	"shared recovery names the active preset and scope before independent agents in %s",
+	async (lang) => {
+		const { data, file, app } = restrictedRoster({ model: pair.model });
+		const path = join(cwd, ".pi/agent-models.json");
+		const catalog = { architect: "strong", "code-reviewer": "strong" };
+		writeFileSync(path, "{");
+		writeFileSync(file, JSON.stringify(sharedRecovery.personal));
+		writeFileSync(policyFile, JSON.stringify(sharedRecovery.rules));
+		try {
+			const { frame } = terminal(
+				await app.menu({ ...data, catalog }, lang),
+				104,
+				36,
+			);
+			const view = content(frame().split("\n")).join(" ").replace(/\s+/gu, " ");
+			const en = lang === "en";
+			const preset = en ? "Permanent: Review" : "Постоянно: Review";
+			const available = en
+				? "Available without this file"
+				: "Можно запустить без этого файла";
+			expect(view).toContain(preset);
+			expect(view.indexOf(preset)).toBeLessThan(view.indexOf(available));
+			expect(view).toContain("architect · demo/beta · low");
+			expect(view).toContain("code-reviewer · demo/alpha · low");
+			expect(view).toContain(
+				en ? "Model: Preset · My settings" : "Модель: Пресет · Мои настройки",
+			);
+			expect(view).toContain(
+				en
+					? "Thinking: Preset · Pi default · My settings · strong"
+					: "Thinking: Пресет · По умолчанию в Pi · Мои настройки · strong",
+			);
+		} finally {
+			rmSync(path);
+			rmSync(policyFile);
+		}
+	},
+);
+
+test("shared recovery after personal restore describes only what reading leaves intact", async () => {
+	const { data, file, app } = restrictedRoster();
+	const path = join(cwd, ".pi/agent-models.json");
+	const copy = JSON.stringify({ ...emptyPersonal, roles: { architect: pair } });
+	writeFileSync(path, "{");
+	writeFileSync(file, "{");
+	writeFileSync(`${file}.bak`, copy);
+	try {
+		const { press } = terminal(await app.menu(data, "en"), 160, 49);
+		expect(await press(down)).toContain("› Restore from backup");
+		expect(await press(enter)).toContain("› Cancel");
+		const view = await press(down, enter);
+		expect(view).toContain("Personal settings restored");
+		expect(readFileSync(file, "utf8")).toBe(copy);
+		expect(readFileSync(path, "utf8")).toBe("{");
+		expect(view).toContain(
+			"Reading leaves the shared file and your personal settings intact.",
+		);
+		expect(view).not.toContain("personal settings are unchanged");
+	} finally {
+		rmSync(path);
+	}
+});
+
+test("shared recovery Esc exits with a hidden agent filter", async () => {
+	const { data, app } = restrictedRoster();
+	const path = join(cwd, ".pi/agent-models.json");
+	writeFileSync(path, "{");
+	try {
+		const { press, close } = terminal(await app.menu(data, "en"), 104, 36);
+		expect(await press(down, "ri")).toContain("›   writer");
+		const view = await press(homeKey);
+		expect(view).toContain("› Retry reading the file");
+		expect(view).toContain("Esc Exit");
+		await press(esc);
+		expect(close).toHaveBeenCalledOnce();
+	} finally {
+		rmSync(path);
+	}
+});
+
+test("shared recovery retries from settings and clears each failed source separately", async () => {
+	const { app, data, file } = restrictedRoster();
+	const path = join(cwd, ".pi/agent-models.json");
+	writeFileSync(file, "{");
+	writeFileSync(path, "{");
+	writeFileSync(policyFile, "{}");
+	try {
+		const { frame, press } = terminal(await app.menu(data, "en"), 160, 49);
+		expect(frame()).toContain("Invalid personal settings JSON");
+		expect(frame()).toContain("Invalid project settings JSON");
+		expect(frame()).toContain("All launches and retries are paused.");
+		expect(frame()).not.toContain("Available without this file");
+		expect(await press("\t", endKey)).toContain("› Recheck project rules");
+		expect(frame()).toContain("Reload rules and assignments.");
+		policy([], []);
+		const verified = await press(enter);
+		expect(verified).toContain("Rules loaded.");
+		expect(verified).not.toContain("All launches and retries are paused.");
+		expect(verified).toContain("Invalid personal settings JSON");
+		expect(verified).toContain("Invalid project settings JSON");
+		writeFileSync(
+			file,
+			JSON.stringify({ ...emptyPersonal, groups: { strong: pair } }),
+		);
+		const independent = await press(enter);
+		expect(independent).toContain("No launch depends on this file.");
+		expect(independent).not.toContain("Invalid personal settings JSON");
+		expect(independent).toContain("› Retry reading the file");
+		expect(readFileSync(path, "utf8")).toBe("{");
+		rmSync(path);
+		expect(await press(enter)).toContain("›   architect");
+		expect(existsSync(path)).toBe(false);
+	} finally {
+		rmSync(path, { force: true });
+		rmSync(policyFile, { force: true });
+	}
+});
+
 test("rules recovery distinguishes an empty document from absence and refreshes the current roster without a launch", async () => {
 	const { app, data, role } = restrictedRoster();
 	const { storage } = await import("../src/infrastructure/index.js");
@@ -11577,6 +11855,8 @@ test("a missing Thinking source cannot unlock a denied personal group model", as
 	policy([], ["demo/beta"]);
 	try {
 		const { press } = terminal(await app.menu(data, "en"), 104, 36);
+		expect(await press()).toContain("› Retry reading the file");
+		expect(await press(down)).toContain("›   architect");
 		const picker = await press(enter, "m", homeKey, down);
 		expect(picker).toContain("› Use group model");
 		expect(picker).toContain("🔒 Project blocks this model");
@@ -11619,6 +11899,7 @@ test.each([pair, { model: pair.model }])(
 			expect(after).toContain("Invalid project settings JSON");
 			expect(after).toContain("› Retry reading the file");
 			expect(after).toContain("Cannot launch: 1 of 4.");
+			expect(after).not.toContain("Available without this file");
 			expect(after).toContain(
 				"architect · 🔒 Project blocks this model · demo/alpha",
 			);

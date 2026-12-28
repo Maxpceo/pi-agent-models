@@ -1990,3 +1990,164 @@ test.each([false, true])(
 		}
 	},
 );
+
+test("shared copy discards an in-place source edit during the final path check", async () => {
+	const path = storage.sharedFile(project);
+	const copy = join(
+		project.profile,
+		"agent-models/shared",
+		`${project.project}.json`,
+	);
+	writeFileSync(path, raw);
+	expect(await storage.remember(project, raw)).toBe(true);
+	const candidate = raw.replace("high", "low");
+	const newer = raw.replace("high", "medium");
+	writeFileSync(path, candidate);
+	const fs = await import("node:fs/promises");
+	const lstat = fs.lstat;
+	let checks = 0;
+	const edit = vi.spyOn(fs, "lstat").mockImplementation(async (name) => {
+		if (name === path && ++checks === 2) writeFileSync(path, newer);
+		return lstat(name);
+	});
+	try {
+		expect(await storage.remember(project, candidate)).toBe("changed");
+		expect(readFileSync(path, "utf8")).toBe(newer);
+		expect(readFileSync(copy, "utf8")).toBe(raw);
+	} finally {
+		edit.mockRestore();
+	}
+});
+
+test("shared read cannot confirm absence if the assignment file appears during the check", async () => {
+	const path = storage.sharedFile(project);
+	const fs = await import("node:fs/promises");
+	const lstat = fs.lstat;
+	const edit = vi.spyOn(fs, "lstat").mockImplementation(async (name) => {
+		try {
+			return await lstat(name);
+		} catch (error) {
+			if (name === path) writeFileSync(path, "{");
+			throw error;
+		}
+	});
+	try {
+		expect(await storage.read(path)).toEqual({ error: "changed" });
+		expect(await storage.read(path)).toMatchObject({ error: "invalidJson" });
+	} finally {
+		edit.mockRestore();
+	}
+});
+
+test("a staged shared copy from a linked process cannot supersede the newer main revision", async () => {
+	const { main, linked, path, git } = testWorktrees();
+	const sub = join(linked, "src");
+	mkdirSync(sub);
+	const location = await findProject({ cwd: main });
+	if ("error" in location) throw Error(location.error);
+	const copy = join(
+		location.profile,
+		"agent-models/shared",
+		`${location.project}.json`,
+	);
+	const child = spawn(
+		process.execPath,
+		[
+			"--input-type=module",
+			"-e",
+			`
+		import fs from 'node:fs/promises';
+		import { syncBuiltinESMExports } from 'node:module';
+		import { once } from 'node:events';
+		const read = fs.readFile;
+		fs.readFile = async (...args) => {
+			const bytes = await read(...args);
+			if (String(args[0]).endsWith('.tmp')) {
+				process.send('staged');
+				await once(process, 'message');
+			}
+			return bytes;
+		};
+		syncBuiltinESMExports();
+		const { preview } = await import('./dist/startup/index.js');
+		const view = await preview({protocolVersion:2, discovery:true, cwd:process.argv[1], user:'demo', session:'sample', role:'architect', catalog:{architect:null},assignments:{}});
+		process.send(view.current.reason);
+	`,
+			sub,
+		],
+		{
+			stdio: ["ignore", "ignore", "inherit", "ipc"],
+			env: {
+				PATH: process.env.PATH,
+				HOME: home,
+				PI_CODING_AGENT_DIR: location.profile,
+			},
+		},
+	);
+	const exited = once(child, "exit");
+	try {
+		const signal = AbortSignal.timeout(5000);
+		expect((await once(child, "message", { signal }))[0]).toBe("staged");
+		const next = raw.replace("high", "off");
+		writeFileSync(path, next);
+		expect(await storage.remember(location, next)).toBe(true);
+		const response = once(child, "message", { signal });
+		child.send("resume");
+		expect((await response)[0]).toBe("Project settings changed during read");
+		expect(readFileSync(copy, "utf8")).toBe(next);
+		expect(readFileSync(path, "utf8")).toBe(next);
+		expect(git(main, "status", "--porcelain")).toBe(
+			" M .pi/agent-models.json\n",
+		);
+		expect(git(linked, "status", "--porcelain")).toBe("");
+	} finally {
+		child.kill();
+		await exited;
+	}
+});
+
+test("shared copy permission failure is only a warning for the unchanged verified source", async () => {
+	const { wire } = await import("../src/startup/wire.js");
+	const { mockFacts } = await import("./facts.js");
+	const path = storage.sharedFile(project);
+	const copy = join(
+		project.profile,
+		"agent-models/shared",
+		`${project.project}.json`,
+	);
+	writeFileSync(path, raw);
+	expect(await storage.remember(project, raw)).toBe(true);
+	chmodSync(copy, 0o400);
+	const next = raw.replace("high", "off");
+	writeFileSync(path, next);
+	const request = {
+		cwd: project.taskRoot,
+		protocolVersion: 2 as const,
+		discovery: true as const,
+		catalog: { architect: null },
+		user: "demo",
+		session: "sample",
+		assignments: {},
+	};
+	const app = wire(mockFacts({ model: "demo/alpha", thinking: "off" }));
+	const menu = await app.menu(request, "en");
+	try {
+		expect(menu.response).toMatchObject({
+			kind: "list",
+			fileNotice: { code: "copyFailed", address: path },
+		});
+		expect(menu.response).not.toHaveProperty("suspendedRoles");
+		expect(
+			await app.api.resolveLaunch({ ...request, role: "architect" }),
+		).toMatchObject({
+			kind: "allowed",
+			thinking: { scope: "project", value: "off" },
+		});
+		writeFileSync(path, "{");
+		expect(await storage.remember(project, next)).toBe("changed");
+		expect(readFileSync(copy, "utf8")).toBe(raw);
+	} finally {
+		menu.dispose();
+		chmodSync(copy, 0o600);
+	}
+});

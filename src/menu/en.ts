@@ -317,6 +317,18 @@ export default {
 	backupSelection: "Permanent selection",
 	ordinarySelection: "Regular assignments",
 	retryFile: "Retry reading the file",
+	recheckRules: "Recheck project rules",
+	reloadSettings: "Reload rules and assignments.",
+	sharedReadFailed: "Could not read project settings",
+	sharedReadOnly:
+		"Reading leaves the shared file and your personal settings intact.",
+	sharedReload: "Reload the file once it has been fixed in the project.",
+	availableWithoutFile: "Available without this file",
+	onHold: "Launches on hold:",
+	needsFile: "Their model or Thinking cannot be determined without this file.",
+	noDependents: "No launch depends on this file.",
+	stillDamaged:
+		"The file is still damaged. Repair it and retry, or choose another available option.",
 	dependentPaused:
 		"Only dependent launches are paused by this file. Repair it outside the menu and retry.",
 	invalidRules: "Invalid project rules",
