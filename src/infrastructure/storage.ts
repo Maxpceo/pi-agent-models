@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
 	access,
@@ -44,6 +44,8 @@ async function regular(path: string) {
 	if (entry && (!entry.isFile() || entry.nlink !== 1)) throw Error("file");
 	return entry;
 }
+const libraryKey = (project: Project) =>
+	createHash("sha256").update(project.personalFile).digest("hex") + ".library";
 const safeOpen = constants.O_NOFOLLOW | constants.O_NONBLOCK;
 async function content(file: string) {
 	const dir = dirname(file);
@@ -79,6 +81,9 @@ const read: Storage["read"] = async (file) => {
 	}
 	if (bytes === "changed") return { error: "changed" };
 	if (!bytes) return null;
+	return decode(bytes);
+};
+function decode(bytes: Buffer): Awaited<ReturnType<Storage["read"]>> {
 	let raw = "";
 	try {
 		raw = new TextDecoder("utf-8", {
@@ -93,7 +98,7 @@ const read: Storage["read"] = async (file) => {
 		}
 		return { error: "invalidJson" };
 	}
-};
+}
 async function writableDirectory(dir: string) {
 	const info = await directory(dir);
 	if (!info || !(info.mode & 0o222)) throw Error("permission");
@@ -154,8 +159,12 @@ export function createStorage(
 		await directory(dir);
 		await outsideGit(dir);
 	}
-	async function privateDirectory(project: Project, active?: () => boolean) {
-		const dir = join(dirname(dirname(project.personalFile)), "shared");
+	async function privateDirectory(
+		project: Project,
+		active?: () => boolean,
+		area: "shared" | "library-locks" = "shared",
+	) {
+		const dir = join(dirname(dirname(project.personalFile)), area);
 		await prepare(dir);
 		if (active && !active()) throw Error("closed");
 		await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -170,6 +179,7 @@ export function createStorage(
 		key: string,
 		wait = true,
 		active?: () => boolean,
+		reader = false,
 	) {
 		if (active && !active()) throw Error("closed");
 		await mkdir(locks, { recursive: true, mode: 0o700 });
@@ -187,7 +197,9 @@ export function createStorage(
 		const db = new DatabaseSync(file);
 		for (let attempts = 0; ; attempts++) {
 			try {
-				db.exec("BEGIN EXCLUSIVE");
+				db.exec(
+					reader ? "BEGIN; SELECT * FROM sqlite_schema" : "BEGIN EXCLUSIVE",
+				);
 				return db;
 			} catch (error) {
 				// Yield on SQLITE_BUSY: the current holder can share our event loop.
@@ -339,6 +351,83 @@ export function createStorage(
 	}
 	return {
 		read,
+		async holdLibrary(project) {
+			const { dir: locks } = await privateDirectory(
+				project,
+				undefined,
+				"library-locks",
+			);
+			const db = await acquire(
+				locks,
+				libraryKey(project),
+				false,
+				undefined,
+				true,
+			);
+			return () => db.close();
+		},
+		async inspectRecovery(project) {
+			const file = project.personalFile;
+			const backup = file + ".bak";
+			const dir = dirname(file);
+			await prepare(dir);
+			const damaged = await content(file);
+			const info = await regular(backup);
+			const copy = await content(backup);
+			if (!info || !Buffer.isBuffer(copy) || !Buffer.isBuffer(damaged))
+				return null;
+			return {
+				target: decode(damaged),
+				backup: decode(copy),
+				time: info.mtimeMs,
+				async restore(publication) {
+					// Caller holds the project writer lock. A live named selection
+					// keeps a reader even after its editor closes.
+					const gate = await acquire(
+						(
+							await privateDirectory(
+								project,
+								publication.active,
+								"library-locks",
+							)
+						).dir,
+						libraryKey(project),
+						false,
+					).catch(() => null);
+					if (!gate) return "locked";
+					const temps: string[] = [];
+					try {
+						const staged = await stage(dir, copy.toString("utf8"), temps).catch(
+							() => null,
+						);
+						if (!staged) return "stageFailed";
+						await checkMutation(file);
+						const currentCopy = await content(backup);
+						const current = await content(file);
+						if (
+							!Buffer.isBuffer(currentCopy) ||
+							!copy.equals(currentCopy) ||
+							!Buffer.isBuffer(current) ||
+							!damaged.equals(current)
+						)
+							return "changed";
+						if (!publication.begin()) return "writeFailed";
+						try {
+							await rename(staged, file);
+						} catch {
+							return "renameFailed";
+						}
+						publication.published(copy.toString("utf8"));
+						return "saved";
+					} catch {
+						return "permission";
+					} finally {
+						gate.close();
+						await cleanup(temps);
+					}
+				},
+			};
+		},
 		sharedFile,
 		newPresetId: randomUUID,
 		async acquireEditor(project) {

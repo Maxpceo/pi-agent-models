@@ -79,7 +79,7 @@ const escapeName = (name: string) =>
 const safe = (name: string) =>
 	escapeName(name.trim() !== name ? `«${name}»` : name);
 // A delimiter can itself be part of a name. Escape significant spacing instead.
-const targetName = (name: string) =>
+export const targetName = (name: string) =>
 	escapeName(name).replace(/^\s|\s$|(?<= ) /gu, escapedCode);
 function deletionOutcome(t: Text, plan: Deletion) {
 	const next = plan.proposedPreset;

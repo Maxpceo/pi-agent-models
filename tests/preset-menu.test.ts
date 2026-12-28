@@ -1298,6 +1298,102 @@ test.each(["model", "thinking"] as const)(
 	},
 );
 
+test("personal recovery never reports success if the replacement cannot be verified", async () => {
+	const { press, file, read } = await setup("en", "{", {}, 2);
+	writeFileSync(file + ".bak", JSON.stringify(active));
+	await press(enter, down, enter, down);
+	const { storage } = await import("../src/infrastructure/index.js");
+	const check = vi
+		.spyOn(storage, "read")
+		.mockResolvedValueOnce({ error: "unreadable" });
+	const message = await press(enter);
+	expect(check).toHaveBeenCalledWith(file);
+	expect(message).toContain("Could not verify");
+	expect(message).not.toContain("Personal settings restored");
+	expect(read()).toEqual(active);
+});
+test("personal recovery preserves spaced names and shows an ordinary assignment before confirmation", async () => {
+	const { press, file, read } = await setup("en", "{", {}, 2);
+	const doc = {
+		...active,
+		permanent: null,
+		roles: { architect: { model: "demo/alpha", thinking: "high" } },
+		presets: { p: { ...original, name: " Atlas " } },
+	};
+	writeFileSync(file + ".bak", JSON.stringify(doc));
+	const { utimesSync, chmodSync } = await import("node:fs");
+	const time = new Date("2025-03-10T12:23:34Z");
+	utimesSync(file + ".bak", time, time);
+	const preview = await press(enter, down, enter);
+	expect(preview).toContain("demo/alpha");
+	expect(preview).toContain("high");
+	expect(preview).toContain("Later changes");
+	expect(preview).toContain(
+		new Intl.DateTimeFormat("en-GB", {
+			dateStyle: "medium",
+			timeStyle: "long",
+		}).format(time),
+	);
+	chmodSync(file + ".bak", 0);
+	const error = await press(down, enter);
+	chmodSync(file + ".bak", 0o600);
+	expect(error).toContain("access");
+	expect(error).toContain("Retry reading the file");
+	expect(readFileSync(file, "utf8")).toBe("{");
+	expect(JSON.parse(readFileSync(file + ".bak", "utf8"))).toEqual(doc);
+	await press(enter, down, enter);
+	await press(down, enter);
+	expect(read()).toEqual(doc);
+});
+
+test("personal recovery reports both broken files before retry", async () => {
+	const { storage } = await import("../src/infrastructure/index.js");
+	const read = storage.read;
+	vi.spyOn(storage, "read").mockImplementation(async (path) =>
+		path.endsWith("/.pi/agent-models.json")
+			? { error: "invalidJson" }
+			: read(path),
+	);
+	const { frame, size } = await setup("en", "{", {}, 2);
+	size.h = 46;
+	size.w = 160;
+	expect(frame()).toContain("Invalid project settings JSON");
+	expect(frame()).toContain("Invalid personal settings JSON");
+});
+
+test.each(["en", "ru"] as const)(
+	"personal recovery in %s defaults to cancel and rechecks the backup",
+	async (lang) => {
+		const { file, frame, press, read, size } = await setup(lang, "{", {}, 2);
+		const en = lang === "en";
+		const restore = en
+			? "Restore from backup"
+			: "Восстановить из резервной копии";
+		expect(frame()).toContain(en ? "No usable backup" : "Нет пригодной копии");
+		writeFileSync(file + ".bak", JSON.stringify(active));
+		expect(await press(enter, down)).toContain("› " + restore);
+		const summary = await press(enter);
+		expect(summary).toContain("Atlas");
+		expect(summary).toContain("demo/alpha");
+		expect(summary).toContain(en ? "› Cancel" : "› Отмена");
+		await press(enter);
+		expect(readFileSync(file, "utf8")).toBe("{");
+		await press(enter, down);
+		size.h = 7;
+		await press(enter);
+		expect(readFileSync(file, "utf8")).toBe("{");
+		size.h = 27;
+		frame();
+		writeFileSync(file + ".bak", "{}");
+		await press(enter);
+		expect(readFileSync(file, "utf8")).toBe("{");
+		writeFileSync(file + ".bak", JSON.stringify(active));
+		await press(enter, down, enter, down, enter);
+		expect(read()).toEqual(active);
+		expect(JSON.parse(readFileSync(file + ".bak", "utf8"))).toEqual(active);
+	},
+);
+
 test("an unreadable library never looks empty; a stale selection or edited file is never overwritten", async () => {
 	const { press, file, read, size } = await setup("en", "{");
 	size.w = 104;

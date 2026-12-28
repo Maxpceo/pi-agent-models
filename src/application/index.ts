@@ -164,6 +164,7 @@ type SessionRevision = Readonly<Switches & { layer: Layer; revision: number }>;
 export function createLiveSession() {
 	const lifetime = new AbortController();
 	const confirmed = new Map<string, SessionRevision>();
+	const leases = new Map<string, () => void>();
 	const key = ({ project, profile, personalFile }: Project) =>
 		JSON.stringify([project, profile, personalFile]);
 	return {
@@ -174,6 +175,7 @@ export function createLiveSession() {
 			revision: number,
 			draft: Layer,
 			switches: Switches = confirmed.get(key(project)) ?? defaults,
+			lease?: () => void,
 		) {
 			if (
 				lifetime.signal.aborted ||
@@ -184,6 +186,12 @@ export function createLiveSession() {
 			for (const map of Object.values(layer)) {
 				for (const pair of Object.values(map)) Object.freeze(pair);
 				Object.freeze(map);
+			}
+			const id = key(project);
+			if (lease || switches.temporary?.kind !== "named") {
+				leases.get(id)?.();
+				leases.delete(id);
+				if (lease) leases.set(id, lease);
 			}
 			confirmed.set(
 				key(project),
@@ -197,6 +205,8 @@ export function createLiveSession() {
 			return true;
 		},
 		shutdown() {
+			for (const release of leases.values()) release();
+			leases.clear();
 			confirmed.clear();
 			lifetime.abort();
 		},
@@ -204,6 +214,7 @@ export function createLiveSession() {
 }
 export type LiveSession = ReturnType<typeof createLiveSession>;
 type ListNotices = {
+	suspendedRoles?: string[];
 	linkedWorktree?: true;
 	rulesStatus?: "loaded" | "absent" | RuleFailure;
 	personalNotice?: { code: PersonalError; address: string };
@@ -240,6 +251,13 @@ export type Publication = {
 	published: (raw: string) => void;
 };
 export type Storage = {
+	holdLibrary?: (project: Project) => Promise<() => void>;
+	inspectRecovery?: (project: Project) => Promise<{
+		target: Read;
+		backup: Read;
+		time: number;
+		restore: (publication: Publication) => ReturnType<Storage["replace"]>;
+	} | null>;
 	newPresetId: () => string;
 	acquireEditor: (
 		project: Project,
@@ -269,6 +287,7 @@ export type Storage = {
 		| "changed"
 		| "permission"
 		| "backupFailed"
+		| "locked"
 		| "unsafeLocation"
 		| "stageFailed"
 		| "renameFailed"
@@ -483,7 +502,13 @@ type MenuReader = {
 	list: (input: unknown) => Promise<List | (Denied & ListNotices)>;
 	selected: (input: unknown) => Promise<Selected>;
 };
+export type RecoveryPlan = {
+	document: PersonalDocument;
+	time: number;
+	save: () => Promise<SaveStatus | "unverifiedRecovery">;
+};
 export type EditorSession = MenuReader & {
+	recovery?: () => Promise<RecoveryPlan | null>;
 	library: (input: ListInput) => Promise<PresetLibrary | Denied>;
 	git: boolean;
 	close: () => void;
@@ -702,7 +727,8 @@ const blockedByPersonal = ({
 	model,
 	thinking,
 }: Record<Field, PresetSelection>) =>
-	model.scope !== "session" || thinking.scope !== "session";
+	model.scope !== "session" ||
+	(thinking.scope !== "session" && model.preset !== "forceAllModel");
 function ordinaryFields(
 	fields: Record<Field, PresetSelection>,
 ): fields is Fields {
@@ -1205,6 +1231,46 @@ function receipt(owner: Ownership, read: () => Promise<Read>) {
 			}),
 	};
 }
+async function recoveryPlan(
+	store: Storage,
+	owner: Ownership,
+	stillCurrent: () => Promise<boolean>,
+): Promise<RecoveryPlan | null> {
+	const { project, active } = owner;
+	const candidate = await store.inspectRecovery?.(project).catch(() => null);
+	if (!candidate || !active()) return null;
+	const target = readSettings(candidate.target, "personal");
+	const document = readSettings(candidate.backup, "personal");
+	if (typeof target !== "string" || !document || typeof document === "string")
+		return null;
+	const proof = receipt(owner, () => store.read(project.personalFile));
+	return {
+		document,
+		time: candidate.time,
+		async save() {
+			return store
+				.lock(
+					project,
+					async (): Promise<SaveStatus | "unverifiedRecovery"> => {
+						if (!(await stillCurrent())) return "changed";
+						if (!proof.pending()) {
+							const result = await proof.write(candidate.restore);
+							if (result !== "saved") return result;
+						}
+						return (await proof.verify()) === "saved"
+							? "saved"
+							: "unverifiedRecovery";
+					},
+					active,
+				)
+				.catch(() =>
+					proof.pending()
+						? ("unverifiedRecovery" as const)
+						: ("writeFailed" as const),
+				);
+		},
+	};
+}
 type Install = (
 	next: PersonalDocument,
 	valid?: () => boolean,
@@ -1531,6 +1597,9 @@ export function createOperations(
 			return mode === "list"
 				? {
 						...denied,
+						...(presetError
+							? { suspendedRoles: [...membership.members.keys()] }
+							: {}),
 						...listNotices({
 							verification,
 							location,
@@ -2555,21 +2624,37 @@ export function createOperations(
 									)
 										return "changed";
 									if (install) return install(checked.next, valid);
-									const latest = await store.read(destination);
-									if (
-										!valid() ||
-										(latest && "error" in latest) ||
-										(latest?.raw ?? null) !== previous
-									)
-										return "changed";
-									return memory?.replace(
-										owner.project,
-										revision,
-										checked.layer,
-										checked.switches,
-									)
-										? "saved"
-										: "changed";
+									let release: (() => void) | undefined;
+									try {
+										if (
+											checked.switches.temporary?.kind === "named" &&
+											store.holdLibrary
+										) {
+											const lease = await store
+												.holdLibrary(owner.project)
+												.catch(() => null);
+											if (!lease) return "locked";
+											release = lease;
+										}
+										const latest = await store.read(destination);
+										if (
+											!valid() ||
+											(latest && "error" in latest) ||
+											(latest?.raw ?? null) !== previous ||
+											!memory?.replace(
+												owner.project,
+												revision,
+												checked.layer,
+												checked.switches,
+												release,
+											)
+										)
+											return "changed";
+										release = undefined;
+										return "saved";
+									} finally {
+										release?.();
+									}
 								},
 								owner,
 							);
@@ -2913,7 +2998,8 @@ export function createOperations(
 						});
 						if (!valid(raw, "list")) return deny("invalid");
 						if (!ports) return deny("project");
-						const location = await ports.findProject(projectRequest(raw));
+						const request = projectRequest(raw);
+						const location = await ports.findProject(request);
 						if ("error" in location) return deny(location.error);
 						const lifetime =
 							memory && signal
@@ -2926,6 +3012,11 @@ export function createOperations(
 						if (!owner.active()) return deny("locked");
 						return {
 							git: location.git,
+							recovery: () =>
+								recoveryPlan(storage, owner, async () => {
+									const latest = await ports.findProject(request);
+									return !("error" in latest) && sameProject(latest, location);
+								}),
 							close: owner.close,
 							list: (raw) => list(raw, owner),
 							selected: (raw) => selected(raw, owner),

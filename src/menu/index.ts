@@ -22,7 +22,7 @@ import {
 } from "../application/index.js";
 import en from "./en.js";
 import { presetLabel, presetMenu } from "./presets.js";
-import { recoveryIssues, recoveryText } from "./recovery.js";
+import { backupReview, recoveryIssues, recoveryText } from "./recovery.js";
 import ru from "./ru.js";
 import {
 	agentUnit,
@@ -427,6 +427,16 @@ export function bindMenu(operations: Operations) {
 			disposed = true;
 			session?.close();
 		}
+		let backup: import("../application/index.js").RecoveryPlan | null = null;
+		async function inspect(result: unknown) {
+			backup =
+				result &&
+				typeof result === "object" &&
+				"personalNotice" in result &&
+				result.personalNotice
+					? ((await session?.recovery?.()) ?? null)
+					: null;
+		}
 		const load = async () => {
 			if (input && typeof input === "object" && "role" in input)
 				return (session ?? operations).selected(input);
@@ -460,6 +470,7 @@ export function bindMenu(operations: Operations) {
 					session?.language?.(),
 					session ? undefined : operations.locale?.(),
 				]);
+				await inspect(initial.response);
 				return { initial, initialLanguage, locale };
 			} catch (error) {
 				session?.close();
@@ -626,7 +637,32 @@ export function bindMenu(operations: Operations) {
 			let { response, group, fileNotice, activePreset } = initial,
 				profile = initialLanguage;
 			function readIssues(retry = false) {
-				return "rulesStatus" in response ? recoveryIssues(response, retry) : [];
+				const issues =
+					"rulesStatus" in response ? recoveryIssues(response, retry) : [];
+				return backup && issues.length
+					? [issues[0], "restore" as const, ...issues.slice(1)]
+					: issues;
+			}
+			let restoring = false,
+				acceptBackup = false;
+			async function applyBackup() {
+				const result = await backup?.save();
+				restoring = acceptBackup = false;
+				const message =
+					result === "saved"
+						? t.restoredPersonal
+						: result === "locked"
+							? t.recoveryBusy
+							: result === "unverifiedRecovery" ||
+									result === "stageFailed" ||
+									result === "renameFailed" ||
+									result === "permission" ||
+									result === "unsafeLocation" ||
+									result === "changed"
+								? t[result]
+								: t.recoveryFailed;
+				await reload(true);
+				status = () => [message];
 			}
 			let recovery = readIssues(),
 				retryIndex = 0;
@@ -886,6 +922,7 @@ export function bindMenu(operations: Operations) {
 					profile = state.initialLanguage;
 					t = translations(profile, language ?? state.locale);
 				} else ({ response, group, fileNotice, activePreset } = await load());
+				await inspect(response);
 				recovery = readIssues(retry);
 				retryIndex = 0;
 				if (retry || recovery.length) {
@@ -1680,7 +1717,8 @@ export function bindMenu(operations: Operations) {
 							),
 						]);
 					}
-					const intent = dialog === "member" ? t.select : t.save.split(" ")[0];
+					const intent =
+						restoring || dialog === "member" ? t.select : t.save.split(" ")[0];
 					if (!fits) {
 						if (dialog === "save") shownStatus = status;
 						return footer([...enlarge(), ...summary], [pager]);
@@ -2868,12 +2906,38 @@ export function bindMenu(operations: Operations) {
 						for (const row of wrapNotice(text.replace(/\p{Cc}/gu, "?"), w))
 							body.push(line([part(row, tone)]));
 					};
+					const onlyPersonal =
+						"personalNotice" in response &&
+						response.personalNotice &&
+						recovery.length === (backup ? 2 : 1)
+							? response.personalNotice
+							: null;
 					if (ruleResult) add(ruleResult, "accent");
 					let at = 0;
 					for (const [index, issue] of recovery.entries()) {
+						if (!issue) continue;
+						if (issue === "restore") {
+							const selected = index === retryIndex;
+							if (selected) at = body.length;
+							body.push(
+								line(
+									[part(option(t.restoreBackup, selected), "accent", selected)],
+									selected ? "focus" : "bg",
+								),
+							);
+							continue;
+						}
 						if (index) body.push(line([part(bar, "edge")]));
-						for (const text of recoveryText(t, issue, linked))
-							add(text, "warn");
+						if (onlyPersonal)
+							add(
+								onlyPersonal.code === "changed"
+									? t.unstable
+									: t[onlyPersonal.code],
+								"warn",
+							);
+						else
+							for (const text of recoveryText(t, issue, linked))
+								add(text, "warn");
 						const selected = index === retryIndex;
 						if (selected) at = body.length;
 						body.push(
@@ -2882,7 +2946,15 @@ export function bindMenu(operations: Operations) {
 								selected ? "focus" : "bg",
 							),
 						);
+						if (
+							"personalNotice" in response &&
+							issue === response.personalNotice &&
+							!backup
+						)
+							add(t.noBackup, "sub");
 					}
+					if ("suspendedRoles" in response && response.suspendedRoles?.length)
+						add(t.affected + ": " + response.suspendedRoles.join(", "), "warn");
 					for (const message of info) add(message, "warn");
 					if (
 						response.kind === "denied" &&
@@ -2905,12 +2977,36 @@ export function bindMenu(operations: Operations) {
 							body.push(line([part(bar, "edge")]));
 							if (summary) add(summary, "warn");
 							for (const reason of denied) add(reason, "warn");
-							for (const row of rows)
-								add(
-									`${row.role} · ${row.current.model.value ?? t.unknown} · ${row.current.thinking.value ?? t.unknown}`,
-									"sub",
+							const personal = response.personalNotice;
+							const suspended = response.groups
+								.flatMap((g) => g.roles)
+								.filter(
+									(row) =>
+										personal && row.current.reason === errors[personal.code][0],
 								);
+							if (suspended.length)
+								add(
+									t.affected + ": " + suspended.map((r) => r.role).join(", "),
+									"warn",
+								);
+							for (const { role, current } of personal ? suspended : rows) {
+								const model = current.model.value ?? t.unknown;
+								const thinking = current.thinking.value ?? t.unknown;
+								if (personal && !wide) {
+									add(role, "sub");
+									add(t.model.padEnd(10) + model, "sub");
+									add("Thinking  " + thinking, "sub");
+								} else
+									add(
+										role + " · " + model + (personal ? "  " : " · ") + thinking,
+										"sub",
+									);
+							}
 						}
+					}
+					if (onlyPersonal) {
+						add(onlyPersonal.address, "sub");
+						add(t.dependentPaused, "sub");
 					}
 					const room = h - 3;
 					range = listWindow(
@@ -2925,7 +3021,9 @@ export function bindMenu(operations: Operations) {
 							: "";
 					const hint = range.hidden
 						? `Enter ${t.focus}`
-						: `↑↓ Enter ${t.select}`;
+						: response.kind === "denied" && recovery[retryIndex] !== "restore"
+							? t.retryRead
+							: `↑↓ Enter ${t.select}`;
 					return [
 						line([part(tabs, "accent", true)]),
 						line([part(bar.slice(measure(label)), "edge"), part(label, "sub")]),
@@ -2934,6 +3032,17 @@ export function bindMenu(operations: Operations) {
 					];
 				}
 				function listView() {
+					if (restoring && backup) {
+						const { summary, sections } = backupReview(t, backup);
+						return review(
+							[
+								...summary.flatMap((text) => wrapNotice(text, w)),
+								option(t.cancel, !acceptBackup),
+								option(t.restoreBackup, acceptBackup),
+							],
+							sections,
+						);
+					}
 					if (response.kind === "denied") {
 						if (recovery[retryIndex]) return recoveryView();
 						const what =
@@ -3826,6 +3935,7 @@ export function bindMenu(operations: Operations) {
 				if (busy && !(key === esc && retryingEditor())) return;
 				const visible = confirmed;
 				const listing =
+					!restoring &&
 					!presets &&
 					!editor &&
 					!details &&
@@ -3888,7 +3998,13 @@ export function bindMenu(operations: Operations) {
 				let task: Promise<void> | undefined;
 				let progress: true | "loading" | "rules" = true;
 				const prediction = dialog === "model" || dialog === "thinking";
-				if (settings) task = configure(key, visible);
+				if (restoring) {
+					if (key === esc || (key === enter && !acceptBackup)) {
+						restoring = acceptBackup = false;
+						resetView();
+					} else if (direction(key)) acceptBackup = direction(key) > 0;
+					else if (key === enter && visible) task = applyBackup();
+				} else if (settings) task = configure(key, visible);
 				else if (
 					key === "\t" &&
 					!dialog &&
@@ -3912,7 +4028,12 @@ export function bindMenu(operations: Operations) {
 					}
 				} else if (details) return;
 				else if (recovery[retryIndex]) {
-					if (key === enter) {
+					if (key === enter && recovery[retryIndex] === "restore") {
+						restoring = true;
+						acceptBackup = false;
+						listStart = undefined;
+						resetView();
+					} else if (key === enter) {
 						listStart = undefined;
 						status = undefined;
 						progress = "rules";
