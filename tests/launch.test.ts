@@ -1811,15 +1811,15 @@ async function editCard(t: Lab, input: Input | DiscoveryInput, group = false) {
 	return press;
 }
 // Literal expectations supplied by each scenario, independent of the resolver.
+type LaunchField = (
+	| Omit<ReturnType<typeof expectedField>, "preset">
+	| { value: string; scope: null; source: "unset" }
+) & { preset: "named" | null };
 async function assignmentLaunch(
 	t: Lab,
 	input: Input | DiscoveryInput,
-	model:
-		| ReturnType<typeof expectedField>
-		| { value: string; scope: null; source: "unset"; preset: null },
-	thinking:
-		| ReturnType<typeof expectedField>
-		| { value: string; scope: null; source: "unset"; preset: null },
+	model: LaunchField,
+	thinking: LaunchField,
 	flags: string[],
 	{ api, menu, sessionOverlay } = wire(fixtureFacts(input.cwd, t.env)),
 	connected = false,
@@ -1831,7 +1831,12 @@ async function assignmentLaunch(
 		role: input.role,
 		current: { model, thinking },
 	});
-	expect((await menu(input, "en")).response).toEqual(summary);
+	const view = await menu(input, "en");
+	try {
+		expect(view.response).toEqual(summary);
+	} finally {
+		view.dispose();
+	}
 	if (!connected) expect(JSON.parse(t.preview(input).stdout)).toEqual(summary);
 	const { answer, child } = await t.launch(api, input);
 	if (!child) throw Error(JSON.stringify(answer));
@@ -1868,6 +1873,7 @@ async function assignmentLaunch(
 		expect(JSON.parse(t.read("reply"))).toEqual(answer);
 	}
 	expect(t.read("requests")).toBe("");
+	return answer;
 }
 
 test.each([".", "src"])(
@@ -4616,3 +4622,212 @@ test("rules recovery in two live sessions: no personal or temporary exception af
 		t.cleanup();
 	}
 }, 30000);
+
+test("shared recovery in linked sessions: no fallback on either field, independent launches and Git repair", async () => {
+	const t = lab();
+	const { createLiveSession } = await import("../src/application/index.js");
+	const { default: fixture } = await import("./fixtures/shared-recovery.json", {
+		with: { type: "json" },
+	});
+	const main = createLiveSession(),
+		task = createLiveSession();
+	try {
+		const git = (...args: string[]) =>
+			execFileSync("git", args, { cwd: t.cwd, env: t.env, encoding: "utf8" });
+		const path = ".pi/agent-models.json";
+		const shared = join(t.cwd, path);
+		const valid = JSON.stringify(fixture.project);
+		const broken = '{\n"version":1,\n}';
+		const policy = join(t.cwd, ".pi/agent-models.rules.json");
+		const rules = JSON.stringify(fixture.rules);
+		writeFileSync(shared, valid);
+		writeFileSync(policy, rules);
+		git("init", "-q", "-b", "primary");
+		git("add", ".pi");
+		git(
+			"-c",
+			"user.name=Demo",
+			"-c",
+			"user.email=test@example.invalid",
+			"commit",
+			"-qm",
+			"Initial",
+		);
+		const linked = join(t.home, "linked"),
+			sub = join(linked, "src");
+		git("worktree", "add", "-q", "--detach", linked);
+		mkdirSync(sub);
+		const project = await findProject({ cwd: sub, suppliedCatalog: true });
+		if ("error" in project) throw Error(project.error);
+		t.env.EXPECTED_PROJECT = project.project;
+		const file = project.personalFile;
+		const copy = join(
+			project.profile,
+			"agent-models/shared",
+			`${project.project}.json`,
+		);
+		mkdirSync(dirname(file), { recursive: true });
+		const personal = JSON.stringify({ ...fixture.personal, permanent: null });
+		writeFileSync(file, personal);
+		const base: DiscoveryInput = {
+			protocolVersion: 2,
+			discovery: true,
+			cwd: t.cwd,
+			role: "architect",
+			user: "demo",
+			session: "sample",
+			catalog: { architect: "strong", "code-reviewer": "strong" },
+			assignments: {},
+		};
+		const a = wire(fixtureFacts(t.cwd, t.env), fixtureModels, main);
+		const b = wire(fixtureFacts(sub, t.env), fixtureModels, task);
+		const linkedInput = { ...base, cwd: sub };
+		task.replace(project, 0, {
+			roles: { architect: { model: "pi", thinking: "off" } },
+		});
+		const blocked = async (
+			app: typeof a,
+			input: DiscoveryInput,
+			reason: string,
+		) => {
+			const before = counts(t),
+				panels = t.read("panels");
+			const preview = await app.api.preview(input);
+			if (preview.kind !== "preview") throw Error(preview.reason);
+			expect(preview.current.reason).toContain(reason);
+			const { answer, child } = await t.launch(app.api, input);
+			expect(answer).toMatchObject({ kind: "denied", ...preview.current });
+			expect(answer).not.toHaveProperty("actions");
+			expect(child).toBeNull();
+			const overlay = await app.sessionOverlay(input);
+			if (overlay.kind === "denied") throw Error(overlay.reason);
+			const cli = t.connected(input, overlay.value);
+			expect(cli.status).toBe(1);
+			expect(JSON.parse(cli.reply ?? "")).toEqual(answer);
+			expect(counts(t)).toEqual(before);
+			expect(t.read("panels")).toBe(panels);
+			return answer;
+		};
+		const independent = () =>
+			assignmentLaunch(
+				t,
+				linkedInput,
+				expectedField(alpha, "role-pi", "session"),
+				expectedField("off", "role", "session"),
+				["--thinking", "off"],
+				b,
+				true,
+			);
+		const repaired = () =>
+			assignmentLaunch(
+				t,
+				base,
+				expectedField(beta, "role"),
+				expectedField("high", "group", "project"),
+				["--model", beta, "--thinking", "high"],
+				a,
+				true,
+			);
+		writeFileSync(shared, broken);
+		const issue = "Invalid project settings JSON";
+		expect(await blocked(a, base, issue)).toMatchObject({
+			model: expectedField(beta, "role"),
+			thinking: { value: null, scope: null },
+		});
+		expect(existsSync(copy)).toBe(false);
+		writeFileSync(shared, valid);
+		await repaired();
+		expect(readFileSync(copy, "utf8")).toBe(valid);
+		writeFileSync(shared, broken);
+		expect(await blocked(a, base, issue)).toMatchObject({
+			fix: expect.stringContaining(`${shared}:3`),
+		});
+		expect(
+			await blocked(b, { ...linkedInput, role: "code-reviewer" }, issue),
+		).toMatchObject({
+			model: { value: null, scope: null },
+			thinking: expectedField("off", "role"),
+		});
+		await independent();
+		const active = JSON.stringify(fixture.personal);
+		writeFileSync(file, active);
+		const activePreset = {
+			...fixture.personal.permanent,
+			name: "Review",
+			scope: "personal",
+		};
+		const thinking = {
+			...expectedField("low", "group-pi"),
+			preset: "named" as const,
+		};
+		const model = { ...expectedField(beta, "role"), preset: "named" as const };
+		expect(
+			await assignmentLaunch(
+				t,
+				base,
+				model,
+				thinking,
+				["--model", beta],
+				a,
+				true,
+			),
+		).toMatchObject({ activePreset });
+		const reviewer = { ...base, role: "code-reviewer" };
+		const fromPi = {
+			value: alpha,
+			scope: null,
+			source: "unset",
+			preset: "named",
+		} as const;
+		expect(
+			await assignmentLaunch(t, reviewer, fromPi, thinking, [], a, true),
+		).toMatchObject({ activePreset });
+		writeFileSync(
+			policy,
+			JSON.stringify({ ...fixture.rules, deniedModels: [alpha, beta] }),
+		);
+		for (const [input, expected] of [
+			[base, model],
+			[reviewer, fromPi],
+		] as const) {
+			expect(await blocked(a, input, "Model denied")).toMatchObject({
+				activePreset,
+				model: expected,
+				thinking,
+			});
+		}
+		expect(readFileSync(file, "utf8")).toBe(active);
+		expect(readFileSync(shared, "utf8")).toBe(broken);
+		writeFileSync(file, "{");
+		writeFileSync(policy, "{");
+		for (let retry = 0; retry < 2; retry++) {
+			await blocked(a, base, "Invalid personal settings JSON");
+			await blocked(b, linkedInput, "Invalid project rules");
+		}
+		writeFileSync(policy, rules);
+		await independent();
+		expect(readFileSync(file, "utf8")).toBe("{");
+		writeFileSync(file, personal);
+		expect(readFileSync(shared, "utf8")).toBe(broken);
+		expect(readFileSync(copy, "utf8")).toBe(valid);
+		git("restore", "--", path);
+		await repaired();
+		await independent();
+		await assignmentLaunch(
+			t,
+			{ ...linkedInput, role: "code-reviewer" },
+			inheritedModel,
+			expectedField("off", "role"),
+			["--model", alpha, "--thinking", "off"],
+			b,
+			true,
+		);
+		expect(readFileSync(file, "utf8")).toBe(personal);
+		for (const cwd of [t.cwd, linked])
+			expect(git("-C", cwd, "status", "--porcelain", "--ignored")).toBe("");
+	} finally {
+		main.shutdown();
+		task.shutdown();
+		t.cleanup();
+	}
+}, 60000);

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Show which agents need unreadable shared assignments, separately from
+  personal settings and rules errors. Keep unverified Pi defaults distinct
+  from available choices. Retry after manual repair without
+  restarting Pi. Preserve the last verified local copy across linked
+  worktrees and keep independent launches available under the usual checks.
+
 - Restore damaged personal settings from a verified backup after explicit
   confirmation. Protect temporary preset references across sessions and allow
   a session-wide model with Pi Thinking to run independently of damaged

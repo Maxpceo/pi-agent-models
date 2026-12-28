@@ -6,6 +6,7 @@ import {
 	type CatalogEntry,
 	capturePreset,
 	changedAssignments,
+	dependsOnAssignments,
 	differences,
 	effectivePreset,
 	type Field,
@@ -723,19 +724,11 @@ export const errors = {
 		"Provide one catalog role and protocol v1 input. Use drafts only for preview.",
 	],
 } as const;
-const blockedByPersonal = ({
-	model,
-	thinking,
-}: Record<Field, PresetSelection>) =>
-	model.scope !== "session" ||
-	(thinking.scope !== "session" && model.preset !== "forceAllModel");
 function ordinaryFields(
 	fields: Record<Field, PresetSelection>,
 ): fields is Fields {
 	return fields.model.preset === null && fields.thinking.preset === null;
 }
-const blockedByShared = ({ model, thinking }: Record<Field, PresetSelection>) =>
-	!model.scope || !thinking.scope;
 const modelId = (id: string) =>
 	/^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+$/.test(id);
 const thinkingLevels = [
@@ -1146,6 +1139,24 @@ function listNotices({
 function sourceError(snapshot: Snapshot) {
 	const notice = snapshot.fileNotice;
 	return notice?.code === "copyFailed" ? undefined : notice;
+}
+function assignmentFailure(snapshot: Snapshot, fields: Fields) {
+	if (snapshot.personalError && dependsOnAssignments(fields, "personal"))
+		return snapshot.personalError;
+	const shared = sourceError(snapshot);
+	if (shared && dependsOnAssignments(fields, "project")) return shared;
+}
+function suspendedRoles(
+	snapshot: Snapshot,
+	members: Iterable<[string, string | null]> = snapshot.members,
+) {
+	const { source } = libraryState(snapshot);
+	const roles: string[] = [];
+	for (const [role, group] of members) {
+		const fields = presetSelection(snapshot.assignments, source, role, group);
+		if (assignmentFailure(snapshot, fields)) roles.push(role);
+	}
+	return roles;
 }
 function projectRequest(data: ListInput): ProjectRequest {
 	const { cwd, catalog } = data;
@@ -1675,13 +1686,7 @@ export function createOperations(
 			fix: errors[code][1] + suffix,
 		});
 		const { model, thinking } = fields;
-		const problemFile = sourceError(snapshot);
-		const sourceIssue =
-			snapshot.personalError && blockedByPersonal(fields)
-				? snapshot.personalError
-				: problemFile && blockedByShared(fields)
-					? problemFile
-					: undefined;
+		const sourceIssue = assignmentFailure(snapshot, fields);
 		if (!sourceIssue && model.value !== null && !modelId(model.value))
 			return deny("invalidModel");
 		if (sourceIssue || (thinking.value !== null && !level(thinking.value))) {
@@ -1750,15 +1755,9 @@ export function createOperations(
 		snapshot: Snapshot,
 		role: string | null,
 		fields: Record<Field, PresetSelection>,
-		isolated: boolean,
 		levels?: string[],
 	): Promise<Projection["proposed"]> {
-		const result = await check(
-			isolated ? { ...snapshot, fileNotice: undefined } : snapshot,
-			role,
-			fields,
-			{ levels },
-		);
+		const result = await check(snapshot, role, fields, { levels });
 		return "reason" in result
 			? result
 			: { model: result.model, thinking: result.thinking };
@@ -1774,7 +1773,6 @@ export function createOperations(
 			snapshot,
 			role,
 			presetSelection(options, source, role, group),
-			!!source,
 		);
 		return { ...description, ...contextFor(snapshot) };
 	}
@@ -1785,6 +1783,9 @@ export function createOperations(
 			async (snapshot): Promise<List> => {
 				const { assignments, malformed, conflicts, members } = snapshot;
 				const { activePreset } = libraryState(snapshot);
+				const notices = listNotices(snapshot);
+				if (snapshot.personalError || sourceError(snapshot))
+					notices.suspendedRoles = suspendedRoles(snapshot);
 				async function listEntry(role: string | null, group: string | null) {
 					if (
 						snapshot.protocolVersion === 1 &&
@@ -1827,7 +1828,7 @@ export function createOperations(
 					protocolVersion: snapshot.protocolVersion,
 					kind: "list",
 					...(activePreset ? { activePreset } : {}),
-					...listNotices(snapshot),
+					...notices,
 					groups,
 					malformed,
 					conflicts: [...conflicts],
@@ -1922,17 +1923,14 @@ export function createOperations(
 			if (!initial.location) return refuse("project");
 			const project = initial.location;
 			if (!membership.length) return refuse("unknown");
-			if (initial.personalError)
+			const damaged =
+				initial.personalError ??
+				(scope === "project" ? sourceError(initial) : undefined);
+			if (damaged)
 				return {
-					...refuse(initial.personalError),
-					affected: membership
-						.filter(([id, group]) =>
-							blockedByPersonal(select(initial.assignments, id, group)),
-						)
-						.map(([id]) => id),
+					...refuse(damaged),
+					affected: suspendedRoles(initial, membership),
 				};
-			const issue = sourceError(initial);
-			if (scope === "project" && issue) return refuse(issue);
 			const invalid =
 				scope === "session"
 					? "invalid"
@@ -2077,13 +2075,7 @@ export function createOperations(
 					presetSelection(data, permanent, id, group);
 				async function projection(id: string | null, supported?: string[]) {
 					const resolve = (assignments: Assignments, levels?: string[]) =>
-						describeEditor(
-							snapshot,
-							id,
-							selection(assignments, id),
-							!!permanent,
-							levels,
-						);
+						describeEditor(snapshot, id, selection(assignments, id), levels);
 					const current = await resolve(snapshot.assignments);
 					let proposed = await resolve(options, supported);
 					let resetRestriction: RestrictionNotice | undefined;
@@ -2163,7 +2155,6 @@ export function createOperations(
 								snapshot,
 								role,
 								selection(variant, role),
-								!!permanent,
 							);
 						}
 						// Removing a group can expose a role underneath. Compare model sources
@@ -2183,12 +2174,7 @@ export function createOperations(
 										return undefined;
 									return selected
 										? member.proposed
-										: describeEditor(
-												snapshot,
-												member.role,
-												fields,
-												!!permanent,
-											);
+										: describeEditor(snapshot, member.role, fields);
 								}),
 							);
 							method = affected.find((row) => row?.restriction) ?? method;
@@ -2358,7 +2344,6 @@ export function createOperations(
 										null,
 										null,
 									),
-									true,
 									levels,
 								);
 								return thinkingLevels.filter((l) => levels.includes(l));
@@ -2684,12 +2669,8 @@ export function createOperations(
 			const editingActive =
 				activePreset?.kind === "named" && activePreset.id === id;
 			const issue = sourceError(initial);
-			if (start.kind === "current" && !source && issue) {
-				for (const [role, group] of initial.members) {
-					if (blockedByShared(select(initial.assignments, role, group)))
-						return refuse(issue);
-				}
-			}
+			if (start.kind === "current" && issue && suspendedRoles(initial).length)
+				return refuse(issue);
 			const seed = "id" in start ? presets[start.id] : undefined;
 			const before: Preset = {
 				...(start.kind === "current"
@@ -2761,13 +2742,12 @@ export function createOperations(
 					source,
 					draft,
 					editingActive,
-					async (role, fields, isolated) => {
+					async (role, fields) => {
 						const levels: string[] = [];
 						const description = await describeEditor(
 							snapshot,
 							role,
 							fields,
-							isolated,
 							levels,
 						);
 						return { description, levels };
@@ -2876,7 +2856,7 @@ export function createOperations(
 										? draft.roles[edit.role]?.model
 										: draft.groups[edit.group]?.model;
 								editor.modelPicker = {
-									pi: await describeEditor(current, role, fields, true),
+									pi: await describeEditor(current, role, fields),
 									currentIssue:
 										assigned && assigned !== "pi"
 											? restriction(current, assigned)
@@ -2945,7 +2925,7 @@ export function createOperations(
 					...contextFor(snapshot),
 				};
 				const result = await check(
-					source ? { ...snapshot, fileNotice: undefined } : snapshot,
+					snapshot,
 					role,
 					presetSelection(snapshot.assignments, source, role, group),
 				);

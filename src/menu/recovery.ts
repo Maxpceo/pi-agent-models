@@ -14,28 +14,31 @@ type Issue =
 // even if the remaining failure after the refresh is a different file.
 export function recoveryIssues(
 	notices: Pick<List, "rulesStatus" | "personalNotice" | "fileNotice">,
-	retry: boolean,
 ) {
 	const { rulesStatus, personalNotice, fileNotice } = notices;
 	const failure = typeof rulesStatus === "object" ? rulesStatus : undefined;
 	const issues: Issue[] = [];
 	if (personalNotice) issues.push(personalNotice);
-	if (failure || retry || personalNotice) {
-		if (fileNotice && fileNotice.code !== "copyFailed") issues.push(fileNotice);
-		if (failure) issues.push(failure);
-	}
+	if (fileNotice && fileNotice.code !== "copyFailed") issues.push(fileNotice);
+	if (failure) issues.push(failure);
 	return issues;
 }
 
-export function recoveryText(t: typeof en, issue: Issue, linked: boolean) {
+export function recoveryText(
+	t: typeof en,
+	issue: Issue,
+	linked: boolean,
+	shared?: List["fileNotice"],
+) {
 	const prefix = linked ? `${t.mainWorktree} · ` : "";
 	if ("address" in issue) {
 		const reason = issue.code === "changed" ? t.unstable : t[issue.code];
-		const address = issue.address.replace(
-			/^.*\/(?=\.pi\/agent-models\.json(?::\d+)?$)/su,
-			prefix,
-		);
-		return [reason, address, t.dependentPaused];
+		if (issue !== shared) return [reason, issue.address, t.dependentPaused];
+		const line = /:(\d+)$/u.exec(issue.address)?.[1];
+		const file = prefix + ".pi/agent-models.json";
+		return line
+			? [file, t.rulesLine.replace("{line}", line) + " " + t.sharedReadOnly]
+			: [file, reason, t.sharedReadOnly];
 	}
 	const [cause, action] =
 		issue.error === "invalidRules"

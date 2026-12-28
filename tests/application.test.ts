@@ -2088,3 +2088,117 @@ test("connectedLaunch requires discovery and a nonempty v1 overlay for the ident
 		});
 	expect(facts).not.toHaveBeenCalled();
 });
+
+test("shared recovery reports assignment-dependent roles independently of all three read failures", async () => {
+	const source = ports();
+	const personal = {
+		version: 1,
+		groups: {},
+		roles: { architect: { model: pair.model }, review: pair },
+	};
+	let personalBroken = false;
+	let sharedBroken = true;
+	const facts = vi.fn(verified);
+	const ops = createOperations("0.1.0", facts, source, {
+		...sharedPorts,
+		lock: (_, run) => run(),
+		replace: vi.fn(),
+		read: async (path) => {
+			if (path === project.personalFile)
+				return personalBroken
+					? { error: "unreadable" }
+					: { raw: JSON.stringify(personal), document: personal };
+			return sharedBroken ? { error: "invalidJson", line: 3 } : null;
+		},
+	});
+	const request = {
+		...discovery,
+		protocolVersion: 2 as const,
+		assignments: {
+			...input.assignments,
+			session: { roles: { solo: { model: "pi", thinking: "off" } } },
+		},
+	};
+	const fileNotice = {
+		code: "invalidShared",
+		address: `${sharedPorts.sharedFile()}:3`,
+	};
+	expect(await ops.list(request)).toMatchObject({
+		fileNotice,
+		suspendedRoles: ["architect"],
+		rulesStatus: "loaded",
+	});
+	expect(
+		await ops.resolveLaunch({ ...request, role: "architect" }),
+	).toMatchObject({
+		kind: "denied",
+		model: { scope: "personal" },
+		thinking: { scope: null, value: null },
+	});
+	expect(facts.mock.calls.map(([, target]) => target.role).sort()).toEqual([
+		"review",
+		"solo",
+	]);
+	personalBroken = true;
+	source.readRules.mockRejectedValueOnce(Error());
+	const combined = await ops.list(request);
+	expect(combined).toMatchObject({
+		fileNotice,
+		personalNotice: { code: "unreadablePersonal" },
+		rulesStatus: { error: "unreadableRules" },
+		suspendedRoles: ["architect", "review"],
+	});
+	expect(await ops.list(request)).toMatchObject({
+		fileNotice,
+		personalNotice: { code: "unreadablePersonal" },
+		rulesStatus: "loaded",
+		suspendedRoles: ["architect", "review"],
+	});
+	sharedBroken = false;
+	const remaining = await ops.list(request);
+	expect(remaining).not.toHaveProperty("fileNotice");
+	expect(remaining).toMatchObject({ suspendedRoles: ["architect", "review"] });
+	personalBroken = false;
+	expect(await ops.list(request)).not.toHaveProperty("suspendedRoles");
+});
+
+test("shared recovery refuses a stale draft and identifies only dependent group members on reopen", async () => {
+	const document = { version: 1, ...sample.assignments.project };
+	let damaged = false;
+	const replace = vi.fn();
+	const ops = createOperations(
+		"0.1.0",
+		verified,
+		ports(),
+		{
+			...sharedPorts,
+			lock: (_, run) => run(),
+			replace,
+			read: async (path) => {
+				if (path === project.personalFile) return null;
+				return damaged
+					? { error: "invalidJson" }
+					: { document, raw: JSON.stringify(document) };
+			},
+		},
+		async () => ["demo/alpha", "demo/beta"],
+	);
+	const owner = await session(ops);
+	const request = {
+		...discovery,
+		assignments: { session: { roles: { review: pair } } },
+	};
+	const open = () => owner.open(request, { group: "strong" }, "project");
+	try {
+		const card = await open();
+		if ("kind" in card) throw Error(card.reason);
+		const draft = await card.edit({ field: "model", value: "demo/beta" });
+		damaged = true;
+		const refusal = { kind: "denied", reason: "Invalid project settings JSON" };
+		expect(await draft.save()).toMatchObject(refusal);
+		expect(await open()).toMatchObject({ ...refusal, affected: ["architect"] });
+		expect(replace).not.toHaveBeenCalled();
+	} finally {
+		owner.close();
+	}
+});

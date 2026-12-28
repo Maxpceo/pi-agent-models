@@ -19,7 +19,6 @@ type Description = Fields & {
 type Describe = (
 	role: string | null,
 	fields: Fields,
-	isolated: boolean,
 ) => Promise<{ description: Description; levels: string[] }>;
 
 export type PresetRow = {
@@ -64,7 +63,7 @@ export async function presetForecast(
 					group,
 				)
 			: before;
-		const current = await describe(role, before, !!active);
+		const current = await describe(role, before);
 		// Identical actions for one role need one proof, even if the authors differ.
 		async function resolve(
 			fields: Fields,
@@ -75,7 +74,7 @@ export async function presetForecast(
 				fields.model.value !== prior.model.value ||
 				fields.thinking.value !== prior.thinking.value
 			)
-				return describe(role, fields, true);
+				return describe(role, fields);
 			const { description, levels } = checked;
 			return {
 				levels,
@@ -90,7 +89,7 @@ export async function presetForecast(
 			after === before ? current : await resolve(after, before, current);
 		const item = active
 			? await resolve(own, after, proposed)
-			: await describe(role, own, true);
+			: await describe(role, own);
 		const changes = keys.filter(
 			(field) =>
 				current.description[field].value !== proposed.description[field].value,

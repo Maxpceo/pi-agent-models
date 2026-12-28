@@ -177,8 +177,11 @@ resumed child launches or atomicity between the check and Pi reading its setting
 
 ## Menu language
 
-Press Tab in the list for **Sections · Settings**, then End and Enter on
-**Language / Язык**. From an agent or group card use Tab, Enter. Choose a mode
+From Agents or Presets, press Tab for **Sections · Settings**, then use ↓
+and Enter on **Language / Язык**. If the rules check failed, **Recheck project
+rules** is the last action, just below the language setting. It rereads both
+personal and shared assignments as well as the rules.
+From an agent or group card use Tab, Enter. Choose a mode
 with ↑/↓ and review the current → future mode and profile scope. Enter applies it
 immediately, without another dialog. Esc backs out one level. Changing language
 never saves the assignment draft. Tab leaves a model or Thinking picker alone.
@@ -445,13 +448,27 @@ Only a missing file uses `assignments.project`; the first save imports that
 layer, including untouched assignments. An empty role and group map replaces
 it. An old `{}` marker is not a settings file: convert it to the v1 format
 above with both maps, or use `.pi/agents/` as the marker and move it aside.
-Invalid or unreadable data prevents shared saves and launches needing either
-unknown field. Repair the reported file, not a linked checkout's version.
+
+If the file is unreadable, `/agent-models` shows the path, cause, line when
+known and affected agents. A personal model alone is not enough if Thinking
+still depends on the file. Launches with **both fields independent** of all
+damaged files still go through the usual checks. Unverified project rules
+pause every integrated launch and retry.
+
+Repair the reported file manually or restore a known good version with Git
+in the main worktree, not a linked checkout. Choose **Retry reading the file**
+to see the current values and sources without restarting Pi. The menu won't
+overwrite the damaged file or use the copy instead. Esc exits without lifting
+the pause. Tab still opens settings from Agents and Presets; if rules could
+not be checked, you can retry there too.
 
 Even viewing valid assignments refreshes `agent-models/shared/<id>.json` in
-the Pi profile. This private copy excludes rules and is never applied
-automatically. A copy failure is reported in the menu without invalidating a
-verified original. Keep this directory private (0700), outside Git and on
+the Pi profile. The same private copy survives closing Pi and serves all
+linked worktrees. It contains only shared assignments, not rules or presets.
+Damaged or superseded data does not replace it. If copying fails but the
+original still checks out unchanged, the menu warns and you can continue.
+
+Keep this directory private (0700), outside Git and on
 the destination filesystem. Saves check directory and existing file access
 separately, then install a verified file by atomic rename under the project
 lock. Git and external editors do not take this lock; avoid editing the file

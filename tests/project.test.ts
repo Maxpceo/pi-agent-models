@@ -17,7 +17,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import {
@@ -2310,4 +2310,127 @@ test("rules replaced during a read or appearing during absence checks block both
 		appear.mockRestore();
 		for (const { live } of clients) live.shutdown();
 	}
+});
+
+test("shared recovery menu data and private copies stay local to the profile and project across process restarts", async () => {
+	const { wire } = await import("../src/startup/wire.js");
+	const { default: fixture } = await import("./fixtures/shared-recovery.json", {
+		with: { type: "json" },
+	});
+	const linked = repo(),
+		cwd = dir(join(linked, "src"));
+	const id = digest(join(root, ".git"));
+	const file = join(dir(join(root, ".pi")), "agent-models.json");
+	const valid = JSON.stringify(fixture.project);
+	const broken = '{\n"version":1,\n}';
+	writeFileSync(file, valid);
+	writeFileSync(
+		join(root, ".pi/agent-models.rules.json"),
+		JSON.stringify(fixture.rules),
+	);
+	const profile = join(home, "profile", "agent-models");
+	const personal = join(dir(join(profile, "projects")), `${id}.json`);
+	const permanent = JSON.stringify(fixture.personal);
+	writeFileSync(personal, permanent);
+	const copy = join(profile, "shared", `${id}.json`);
+	const status = () =>
+		[root, linked].map((tree) =>
+			git(tree, "status", "--porcelain", "--ignored"),
+		);
+	const before = status();
+	const request = {
+		protocolVersion: 2 as const,
+		discovery: true as const,
+		cwd,
+		user: "demo",
+		session: "sample",
+		catalog: { architect: "strong", "code-reviewer": "strong" },
+		assignments: {},
+	};
+	const app = wire();
+	const view = async (location: string) => {
+		const menu = await app.menu({ ...request, cwd: location }, "en");
+		try {
+			return menu.response;
+		} finally {
+			menu.dispose();
+		}
+	};
+	const preview = (location: string, profileName = "profile") =>
+		JSON.parse(
+			execFileSync(
+				process.execPath,
+				[resolve("dist/startup/bin.js"), "preview"],
+				{
+					cwd: location,
+					env: {
+						HOME: home,
+						PATH: process.env.PATH,
+						PI_CODING_AGENT_DIR: join(home, profileName),
+					},
+					input: JSON.stringify({
+						...request,
+						cwd: location,
+						role: "architect",
+					}),
+					encoding: "utf8",
+				},
+			),
+		);
+	expect(preview(cwd).current.activePreset).toMatchObject({
+		kind: "named",
+		id: "review",
+	});
+	expect(readFileSync(copy, "utf8")).toBe(valid);
+	expect(statSync(copy).mode & 0o777).toBe(0o600);
+	const newer = valid.replace("high", "medium");
+	writeFileSync(file, newer);
+	expect(await view(root)).not.toHaveProperty("fileNotice");
+	expect(readFileSync(copy, "utf8")).toBe(newer);
+	writeFileSync(file, broken);
+	expect(preview(sub).current.model).toMatchObject({
+		scope: "personal",
+		preset: "named",
+	});
+	expect(preview(linked, "other").current.reason).toContain(
+		"Invalid project settings JSON",
+	);
+	expect(
+		existsSync(join(home, "other/agent-models/shared", `${id}.json`)),
+	).toBe(false);
+	const notice = { code: "invalidShared", address: `${file}:3` };
+	expect(await view(cwd)).toMatchObject({
+		kind: "list",
+		linkedWorktree: true,
+		fileNotice: notice,
+		suspendedRoles: [],
+		rulesStatus: "loaded",
+	});
+	writeFileSync(
+		personal,
+		JSON.stringify({ ...fixture.personal, permanent: null }),
+	);
+	expect(await view(root)).toMatchObject({
+		fileNotice: notice,
+		suspendedRoles: ["architect", "code-reviewer"],
+	});
+	expect(readFileSync(copy, "utf8")).toBe(newer);
+	expect(readFileSync(file, "utf8")).toBe(broken);
+	writeFileSync(file, valid);
+	writeFileSync(personal, permanent);
+	expect(await view(sub)).not.toHaveProperty("fileNotice");
+	expect(readFileSync(copy, "utf8")).toBe(valid);
+	expect(readFileSync(personal, "utf8")).toBe(permanent);
+	expect(status()).toEqual(before);
+	const clone = join(home, "clone");
+	git(home, "clone", "-q", root, clone);
+	writeFileSync(join(dir(join(clone, ".pi")), "agent-models.json"), newer);
+	preview(clone);
+	expect(
+		readFileSync(
+			join(profile, "shared", `${digest(join(clone, ".git"))}.json`),
+			"utf8",
+		),
+	).toBe(newer);
+	expect(readFileSync(copy, "utf8")).toBe(valid);
 });
