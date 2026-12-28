@@ -58,6 +58,53 @@ for (const file of files) {
 	}
 	const pure = owner === "domain" || owner === "application";
 	const allowBuiltins = ["startup", "infrastructure", "cli"].includes(owner);
+	const loader = file === resolve("src/startup/loader.ts");
+	let loadedMenu = false;
+	function verifiedMenuImport(call) {
+		if (
+			!loader ||
+			loadedMenu ||
+			call.expression.kind !== ts.SyntaxKind.ImportKeyword ||
+			call.arguments.length !== 1
+		)
+			return false;
+		const url = call.arguments[0];
+		if (
+			!ts.isPropertyAccessExpression(url) ||
+			url.name.text !== "menu" ||
+			!ts.isIdentifier(url.expression)
+		)
+			return false;
+		const target = checker.getSymbolAtLocation(
+			url.expression,
+		)?.valueDeclaration;
+		if (
+			!target ||
+			!ts.isVariableDeclaration(target) ||
+			!ts.isIdentifier(target.name) ||
+			!(target.parent.flags & ts.NodeFlags.Const) ||
+			!target.initializer
+		)
+			return false;
+		const awaited = target.initializer;
+		if (
+			!ts.isAwaitExpression(awaited) ||
+			!ts.isCallExpression(awaited.expression)
+		)
+			return false;
+		const fn = awaited.expression.expression;
+		const declaration = checker.getSymbolAtLocation(fn)?.valueDeclaration;
+		if (
+			!ts.isIdentifier(fn) ||
+			fn.text !== "locate" ||
+			!declaration ||
+			!ts.isFunctionDeclaration(declaration) ||
+			declaration.parent !== source
+		)
+			return false;
+		loadedMenu = true;
+		return true;
+	}
 	function dependency(literal, typeOnly) {
 		if (!literal || !ts.isStringLiteralLike(literal))
 			return fail("dynamic dependency");
@@ -70,6 +117,35 @@ for (const file of files) {
 			.resolvedModule?.resolvedFileName;
 		if (owner === "startup" && target === resolve("package.json")) return;
 		if (!target || !files.includes(target)) {
+			if (
+				(loader || file === resolve("src/startup/setup.ts")) &&
+				name === "@earendil-works/pi-coding-agent" &&
+				ts.isImportDeclaration(literal.parent)
+			) {
+				const clause = literal.parent.importClause;
+				const bindings = clause?.namedBindings;
+				if (
+					!clause?.name &&
+					bindings &&
+					ts.isNamedImports(bindings) &&
+					bindings.elements.length &&
+					bindings.elements.every(
+						(item) =>
+							!item.propertyName &&
+							([
+								"getAgentDir",
+								"SettingsManager",
+								"DefaultPackageManager",
+								"ProjectTrustStore",
+							].includes(item.name.text) ||
+								((clause.isTypeOnly || item.isTypeOnly) &&
+									["ExtensionAPI", "ExtensionContext"].includes(
+										item.name.text,
+									))),
+					)
+				)
+					return;
+			}
 			if (file === resolve("src/infrastructure/catalog.ts") && name === "yaml")
 				return;
 			if (
@@ -103,7 +179,8 @@ for (const file of files) {
 		if (
 			ts.isCallExpression(node) &&
 			(node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-				node.expression.getText(source) === "require")
+				node.expression.getText(source) === "require") &&
+			!verifiedMenuImport(node)
 		)
 			dependency(node.arguments[0], false);
 		// Global process (also via globalThis) exposes getBuiltinModule without an import.

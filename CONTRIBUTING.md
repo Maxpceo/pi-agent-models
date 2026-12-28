@@ -52,6 +52,13 @@ rule does not change required CI or release checks.
 
 ### Full suite
 
+Run `npm test -- tests/installation.test.ts` after `npm ci` for a local
+Git installation with a temporary Pi profile. The test packs the locked
+YAML dependency offline, redirects the release URL to local Git and starts
+Pi without extension flags. The launcher checks the installed public export
+and bin with no evidence first. Positive cases use synthetic child facts
+only through the installed wiring in the test adapter.
+
 Use Node.js 24, npm, Git, Bash and Python 3 (with POSIX PTY support). From
 the repository root with Gitleaks 8.30.1 on PATH, run:
 
