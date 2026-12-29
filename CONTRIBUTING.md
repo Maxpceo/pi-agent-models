@@ -143,8 +143,11 @@ publication permissions, real tags or GitHub Releases are used.
 
 Before any publication, separately verify a real fork's isolated CI, the
 private reporting form as an external user, and server-side release protection.
-The local Git role fixture does not establish GitHub permissions. Only the
-release process may create version tags; nobody may move or delete them.
+The local Git role fixture does not establish GitHub permissions. Only repository
+admins may create version tags through the manual release process, and only
+after the owner explicitly approves the version and the verified commit.
+While the protection rules are active, no one, including repository admins,
+can move or delete protected tags.
 Test installation and the main journey on every proposed Pi/Node/OS combination,
 including minimum and current versions. Obtain explicit owner approval for
 the exact checked commit and version. After publication, match the immutable
