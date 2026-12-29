@@ -120,6 +120,8 @@ function listWindow(starts, room, focus, requested, details = []) {
         const first = Math.min(requested.record, last);
         if (!requested.keepFocus || showsFocus(first))
             start = first;
+        else if (focus < first)
+            start = focus;
     }
     const anchor = (index) => index === start
         ? undefined
@@ -135,6 +137,7 @@ function listWindow(starts, room, focus, requested, details = []) {
         ? start
         : Math.min(last, row(end + 1) - row(end - 1) <= room ? end - 1 : end);
     return {
+        start,
         offset: row(start),
         end: row(end),
         up: anchor(up),
@@ -545,7 +548,7 @@ export function bindMenu(operations) {
             let settings, setting = 0, languageChoice = 0, stale, languageNotice = "";
             let status, busy = false, reread = false, retryRefresh;
             let shownStatus, maskedReceipt;
-            let lastWidth = 38, size = "", lastHeight = 0, confirmed = false, hidden = false, page = 0, total = 0;
+            let lastWidth = 38, size = "", lastHeight = 0, cardTop = 0, dialogTop = 0, confirmed = false, hidden = false, page = 0, total = 0;
             function resetView() {
                 page = total = 0;
                 confirmed = false;
@@ -674,6 +677,7 @@ export function bindMenu(operations) {
                         return openPresets(setting === 2 ? "single" : undefined);
                     }
                     if (setting && editor) {
+                        dialogTop = 0;
                         settings = undefined;
                         dialog = "scope";
                         choice = scopes.indexOf(editor.scope);
@@ -693,10 +697,7 @@ export function bindMenu(operations) {
                 }
                 if (!settings)
                     return;
-                const next = move(key, languageChoice, 3);
-                if (next !== languageChoice)
-                    languageNotice = "";
-                languageChoice = next;
+                languageChoice = move(key, languageChoice, 3);
                 if (key !== enter || !visible || !profile.save)
                     return;
                 const result = profile.save(modes[languageChoice] ?? "auto");
@@ -755,7 +756,9 @@ export function bindMenu(operations) {
                         member: target.role,
                         query: modelQuery,
                         field: memberField,
+                        top: cardTop,
                     };
+                cardTop = dialogTop = 0;
                 if ("group" in target)
                     groupBase = card;
                 forecast = undefined;
@@ -799,6 +802,9 @@ export function bindMenu(operations) {
                         ...values,
                     ];
             }
+            // These outcomes belong to the option, not the cursor. Only the current
+            // generation's focused forecast can be applied to the draft.
+            const pickerOutcomes = new Map();
             function pickerIssue(card, value, index = choice) {
                 const source = index === choice && forecast
                     ? forecast
@@ -844,6 +850,8 @@ export function bindMenu(operations) {
                     forecast = next;
                     if (value === undefined)
                         inherited = next;
+                    else if (value === "pi" || value === "off")
+                        pickerOutcomes.set(value, next.proposed);
                 }
             }
             async function pick(card, field) {
@@ -854,18 +862,36 @@ export function bindMenu(operations) {
                     modelQuery = "";
                 choice = options(card, field).indexOf(card.assignment[field]);
                 inherited = undefined;
+                pickerOutcomes.clear();
                 const pending = predict(card);
+                const id = generation;
                 if (card.assignment[field] !== undefined) {
-                    const id = generation;
                     const from = await card.edit({ field });
                     if (id === generation)
                         inherited = from;
                 }
                 await pending;
+                const source = card.proposed[field];
+                if ((source.scope || card.activePreset) &&
+                    source.scope !== card.scope &&
+                    (v2 || !card.activePreset)) {
+                    const methods = field === "thinking" && card.levels.includes("off")
+                        ? ["pi", "off"]
+                        : ["pi"];
+                    await Promise.all(methods.map(async (value) => {
+                        if (pickerOutcomes.has(value) ||
+                            (field === "model" && card.modelIssues.has(value)))
+                            return;
+                        const outcome = await card.edit({ field, value });
+                        if (id === generation)
+                            pickerOutcomes.set(value, outcome.proposed);
+                    }));
+                }
             }
             async function leave() {
                 if (parent && groupBase) {
                     const { member, query, field } = parent;
+                    cardTop = parent.top;
                     parent = undefined;
                     // The discarded member's conflict does not belong to the clean group.
                     stale = undefined;
@@ -1025,6 +1051,9 @@ export function bindMenu(operations) {
                 : choice === 3
                     ? card.modelIssues.get("pi")
                     : undefined;
+            // A fresh refusal can be longer than either initial restriction. Keep
+            // its space on movement, not its authority over other methods.
+            let defaultNotice;
             function startSave() {
                 // Keep the refusal on the card until the user asks for a fresh summary.
                 if (status === shownStatus)
@@ -1078,6 +1107,7 @@ export function bindMenu(operations) {
                                 : search(modelQuery, key);
                             if (next !== modelQuery) {
                                 modelQuery = next;
+                                dialogTop = 0;
                                 choice = Math.max(0, options(card, previous).indexOf(card.assignment.model));
                                 return predict(card);
                             }
@@ -1138,7 +1168,8 @@ export function bindMenu(operations) {
                                 ? { field, value: "pi" }
                                 : { field })
                             .then((next) => {
-                            if (defaultIssue(next)) {
+                            defaultNotice = defaultIssue(next);
+                            if (defaultNotice) {
                                 forecast = next;
                                 return;
                             }
@@ -1191,6 +1222,7 @@ export function bindMenu(operations) {
                         return leave();
                     return open(subject(card), nextScope);
                 }
+                dialogTop = 0;
                 const stops = actions(card);
                 if (moving) {
                     focus = stops[move(key, stops.indexOf(focus), stops.length)] ?? "m";
@@ -1247,6 +1279,7 @@ export function bindMenu(operations) {
                 }
                 if (focus === "defaults") {
                     dialog = "defaults";
+                    defaultNotice = undefined;
                     forecast = undefined;
                     choice = 0;
                     return;
@@ -1303,8 +1336,11 @@ export function bindMenu(operations) {
                 hidden = false;
                 listHeight = H;
                 const { view, range } = layout(width, H);
-                if (range && !busy && listStart && "record" in listStart)
-                    listStart.keepFocus = !range.hidden;
+                if (range && !busy && (!listStart || "record" in listStart))
+                    listStart =
+                        range.start || range.hidden
+                            ? { record: range.start, keepFocus: !range.hidden }
+                            : undefined;
                 return paint(view, width, H, !!theme, undefined, layoutText());
             }
             function layoutText() {
@@ -1392,11 +1428,17 @@ export function bindMenu(operations) {
                     ];
                 }
                 function viewport(head, body, index, hint, force = false, memberKeys, focusEnd = index + 1) {
-                    const room = Math.max(1, h - head.length - 1 - Number(!!memberKeys));
-                    let cursor = index < room - 2
-                        ? 0
-                        : Math.min(Math.max(0, index - Math.floor(room / 2)), Math.max(0, body.length - room));
-                    cursor = Math.max(cursor, Math.min(index, focusEnd - room));
+                    const room = Math.max(1, h - head.length - 1 - Number(memberKeys !== undefined));
+                    // Keep the previous window until the action or its explanation crosses an edge.
+                    const card = editor && !dialog && !settings;
+                    const previous = card ? cardTop : dialogTop;
+                    const cursor = Math.max(0, Math.min(index, body.length - room, Math.max(previous, focusEnd - room)));
+                    if (!page) {
+                        if (card)
+                            cardTop = cursor;
+                        else
+                            dialogTop = cursor;
+                    }
                     const top = page
                         ? Math.min((page - 1) * room, Math.max(0, body.length - room))
                         : cursor;
@@ -1425,7 +1467,7 @@ export function bindMenu(operations) {
                             index < top ||
                             index >= top + room ||
                             head.length >= h - 1;
-                    return footer(rows, memberKeys ? [memberKeys, hint] : [hint]);
+                    return footer(rows, memberKeys !== undefined ? [memberKeys, hint] : [hint]);
                 }
                 // Only a single complete frame can authorize its action. Detail pages are optional.
                 function decision(summary, hint) {
@@ -1779,7 +1821,9 @@ export function bindMenu(operations) {
                     if (guard) {
                         return decision(lines(...head, ...body), hint);
                     }
-                    return viewport(head.slice(0, Math.max(0, h - 2)), body, at, hint);
+                    // Keep all commands together; oversized diagnostics continue on detail pages.
+                    const pinned = head.slice(0, h - body.length - 1);
+                    return viewport(pinned, body.concat(head.slice(pinned.length)), at, hint);
                 }
                 const selectHint = wide
                     ? `↑↓ ${t.move}  Enter ${t.select}  ${t.back}`
@@ -1851,8 +1895,8 @@ export function bindMenu(operations) {
                             ? [cut(`${t.levels} ${card.proposed.model.value ?? t.unknown}`)]
                             : []),
                         ...wrapNotice(audience(card.scope), w),
-                        ...receipt,
                     ];
+                    const receiptStart = head.length;
                     if (!model && card.proposed.reason === errors.incompatible[0]) {
                         const conflict = fieldLabels(card.proposed, card.group)[1];
                         head.push(...lines(`${conflict.value} · ${conflict.source}`, `${t.supported}: ${card.levels.join(", ")}`));
@@ -1874,9 +1918,16 @@ export function bindMenu(operations) {
                     const body = [];
                     let index = 0;
                     let focusEnd;
+                    let required = 1;
                     values.forEach((v, i) => {
+                        const start = body.length;
                         if (i === choice)
-                            index = body.length;
+                            index = start;
+                        const keepVisible = () => {
+                            required = Math.max(required, body.length - start);
+                            if (i === choice)
+                                focusEnd = body.length;
+                        };
                         const problem = model ? pickerIssue(card, v, i) : undefined;
                         const missing = i === 0 && unavailable(card, field, v);
                         const placeholder = missing ||
@@ -1899,6 +1950,9 @@ export function bindMenu(operations) {
                             body.push(...lines(label));
                         if (placeholder && v && v !== "pi")
                             body.push(...lines(`  ${v}`));
+                        // Keep the full label in view unless the ID itself needs paging.
+                        if (body.length - start <= h - head.length - 2)
+                            keepVisible();
                         if (problem) {
                             const message = card.members.length &&
                                 (v === undefined || v === "pi") &&
@@ -1911,49 +1965,52 @@ export function bindMenu(operations) {
                             const f = fieldLabels(inherited.proposed, card.group)[model ? 0 : 1];
                             body.push(...lines(`  ${f.label} · ${f.source}`));
                         }
-                        if (problem && i === choice)
-                            focusEnd = body.length;
+                        if (problem || v === undefined)
+                            keepVisible();
                         if (missing || problem)
                             return;
                         if (v === "pi" || v === "off")
                             body.push(...wrapNotice(v === "pi" ? t.piHint : t.offHint, w - 2).map((text) => `  ${text}`));
-                        if ((v === "pi" || v === "off") &&
-                            choice === i &&
-                            forecast &&
+                        if (v === "pi" || v === "off")
+                            keepVisible();
+                        const outcome = v && pickerOutcomes.get(v);
+                        if (outcome &&
                             (v2 || !card.activePreset) &&
-                            forecast.proposed[field].scope !== card.scope) {
-                            const f = fieldLabels(forecast.proposed, card.group)[model ? 0 : 1];
+                            outcome[field].scope !== card.scope) {
+                            const f = fieldLabels(outcome, card.group)[model ? 0 : 1];
                             const result = wrapNotice(`${f.label} · ${f.source}`, w - 2);
                             // Only the selected option, not preceding options or a receipt,
                             // competes with the outcome for space above the keyboard hint.
-                            const room = h - (head.length - receipt.length) - (body.length - index) - 2;
+                            const room = h - head.length - (body.length - start) - 2;
                             if (result.length > room) {
-                                const suffix = forecast.proposed[field].source.endsWith("-pi")
+                                const suffix = outcome[field].source.endsWith("-pi")
                                     ? " · Pi"
                                     : "";
                                 const owner = f.source.slice(0, f.source.length - suffix.length);
                                 if (v === "off")
                                     body.push(`  ${f.label}`);
                                 body.push(`  ${ellipsize(owner, w - 2, suffix)}`);
-                                focusEnd = body.length;
+                                keepVisible();
                             }
                             body.push(...result.map((text) => `  ${text}`));
-                            focusEnd ??= body.length;
+                            if (result.length <= room)
+                                keepVisible();
                         }
                     });
                     if (!values.length)
                         body.push(t.noMatch, `› ${t.clearSearch}`);
-                    // Receipts can scroll, but not the selected method and its source.
-                    if (receipt.length &&
-                        focusEnd &&
-                        head.length + focusEnd - index + 2 > h) {
-                        head.splice(head.length - receipt.length);
-                        body.unshift(...receipt);
-                        index += receipt.length;
-                        focusEnd += receipt.length;
-                    }
-                    const header = head.slice(0, Math.max(1, h - Math.max(3, (focusEnd ?? index + 1) - index + 2)));
-                    return viewport([...header, bar], body, index, foot, false, undefined, focusEnd);
+                    // Use one header size for the whole picker. Move receipts and long
+                    // diagnostics to the pageable body before sacrificing search or scope.
+                    const overflow = head.splice(h - 3);
+                    if (head.length + receipt.length + required + 2 <= h)
+                        head.splice(receiptStart, 0, ...receipt);
+                    else
+                        overflow.push(...receipt);
+                    body.unshift(...overflow);
+                    index += overflow.length;
+                    if (focusEnd !== undefined)
+                        focusEnd += overflow.length;
+                    return viewport([...head, bar], body, index, foot, false, undefined, focusEnd);
                 }
                 function cardView(card) {
                     const title = identity(card), scope = scopeName(card.scope);
@@ -2010,9 +2067,7 @@ export function bindMenu(operations) {
                                     `Enter ${t.focus}  ${pager} ${page}/${total}`,
                                 ]);
                             }
-                            explanation = blockedChoice
-                                ? lines(stale ? t[stale] : (warning(reason, false)[0] ?? ""))
-                                : [];
+                            explanation = lines(stale ? t[stale] : (warning(reason, false)[0] ?? ""));
                             hint = pair(ellipsize(hint, w - measure(pager) - 1), pager, w);
                         }
                         return choices([scope, ...prompt, ...explanation], items, choice, hint, true);
@@ -2034,21 +2089,27 @@ export function bindMenu(operations) {
                     }
                     if (dialog === "defaults") {
                         const denied = defaultIssue(forecast ?? card);
-                        return choices([
-                            cut(title),
-                            t.defaults,
-                            ...(denied?.restriction
-                                ? wrapNotice(restrictionLabel(t, denied.restriction, true), w)
-                                : []),
-                            ...(retryRefresh ? lines(...diagnostics) : []),
-                        ], [
+                        const restriction = (issue) => issue?.restriction
+                            ? wrapNotice(restrictionLabel(t, issue.restriction, true), w)
+                            : [];
+                        const reason = restriction(denied);
+                        const items = [
                             `${t.resetField} · ${t.model}`,
                             `${t.resetField} · Thinking`,
                             t.resetBoth,
                             `${t.follow} · ${t.model}`,
                             `${t.follow} · Thinking`,
                             ...(card.members.length ? [t.member] : []),
-                        ], choice, denied || (retryRefresh && choice !== 5) ? t.back : selectHint);
+                        ];
+                        const slots = Math.min(h - 3 - items.length, Math.max(restriction(card.modelIssues.get(undefined)).length, restriction(card.modelIssues.get("pi")).length, restriction(defaultNotice).length));
+                        while (reason.length < slots)
+                            reason.push("");
+                        return choices([
+                            cut(title),
+                            t.defaults,
+                            ...reason,
+                            ...(retryRefresh ? lines(...diagnostics) : []),
+                        ], items, choice, denied || (retryRefresh && choice !== 5) ? t.back : selectHint);
                     }
                     if (dialog === "member")
                         return memberView(card);
@@ -2056,7 +2117,7 @@ export function bindMenu(operations) {
                         return saveView(card);
                     if (dialog)
                         return pickerView(card, dialog);
-                    let body = [];
+                    const body = [];
                     let at = 0;
                     let focusEnd;
                     const add = (action, text) => {
@@ -2064,15 +2125,8 @@ export function bindMenu(operations) {
                             at = body.length;
                         body.push(...lines(option(text, focus === action)));
                     };
-                    const resetIssue = typeof focus === "string" &&
-                        focus.startsWith("reset:") &&
-                        resetDenied(card, Number(focus.slice(6)));
-                    const resetBlocked = retryRefresh &&
-                        typeof focus === "string" &&
-                        focus.startsWith("reset:");
-                    const notices = resetBlocked
-                        ? []
-                        : lines(...ordinaryNotice(card), ...diagnostics);
+                    let resetBlocked = false;
+                    const notices = lines(...ordinaryNotice(card), ...diagnostics);
                     const badge = card.changed
                         ? wide
                             ? `${t.draft}   ${t.settings}`
@@ -2179,8 +2233,8 @@ export function bindMenu(operations) {
                     const problem = card.assignmentIssue ?? card.proposed;
                     const blocked = card.members.find((m) => m.proposed.reason);
                     const reason = blocked?.proposed ?? problem;
-                    const inlineRows = new Set();
                     let explanation = [];
+                    let inlineReason;
                     const addIssue = (issue) => {
                         if (issue.restriction) {
                             if (issue === reason) {
@@ -2198,11 +2252,10 @@ export function bindMenu(operations) {
                         const message = lines(...warning(issue, true).flatMap((x) => !wide && x.startsWith(t.supported)
                             ? [t.supported, x.slice(t.supported.length + 2)]
                             : [x]));
-                        if (issue === reason)
+                        if (issue === reason) {
+                            inlineReason = body.length;
                             explanation = message;
-                        if (issue.reason && issue.reason === reason.reason)
-                            for (const i of message.keys())
-                                inlineRows.add(body.length + i);
+                        }
                         body.push(...message);
                     };
                     if (!retryRefresh)
@@ -2230,14 +2283,15 @@ export function bindMenu(operations) {
                         if (hasOverride(m)) {
                             const label = `${removed(m) ? t.undo : t.removeIndividual} · ${m.role}`;
                             add(`reset:${i}`, retryRefresh ? ellipsize(label, w - 2) : label);
-                        }
-                        if (resetIssue && focus === `reset:${i}`) {
-                            body.push(...wrapNotice(restrictionLabel(t, resetIssue, true), w));
-                            focusEnd = body.length;
-                        }
-                        if (resetBlocked && focus === `reset:${i}`) {
-                            body.push(...lines(...diagnostics));
-                            focusEnd = body.length;
+                            const issue = retryRefresh ? undefined : resetDenied(card, i);
+                            if (retryRefresh && notices.length <= 2)
+                                body.push(...notices);
+                            else if (issue)
+                                body.push(...wrapNotice(restrictionLabel(t, issue, true), w));
+                            if (focus === `reset:${i}` && (issue || retryRefresh)) {
+                                resetBlocked = true;
+                                focusEnd = body.length;
+                            }
                         }
                     });
                     add("defaults", t.defaults);
@@ -2247,8 +2301,11 @@ export function bindMenu(operations) {
                     }
                     else
                         add("s", retryRefresh && !stale ? t.retryRead : t.save);
-                    if (!card.changed && !retryRefresh)
+                    if (!card.changed && !retryRefresh) {
                         body.push(t.noChanges);
+                        if (focus === "s")
+                            focusEnd = body.length;
+                    }
                     add("back", t.return);
                     if (card.scope === "project")
                         body.push(...lines(sharedFile(card)));
@@ -2258,9 +2315,13 @@ export function bindMenu(operations) {
                     const pinned = [];
                     if (disabled &&
                         !retryRefresh &&
-                        (focus === "s" || focus === "back") &&
+                        (stale || reason.reason) &&
                         !page &&
-                        body.length + head.length + notices.length >= h) {
+                        body.length +
+                            head.length +
+                            notices.length +
+                            Number(!!card.members.length) >=
+                            h) {
                         pinned.push(scope);
                         const proposed = stale
                             ? card.proposed
@@ -2272,30 +2333,39 @@ export function bindMenu(operations) {
                             pinned.push(...fields
                                 .filter((k) => card.before[k] !== card.assignment[k])
                                 .map((k) => cut(`${fieldName(k)}: ${display(card.assignment[k])}`)));
-                        else if (reason.restriction)
+                        else if (!notices.includes(explanation[0] ?? ""))
                             pinned.push(...explanation);
-                        else if (inlineRows.size) {
-                            // Only the action view moves the warning. Detail pages keep every row.
-                            body = body.filter((_, i) => !inlineRows.has(i));
-                            at -= inlineRows.size;
-                            if (!notices.includes(explanation[0] ?? ""))
-                                pinned.push(...explanation);
-                        }
                     }
                     const room = Math.max(0, h - head.length - 4);
+                    // A fully pinned refusal replaces its own inline copy for every action.
+                    // On detail pages the complete original body is available in order.
+                    if (inlineReason !== undefined &&
+                        !stale &&
+                        pinned.length &&
+                        pinned.length <= room) {
+                        body.splice(inlineReason, explanation.length);
+                        if (at > inlineReason) {
+                            at -= explanation.length;
+                            if (focusEnd !== undefined)
+                                focusEnd -= explanation.length;
+                        }
+                    }
                     const intro = [...head, ...pinned.slice(0, room)];
                     const count = Math.max(0, room - pinned.length);
                     intro.push(...notices.slice(0, count));
                     if (notices.length > count) {
                         body.unshift(...notices.slice(count));
                         at += notices.length - count;
+                        if (focusEnd !== undefined)
+                            focusEnd += notices.length - count;
                     }
                     const memberKeys = typeof focus === "number" && !page
                         ? `← →  ${memberField === "model" ? `[${t.model}]  Thinking` : `${t.model}  [Thinking]`}`
-                        : undefined;
+                        : card.members.length && !page
+                            ? ""
+                            : undefined;
                     const view = viewport(intro, body, at, (focus === "s" && disabled) ||
                         resetBlocked ||
-                        resetIssue ||
                         (stale === "collision" && typeof focus === "number") ||
                         (retryRefresh && (focus === "m" || focus === "t"))
                         ? t.back
@@ -3205,6 +3275,10 @@ export function bindMenu(operations) {
             function retryingEditor() {
                 return (response.kind === "denied" && response.reason === errors.editorBusy[0]);
             }
+            function followListFocus() {
+                if (listStart && ("section" in listStart || !listStart.keepFocus))
+                    listStart = undefined;
+            }
             function navigate(key) {
                 if (singleActive() &&
                     (key === home || (direction(key) < 0 && cursor === 0 && onHeader))) {
@@ -3228,7 +3302,7 @@ export function bindMenu(operations) {
                 }
                 searching = false;
                 if (rows.length && (direction(key) || key === home || key === end))
-                    listStart = undefined;
+                    followListFocus();
                 const row = rows[cursor];
                 if (key === home || key === end) {
                     cursor = move(key, cursor, rows.length);
@@ -3397,10 +3471,11 @@ export function bindMenu(operations) {
                         task = retryFiles();
                     }
                     else if (direction(key) || key === home || key === end) {
-                        listStart = undefined;
+                        followListFocus();
                         retryIndex = move(key, retryIndex, recovery.length +
                             Number(!!rows.length || !!singleActive() || !!fileNotice));
                         if (!recovery[retryIndex]) {
+                            listStart = undefined;
                             if (!rows.length)
                                 navigate(home);
                             else if (key === end)

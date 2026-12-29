@@ -2,6 +2,12 @@
 
 ## 0.1.0
 
+- Keep menu rows in place when ↑/↓ move focus. Scroll only as needed to
+  show the selected item and its context. In the preset editor, focusing
+  **Save changes** no longer opens the summary. Press Enter to review, then
+  Enter to save or Esc to return to the draft. When saving is unavailable,
+  the editor explains why and Enter does nothing.
+
 - Show all three sections and explain how preset activation works. In
   **One model for all**, Tab opens language and scope settings. The card
   shows the scope first, marks only unsaved edits as a draft and asks

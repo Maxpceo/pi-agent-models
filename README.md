@@ -306,7 +306,9 @@ If the selection is off screen, Enter brings it back without opening it.
 In a single-agent preview, ↓ then Enter opens its named group (`g`).
 
 The card opens on **Model**. Press ↑ for the destination or ↓ for **Thinking**.
-Use Home/End for the first/last action, ↑/↓ to move and Enter to open.
+Use Home/End for the first/last action and Enter to open it. Throughout the
+menu, ↑/↓ only move focus. Rows stay in place unless the panel needs to
+scroll to show the selection and its context.
 PgUp/PgDn scroll details without changing focus. The narrow list pins both
 sources below the selected record; wide lists put sources under the values.
 
@@ -402,13 +404,18 @@ Choose **Create preset**:
 - **From scratch** starts with no group or agent assignments.
 
 Press Enter on the name field, type a unique, nonblank name and press Enter.
-For each group or agent you change, choose **Apply to draft**. Move to
-**Save changes** to compare the draft with the next-launch forecast. If a
-newly incompatible pair blocks saving, change the model or Thinking here.
-Press Enter on the visible summary to save the entire preset, even when
-filtered. Esc lets you discard the draft. After a write error, fix the cause
-and retry the same draft. If verification was interrupted, choose **Recheck**,
-then review the new summary before saving. Conflicting edits are not merged.
+For each group or agent you change, choose **Apply to draft**.
+If **Save changes** is unavailable, the editor explains why and Enter does
+nothing. Fill in a missing name. If the model doesn’t support the selected
+Thinking level, change either setting.
+
+On **Save changes**, press Enter to compare the draft with the next-launch
+forecast. Esc returns to **Save changes** with the draft intact. Press Enter
+on the complete summary to save the entire preset, even when filtered.
+Back in the editor, Esc lets you discard the draft. After a write error, fix
+the cause and retry the same draft. If verification was interrupted, choose
+**Recheck**, then review the new summary before saving. Conflicting edits
+are not merged.
 
 Use **Edit** to change a saved preset. **More actions** offers **Rename**,
 **Make a copy** and **Delete**. Saving does not activate a preset.

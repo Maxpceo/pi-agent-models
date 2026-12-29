@@ -58,6 +58,7 @@ type Draft = {
 	filtered: Set<string | null>;
 	source: string;
 	directCopy: boolean;
+	reviewing: boolean;
 };
 type Item = { initial: PresetEditor; entry: Entry; cursor: number };
 type Picker = {
@@ -630,6 +631,22 @@ export function presetMenu(
 		origin = 0,
 		max = 0,
 		step = 1;
+	const origins = new WeakMap<object, number>();
+	function scrollContext() {
+		if (
+			discard !== undefined ||
+			activation ||
+			deletion ||
+			failure ||
+			draft?.reviewing
+		)
+			return;
+		if (draft) return picker ?? item ?? draft;
+		if (single) return single.pick ?? single;
+		if (start !== undefined)
+			return base !== undefined ? library?.presets : undefined;
+		return library;
+	}
 	function readError(issue: Issue) {
 		if (issue.reason === errors.conflict[0]) return [translate().collision];
 		const code = (
@@ -703,6 +720,7 @@ export function presetMenu(
 			filtered: new Set(),
 			source: safe(source ?? ""),
 			directCopy: card.operation === "copy" && base === undefined,
+			reviewing: false,
 		};
 	}
 	function dismiss(d: Draft) {
@@ -752,6 +770,7 @@ export function presetMenu(
 		else if (result.kind === "denied") notice = readError(result);
 		else {
 			d.card = result;
+			d.reviewing = result.canSave;
 			notice = [t.review];
 		}
 	}
@@ -887,6 +906,11 @@ export function presetMenu(
 		if (item) return changeItem(d, item, key);
 		const card = d.card,
 			rename = card.operation === "rename";
+		if (d.reviewing) {
+			if (key === esc) d.reviewing = false;
+			else if (key === enter && visible && card.canSave) return save(d);
+			return;
+		}
 		if (key === esc) {
 			if (d.query || d.searching) filter(d, "");
 			else leaving(d);
@@ -917,14 +941,8 @@ export function presetMenu(
 				return;
 			}
 			if (d.cursor === first - 2) {
-				if (card.nameIssue) {
-					d.cursor = 0;
-					name = {
-						value: card.preset.name,
-						replace: true,
-						issue: card.nameIssue,
-					};
-				} else if (card.canRecheck || (visible && card.canSave)) return save(d);
+				if (card.canRecheck) return save(d);
+				d.reviewing = card.canSave;
 			} else if (d.cursor === 0)
 				name = { value: card.preset.name, replace: true, issue: null };
 			else if (entry) item = { entry, initial: card, cursor: 0 };
@@ -954,6 +972,10 @@ export function presetMenu(
 		const away = page !== undefined;
 		page = undefined;
 		if (away && key === enter) return;
+		if (key === home) {
+			const context = scrollContext();
+			if (context) origins.delete(context);
+		}
 		if (deletion) {
 			deleteCursor = move(key, deleteCursor, 2);
 			if (key === esc || (key === enter && !deleteCursor)) deletion = undefined;
@@ -978,7 +1000,7 @@ export function presetMenu(
 			return;
 		}
 		if (single) return editSingle(single, lib, key, visible);
-		receipt = undefined;
+		if (key === enter || key === esc) receipt = undefined;
 		if (base !== undefined) {
 			base = move(key, base, lib.presets.length + 1);
 			const p = lib.presets[base];
@@ -1263,7 +1285,11 @@ export function presetMenu(
 						if (pinName) {
 							for (const row of pinned) head.push(text(row, "accent"));
 						} else head.push(text(label, "accent"));
-						until = pinName || (v2 && !opened) ? body.length - 1 : focus + 1;
+						if (pinName || (v2 && !opened)) {
+							until = body.length - 1;
+							const count = Math.min(commands.length, h - head.length - 2);
+							focus = Math.min(focus, until - count);
+						} else until = focus + 1;
 					}
 				}
 			}
@@ -1295,16 +1321,17 @@ export function presetMenu(
 					action(label, i === choice, i === 1 && unavailable);
 				},
 			);
-			const description = [
+			const descriptions = [
 				t.currentHint,
 				unavailable ? t.noBase : t.copyHint,
 				t.emptyHint,
-			][choice];
-			if (description) {
-				body.push(divider);
-				write(description, locked ? "warn" : "sub", "field");
-				until = body.length;
-			}
+			].map((s) => wrapNotice(s, w));
+			const rows = descriptions[choice] ?? [];
+			const height = Math.max(...descriptions.map((lines) => lines.length));
+			body.push(divider);
+			for (let i = 0; i < height; i++)
+				body.push(text(rows[i] ?? "", locked ? "warn" : "sub", "field"));
+			until = body.length;
 		}
 		function grid(e: Entry, on: boolean) {
 			const { group, row, role } = e;
@@ -1419,22 +1446,26 @@ export function presetMenu(
 			const problems: string[] = [];
 			if (card.assignmentIssue)
 				problems.push(...readError(card.assignmentIssue));
-			for (const g of card.groups)
-				for (const row of g.roles)
-					if (row.blocked) {
-						const after = row.proposed;
-						problems.push(
-							`${row.role} · ${after.model.value ?? t.unknown} · ${after.thinking.value ?? t.unknown}`,
-						);
-						if (after.reason === errors.incompatible[0])
-							problems.push(
-								t.incompatible,
-								`${t.supported}: ${row.supported.join(", ")}`,
-								`${t.model} / Thinking`,
-							);
-						else problems.push(...warning(after, true));
-					}
-			return problems;
+			const blocked = card.groups.flatMap((group) =>
+				group.roles.filter((row) => row.blocked),
+			);
+			for (const row of blocked) {
+				const after = row.proposed;
+				problems.push(
+					`${row.role} · ${after.model.value ?? t.unknown} · ${after.thinking.value ?? t.unknown}`,
+				);
+				if (after.reason === errors.incompatible[0])
+					problems.push(
+						t.incompatible,
+						`${t.supported}: ${row.supported.join(", ")}`,
+						`${t.model} / Thinking`,
+					);
+				else problems.push(...warning(after, true));
+			}
+			const [first, second] = blocked;
+			const reason =
+				first && second ? warning(first.proposed, false)[0] : undefined;
+			return { problems, reason };
 		}
 		function forecast(card: PresetEditor) {
 			body.push(divider);
@@ -1474,14 +1505,11 @@ export function presetMenu(
 					for (const msg of warning(row.proposed, true)) write(msg, "warn");
 				}
 		}
-		function summary(d: Draft, problems: string[]) {
+		function summary(d: Draft) {
 			const { card } = d,
 				rename = card.operation === "rename";
 			const { changed, total, model, thinking } = card.impact;
 			const chosen = card.proposedPreset;
-			const lines = [...notice, ...problems];
-			if (card.nameIssue) lines.push(t[card.nameIssue]);
-			else if (!card.changed) lines.push(t.noChanges);
 			const result = [
 				...(rename
 					? [`${d.source} → ${safe(card.preset.name)}`, t.renameSummary]
@@ -1514,24 +1542,13 @@ export function presetMenu(
 							);
 					}
 			}
-			for (const msg of lines) write(msg, "warn");
+			for (const msg of notice) write(msg, "warn");
 			write(`${t.mine} · ${t.allSessions}`, "accent");
 			write(t.audience, "sub");
 			for (const s of result) write(s);
-			const command = card.canRecheck ? t.recheck : t.save;
-			keys = hint(command);
-			action(command, true, !card.canSave && !card.canRecheck);
-			if (!card.canSave) {
-				const end = body.length;
-				if (end > h - head.length - 2) {
-					const command = body.pop();
-					if (command) body.unshift(command);
-					focus = 0;
-					until = 1;
-				}
-				return;
-			}
-			confirm = true;
+			keys = hint(t.save);
+			action(t.save, true);
+			confirm = card.canSave;
 			focus = 0;
 			until = body.length;
 		}
@@ -1553,9 +1570,7 @@ export function presetMenu(
 							: t.createPreset,
 				card.changed || creating ? t.draft : "",
 			);
-			const problems = diagnostics(card);
-			const review = d.cursor === first - 2;
-			if (review) summary(d, problems);
+			if (d.reviewing) summary(d);
 			else {
 				if (!rename) query(d.query, t.searchPreset, d.searching);
 				if (d.directCopy) write(`${t.personalPreset} · ${d.source}`);
@@ -1596,17 +1611,33 @@ export function presetMenu(
 					if (!d.directCopy) write(note, "sub");
 					write(t.contents, "sub");
 				}
-				action(t.save, false, !card.canSave);
-				if (editing && !card.changed) write(`  ${t.noChanges}`, "sub");
+				const onSave = d.cursor === first - 2;
+				action(
+					card.canRecheck ? t.recheck : t.save,
+					onSave,
+					!card.canSave && !card.canRecheck,
+				);
+				if (card.nameIssue && !name) write(`  ${t[card.nameIssue]}`, "warn");
+				else if (!card.changed && !card.nameIssue)
+					write(`  ${t.noChanges}`, "sub");
+				for (const message of notice) write(message, "warn");
+				// Keep the full member list pageable without separating Save and Cancel.
+				const { problems, reason } = diagnostics(card);
+				if (reason) write(reason, "warn");
+				else for (const message of problems) write(message, "warn");
+				if (onSave) {
+					until = body.length;
+					if (card.canRecheck) keys = hint(t.recheck);
+				}
 				action(
 					card.changed || creating ? t.cancel : t.return,
 					d.cursor === first - 1,
 				);
 				if (card.changed || creating) write(t.unsaved, "sub");
-				for (const message of [...notice, ...problems]) write(message, "warn");
+				if (reason) for (const message of problems) write(message, "warn");
 			}
 			if (rename) return;
-			if (!review) {
+			if (!d.reviewing) {
 				body.push(divider);
 				write(t.onlyPreset, "accent");
 				write(t.difference, "warn");
@@ -1632,7 +1663,7 @@ export function presetMenu(
 			rows.forEach((e, i) => {
 				grid(e, d.cursor === first + i);
 			});
-			if (review) write(t.difference, "warn");
+			if (d.reviewing) write(t.difference, "warn");
 			forecast(card);
 		}
 		function pickerView(d: Draft, editing: Item, p: Picker) {
@@ -1726,7 +1757,7 @@ export function presetMenu(
 			}
 			action(t.applyDraft, cursor === 2, !changed);
 			action(t.cancel, cursor === 3);
-			for (const msg of diagnostics(d.card)) write(msg, "warn");
+			for (const msg of diagnostics(d.card).problems) write(msg, "warn");
 		}
 		function roleDetails({
 			rows,
@@ -2023,6 +2054,7 @@ export function presetMenu(
 					if (!inline) write(`  ${value}`, tone, on ? "focus" : "bg");
 					if (on) until = body.length;
 				}
+				const scopeStart = body.length;
 				field(t.to, scopeName(d.scope), 0);
 				for (const row of audience) body.push(text(row, "sub"));
 				field(t.model, d.model || t.chooseModelTitle, 1);
@@ -2058,7 +2090,11 @@ export function presetMenu(
 					write(`  ${t.noChanges}`, "warn");
 					if (d.cursor === 3) until = body.length;
 				}
-				if (d.cursor === 1 || d.cursor === 2) keys = hint(t.edit);
+				if (d.cursor === 1 || d.cursor === 2) {
+					// The scope and audience are part of the selected field's context.
+					if (until - scopeStart <= h - head.length - 2) focus = scopeStart;
+					keys = hint(t.edit);
+				}
 			}
 		} else if (start !== undefined) startView(library, start);
 		else libraryView(library);
@@ -2066,7 +2102,10 @@ export function presetMenu(
 		const room = h - head.length - (compactDeletion ? 1 : 2);
 		max = Math.max(0, body.length - room);
 		step = room - 1;
-		origin = Math.min(focus, Math.max(0, until - room));
+		const context = scrollContext();
+		const previous = context ? (origins.get(context) ?? 0) : 0;
+		origin = Math.min(focus, max, Math.max(previous, until - room));
+		if (context) origins.set(context, origin);
 		const offsetY = page ?? origin;
 		if (confirm && until > room)
 			return {

@@ -1396,6 +1396,11 @@ def verify_presets():
         cancel = "Отмена" if ru else "Cancel"
         rename = "Переименовать" if ru else "Rename"
         copy = "Создать копию" if ru else "Make a copy"
+        blank = "Укажите имя пресета." if ru else "Enter a preset name."
+        example = "Например, Проверка проекта" if ru else "For example, Project review"
+        search = "Найти агента в пресете" if ru else "Find an agent in this preset"
+        legend = "◆ Отличается от группы" if ru else "◆ Differs from group"
+        confirm_save = "Enter " + save[2:]
         for w, h in sizes:
             path.unlink(missing_ok=True)
             resize(w, h)
@@ -1433,6 +1438,35 @@ def verify_presets():
                 key(down, "› " + presets)
                 key(enter, create)
 
+            def preset_bytes():
+                return path.read_bytes() if path.exists() else None
+
+            def focus_save(disabled=False):
+                previous = preset_bytes()
+                editor = frame(terminal)[0]
+                key(down, save)
+                focused = frame(terminal)[0]
+                assert confirm_save not in text() and inactive not in text()
+                assert preset_bytes() == previous
+                # A short viewport may have to scroll to expose Save and its reason.
+                if w >= 83 or (any(save[2:] in line for line in editor) and
+                               (not disabled or any(blank in line for line in editor))):
+                    for label in (search, name, save[2:], cancel, legend, "▾ strong"):
+                        before = [i for i, line in enumerate(editor) if label in line]
+                        after = [i for i, line in enumerate(focused) if label in line]
+                        assert before == after, (language, w, label, before, after)
+
+            def review_save(*expected):
+                previous = preset_bytes()
+                editor = frame(terminal)[0]
+                key(enter, save, confirm_save, *expected)
+                review = frame(terminal)[0]
+                assert preset_bytes() == previous
+                key(esc, save, "↑↓")
+                assert frame(terminal)[0] == editor and preset_bytes() == previous
+                key(enter, save, confirm_save, *expected)
+                assert frame(terminal)[0] == review and preset_bytes() == previous
+
             library()
             key(None, "Пресетов пока нет." if ru else "No presets yet.")
             capture("empty")
@@ -1442,16 +1476,31 @@ def verify_presets():
             capture("start")
             key(down, "Пока нет доступных пресетов." if ru else "No presets are available yet.")
             key(up, "› Из текущих настроек" if ru else "› From current settings")
-            key(enter, name, mine)
+            key(enter, name, mine, "› " + example)
+            unnamed = frame(terminal)[0]
+            if w >= 83:
+                key(None, search, save[2:], cancel, legend, "▾ strong")
+            focus_save(disabled=True)
+            key(None, search, blank, "↑↓")
+            assert not any("Enter" in line and "Esc" in line for line in screen(terminal))
+            capture("disabled-save")
+            ignored_keys(enter, then=(up, name, "› " + example, "↑↓"))
+            if w >= 83:
+                assert frame(terminal)[0] == unnamed
+            assert not path.exists()
             key(enter, "Enter Готово" if ru else "Enter Done")
-            key(enter, "Укажите имя пресета." if ru else "Enter a preset name.")
+            key(enter, blank)
             capture("blank")
             key(b"Atlas", "Atlas▏")
             key(enter, name, "Atlas", "↑↓")
             key(end, "›   architect", "demo/alpha", "high")
             capture("snapshot")
             key(first, name, "› Atlas")
-            key(down, mine, save, "Atlas", inactive, "Enter " + save[2:])
+            focus_save()
+            key(None, search, "↑↓")
+            assert blank not in text() and not path.exists()
+            capture("focused-save")
+            review_save(mine, "Atlas", inactive)
             capture("summary")
             check_palette()
             if w == 38:
@@ -1482,7 +1531,8 @@ def verify_presets():
             key(enter, "Orion", "↑↓")
             key(esc, "› Остаться" if ru else "› Stay")
             key(esc, "Orion", "↑↓")
-            key(down, save, "Orion", inactive, "Enter " + save[2:])
+            focus_save()
+            review_save("Orion", inactive)
             key(enter, saved, "Orion")
             assert len(json.loads(path.read_text())["presets"]) == 2
             key(esc, "›   architect")
@@ -1499,7 +1549,8 @@ def verify_presets():
             key(b"\x15", "Enter Готово" if ru else "Enter Done")
             key(b"Nova", "Nova▏")
             key(enter, "Nova", "↑↓")
-            key(down, save, "Orion → Nova", mine, "Enter " + save[2:])
+            focus_save()
+            review_save("Orion → Nova", mine)
             capture("rename")
             key(enter, saved, "Nova")
             key(first, "› " + create)
@@ -1536,7 +1587,8 @@ def verify_presets():
             key(enter, "›   architect", "high ◆", "demo/beta")
             capture("staged")
             key(first, "› Delta")
-            key(down, save, "Delta", inactive, "Enter " + save[2:])
+            focus_save()
+            review_save("Delta", inactive)
             assert len(json.loads(path.read_text())["presets"]) == 2
             key(enter, saved, "Delta")
             final = json.loads(path.read_text())
@@ -1600,9 +1652,11 @@ def verify_presets():
             card_key(up, activate)
             assert json.loads(path.read_text()) == final
             key(enter, confirm)
-            key(enter, saved)
+            key(enter, saved, "› " + create)
             final["permanent"] = dict(kind="named", id=next(iter(final["presets"])))
             assert json.loads(path.read_text()) == final
+            # Reload already focused Create; exercise Home from a different action.
+            key(down, "› " + pause)
             key(first, "› " + create)
             key(down, "› " + pause)
             capture("pause-command")
