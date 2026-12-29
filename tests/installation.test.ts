@@ -27,10 +27,11 @@ import type {
 import { ProjectTrustStore } from "@earendil-works/pi-coding-agent";
 import { expect, test, vi } from "vitest";
 import pkg from "../package.json" with { type: "json" };
-import type { DiscoveryInput } from "../src/startup/index.js";
+import type { DiscoveryInput, Launch, Preview } from "../src/startup/index.js";
 import loader, { locate, settings } from "../src/startup/loader.js";
 import { install } from "../src/startup/setup.js";
 import { fixtureFacts, fixtureModels } from "./facts.js";
+import recovery from "./fixtures/shared-recovery.json" with { type: "json" };
 
 const source = `git:github.com/Maxpceo/pi-agent-models@v${pkg.version}`;
 const save = (file: string, obj: unknown) =>
@@ -50,9 +51,7 @@ function fixture() {
 		GIT_CONFIG_NOSYSTEM: "1",
 		GIT_ALLOW_PROTOCOL: "file",
 		GIT_TERMINAL_PROMPT: "0",
-		GIT_CONFIG_COUNT: "1",
-		GIT_CONFIG_KEY_0: `url.${pathToFileURL(release)}.insteadOf`,
-		GIT_CONFIG_VALUE_0: "https://github.com/Maxpceo/pi-agent-models",
+		GIT_CONFIG_GLOBAL: join(home, "fixture.gitconfig"),
 		npm_config_offline: "true",
 		npm_config_update_notifier: "false",
 		npm_config_audit: "false",
@@ -96,6 +95,14 @@ function fixture() {
 		git(cwd, "reset", "--hard", "sample");
 	}
 	function prepare(gitProject = true) {
+		git(
+			home,
+			"config",
+			"--file",
+			env.GIT_CONFIG_GLOBAL,
+			`url.${pathToFileURL(release)}.insteadOf`,
+			"https://github.com/Maxpceo/pi-agent-models",
+		);
 		mkdirSync(release);
 		git(release, "init", "-q", "-b", "sample");
 		const archive = execFileSync(
@@ -154,26 +161,6 @@ function fixture() {
 		}
 		commit(release, files);
 		git(release, "tag", `v${pkg.version}`);
-		const original = git(release, "rev-parse", "HEAD");
-		commit(
-			release,
-			new Map([
-				[
-					"package.json",
-					Buffer.from(
-						JSON.stringify({
-							...JSON.parse(
-								readFileSync(join(release, "package.json"), "utf8"),
-							),
-							version: "0.2.0",
-						}),
-					),
-				],
-			]),
-			original,
-		);
-		git(release, "tag", "v0.2.0");
-		git(release, "checkout", "--detach", "-q", original);
 		if (gitProject) git(root, "init", "-q", "-b", "sample");
 		trust.set(root, true);
 		save(join(agent, "settings.json"), {
@@ -196,9 +183,24 @@ function fixture() {
 			},
 		});
 	}
-	function commands(cwd: string) {
+	function publishNext(originHead: "original" | "published" = "original") {
+		const original = git(release, "rev-parse", "HEAD");
+		const manifest = JSON.parse(
+			readFileSync(join(release, "package.json"), "utf8"),
+		);
+		manifest.version = "0.2.0";
+		commit(
+			release,
+			new Map([["package.json", Buffer.from(JSON.stringify(manifest))]]),
+			original,
+		);
+		git(release, "tag", `v${manifest.version}`);
+		if (originHead === "original")
+			git(release, "checkout", "--detach", "-q", original);
+	}
+	function commands(cwd: string, offline = false) {
 		const result = spawnSync("pi", ["--mode", "rpc", "--no-session"], {
-			env,
+			env: offline ? { ...env, PI_OFFLINE: "1" } : env,
 			cwd,
 			input: '{"type":"get_commands"}\n',
 			encoding: "utf8",
@@ -237,6 +239,7 @@ function fixture() {
 		git,
 		release,
 		prepare,
+		publishNext,
 		trust,
 		commit,
 		commands,
@@ -452,8 +455,7 @@ function checkTypes(t: Lab, types: string) {
 	expect(result.status, result.stdout + result.stderr).toBe(0);
 }
 
-test("installation preserves Pi defaults, running chat and agent, and unrelated launches", async () => {
-	const t = fixture();
+async function checkRunningPi(t: Lab, change: () => Promise<void>) {
 	const start = (model: string, thinking: string) => {
 		const child = spawn(
 			"pi",
@@ -496,18 +498,28 @@ test("installation preserves Pi defaults, running chat and agent, and unrelated 
 	};
 	const running: ReturnType<typeof start>[] = [];
 	try {
-		t.prepare();
 		const defaults = () =>
 			JSON.parse(readFileSync(join(t.agent, "settings.json"), "utf8"));
 		const before = defaults();
 		running.push(start("beta", "off"), start("alpha", "high"));
 		for (const child of running) await child.check();
-		expect(t.install("yes\n").status).toBe(0);
+		await change();
 		expect(defaults()).toMatchObject(before);
 		running.push(start("beta", "low"));
 		for (const child of running) await child.check();
 	} finally {
 		await Promise.all(running.map((child) => child.stop()));
+	}
+}
+
+test("installation preserves Pi defaults, running chat and agent, and unrelated launches", async () => {
+	const t = fixture();
+	try {
+		t.prepare();
+		await checkRunningPi(t, async () => {
+			expect(t.install("yes\n").status).toBe(0);
+		});
+	} finally {
 		t.close();
 	}
 }, 60000);
@@ -516,6 +528,7 @@ test("one pinned Git release: real Pi, main and linked roots and subdirectories"
 	const t = fixture();
 	try {
 		t.prepare();
+		t.publishNext();
 		const result = t.install("yes\n");
 		expect(result.status, result.stderr + result.stdout).toBe(0);
 		const declaration = readFileSync(join(t.root, ".pi/settings.json"));
@@ -678,6 +691,21 @@ const argv = (t: Lab) =>
 				.map((line) => JSON.parse(line))
 		: [];
 
+function childEnv(t: Lab, cwd: string, catalog?: Catalog) {
+	return {
+		...t.env,
+		PI_OFFLINE: "1",
+		PI_BIN: realpathSync("node_modules/.bin/pi"),
+		CHILD_TRUST: "confirmed",
+		WRONG_FACT: "",
+		OFFLINE_MODEL: "",
+		EXPECTED_PROJECT: digest(
+			catalog?.projectRoot ??
+				t.git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+		),
+	};
+}
+
 async function adapter(
 	t: Lab,
 	cwd: string,
@@ -686,13 +714,7 @@ async function adapter(
 ) {
 	const target = await locate(context(cwd), catalog);
 	const env = {
-		...t.env,
-		PI_OFFLINE: "1",
-		PI_BIN: realpathSync("node_modules/.bin/pi"),
-		CHILD_TRUST: "confirmed",
-		WRONG_FACT: "",
-		OFFLINE_MODEL: "",
-		EXPECTED_PROJECT: digest(catalog?.projectRoot ?? join(t.root, ".git")),
+		...childEnv(t, cwd, catalog),
 		MODEL_VERSION: target.version,
 		VERIFIED_BIN: target.cli,
 		MODEL_CLI: resolve("tests/installed-cli.mjs"),
@@ -727,11 +749,29 @@ async function adapter(
 		);
 		return { standalone, answer };
 	}
-	const api: typeof import("../src/startup/index.js") = await import(
-		pathToFileURL(target.api).href
+	const {
+		standalone,
+		preview,
+		answer,
+		verified,
+	}: {
+		standalone: Launch<2>;
+		preview: Preview<2>;
+		answer: Launch<2>;
+		verified: Preview<2>;
+	} = JSON.parse(
+		execFileSync(
+			process.execPath,
+			[resolve("tests/installed-api.mjs"), target.api],
+			{
+				cwd,
+				env,
+				input: JSON.stringify(input),
+				encoding: "utf8",
+				timeout: 15000,
+			},
+		),
 	);
-	const standalone = await api.resolveLaunch(input);
-	const preview = await api.preview(input);
 	expect(preview).toMatchObject({
 		kind: "preview",
 		packageVersion: target.version,
@@ -747,15 +787,15 @@ async function adapter(
 		encoding: "utf8",
 	});
 	expect(JSON.parse(cli)).toEqual(preview);
-	// The public builds must still refuse without evidence. Only this lab injects
-	// synthetic facts into the same installed composition root, not into requests.
-	const app: typeof import("../src/startup/wire.js") = await import(
-		new URL("./wire.js", pathToFileURL(target.api)).href
-	);
-	const wired = app.wire(fixtureFacts(cwd, env), fixtureModels);
-	const answer = await wired.api.resolveLaunch(input);
-	const verified = await wired.api.preview(input);
-	expect(verified.kind).toBe("preview");
+	if (preview.kind === "preview")
+		expect(standalone).toMatchObject({
+			model: preview.current.model,
+			thinking: preview.current.thinking,
+		});
+	expect(verified).toMatchObject({
+		kind: "preview",
+		packageVersion: target.version,
+	});
 	if (verified.kind === "preview")
 		expect(answer).toMatchObject({
 			model: verified.current.model,
@@ -792,11 +832,12 @@ async function checkLaunches(
 	model: string,
 	thinking: string,
 	flags: string[] | null,
-) {
-	const before = argv(t).length;
-	const api = await adapter(t, cwd, catalog, "api");
-	expect(await adapter(t, cwd, catalog, "bash")).toEqual(api);
-	const sources = {
+	version = pkg.version,
+	sources: {
+		model: Partial<Launch<2>["model"]>;
+		thinking: Partial<Launch<2>["thinking"]>;
+		activePreset?: Launch<2>["activePreset"];
+	} = {
 		model: {
 			scope: catalog ? "personal" : "project",
 			source: catalog ? "role" : thinking === "off" ? "role-pi" : "group",
@@ -805,7 +846,12 @@ async function checkLaunches(
 			scope: catalog ? null : "project",
 			source: catalog ? "unset" : "role",
 		},
-	};
+	},
+) {
+	const before = argv(t).length;
+	const api = await adapter(t, cwd, catalog, "api");
+	expect(await adapter(t, cwd, catalog, "bash")).toEqual(api);
+	expect(api.answer).toMatchObject(sources);
 	expect(api.standalone).toMatchObject(sources);
 	if (!flags)
 		expect(api.answer).toMatchObject({
@@ -814,7 +860,7 @@ async function checkLaunches(
 	expect(api.answer).toMatchObject({
 		kind: flags ? "allowed" : "denied",
 		protocolVersion: 2,
-		packageVersion: pkg.version,
+		packageVersion: version,
 		role: "architect",
 		model: { value: model, ...sources.model },
 		thinking: { value: thinking, ...sources.thinking },
@@ -828,6 +874,341 @@ async function checkLaunches(
 			: [],
 	);
 }
+
+function installRecoveryProject(t: Lab) {
+	t.prepare();
+	expect(t.install("yes\n").status).toBe(0);
+	const files = new Map([
+		[".pi/settings.json", readFileSync(join(t.root, ".pi/settings.json"))],
+		[".pi/agent-models.json", Buffer.from(JSON.stringify(recovery.project))],
+		[
+			".pi/agent-models.rules.json",
+			Buffer.from(JSON.stringify(recovery.rules)),
+		],
+	]);
+	for (const name of ["architect", "code-reviewer"])
+		files.set(
+			`.pi/agents/${name}.md`,
+			Buffer.from(
+				`---\nname: ${name}\ndescription: review\ngroup: strong\n---`,
+			),
+		);
+	// Keep Pi's generated ignore file in the fixture baseline, not the update diff.
+	const ignore = t.git(
+		t.root,
+		"ls-files",
+		"--others",
+		"--exclude-standard",
+		"--",
+		"*/.gitignore",
+	);
+	expect(ignore).toMatch(/^\.pi\/[^\n]+\/\.gitignore$/u);
+	files.set(ignore, readFileSync(join(t.root, ignore)));
+	t.commit(t.root, files);
+}
+
+function checkMenuRelease(
+	t: Lab,
+	cwd: string,
+	version: string,
+	offline = false,
+) {
+	const marker = join(t.home, "menu-loaded");
+	rmSync(marker, { force: true });
+	expect(t.commands(cwd, offline)).toMatchObject([
+		{ description: `pi-agent-models v${version}` },
+	]);
+	expect(readFileSync(marker, "utf8")).toBe(`${version}\n`);
+}
+
+test("first offline start in a fresh worktree verifies the main package or refuses without a child", async () => {
+	const t = fixture();
+	try {
+		installRecoveryProject(t);
+		const main = await locate(context(t.root));
+		const prepared = join(t.home, "prepared"),
+			fresh = join(t.home, "fresh");
+		const local = async (dir: string) =>
+			(await settings(dir, t.agent)).manager.getInstalledPath(
+				source,
+				"project",
+			);
+		for (const dir of [prepared, fresh]) {
+			t.git(t.root, "worktree", "add", "-q", "--detach", dir);
+			t.trust.set(dir, true);
+			if (dir === prepared) {
+				expect(t.commands(prepared)).toHaveLength(1);
+				expect(await local(prepared)).toBeTruthy();
+			} else expect(await local(fresh)).toBeFalsy();
+			mkdirSync(join(dir, "sub"));
+			for (const cwd of [dir, join(dir, "sub")]) {
+				checkMenuRelease(t, cwd, pkg.version, true);
+				expect(await locate(context(cwd))).toEqual(main);
+				t.menu(
+					cwd,
+					"architect demo/alpha high",
+					"Project · strong Project · strong",
+				);
+			}
+		}
+		expect(await local(fresh)).toBeFalsy();
+		await checkLaunches(
+			t,
+			fresh,
+			undefined,
+			"demo/alpha",
+			"high",
+			["--model", "demo/alpha", "--thinking", "high"],
+			pkg.version,
+			{
+				model: { scope: "project", source: "group" },
+				thinking: { scope: "project", source: "group" },
+			},
+		);
+		renameSync(main.path, join(t.home, "missing"));
+		for (const cwd of [fresh, join(fresh, "sub")]) {
+			expect(t.commands(cwd, true)).toEqual([]);
+			await refused(t, cwd);
+		}
+		expect(await local(fresh)).toBeFalsy();
+	} finally {
+		t.close();
+	}
+}, 90000);
+
+const personal = (agent: string, dir: string) =>
+	join(agent, "agent-models/projects", `${digest(join(dir, ".git"))}.json`);
+
+async function editor(
+	t: Lab,
+	action: "activate" | "edit" | "reopen" | "recovery",
+) {
+	const target = await locate(context(t.root));
+	execFileSync(
+		process.execPath,
+		[resolve("tests/installed-editor.mjs"), target.api, action],
+		{
+			cwd: t.root,
+			env: { ...childEnv(t, t.root), MODEL_VERSION: target.version },
+			timeout: 15000,
+		},
+	);
+}
+
+async function checkSelected(t: Lab, version: string) {
+	const sub = join(t.root, "sub");
+	const target = await locate(context(sub));
+	expect(target.version).toBe(version);
+	expect(target.head.trim()).toBe(t.git(t.release, "rev-parse", `v${version}`));
+	checkMenuRelease(t, t.root, version);
+	checkMenuRelease(t, sub, version, true);
+	t.menu(
+		sub,
+		"architect demo/beta Unknown",
+		"Permanent: Review",
+		"Preset · My settings Preset · Pi default · My settings",
+		"· strong",
+	);
+	await checkLaunches(
+		t,
+		sub,
+		undefined,
+		"demo/beta",
+		"low",
+		["--model", "demo/beta"],
+		version,
+		{
+			model: { scope: "personal", source: "role", preset: "named" },
+			thinking: { scope: "personal", source: "group-pi", preset: "named" },
+			activePreset: {
+				kind: "named",
+				id: "review",
+				scope: "personal",
+				name: "Review",
+			},
+		},
+	);
+}
+
+async function updateSelected(t: Lab) {
+	const first = await locate(context(t.root));
+	const listed = execFileSync("pi", ["list"], {
+		cwd: t.root,
+		env: t.env,
+		encoding: "utf8",
+		timeout: 15000,
+	});
+	expect(listed).toContain("Project packages:");
+	expect(listed).not.toContain("User packages:");
+	expect(listed).toContain(source);
+	expect(listed).toContain(first.path);
+	const pin = join(t.root, ".pi/settings.json");
+	const next = source.replace(`@v${pkg.version}`, "@v0.2.0");
+	const fetch = "refs/tags/v0.2.0:refs/tags/v0.2.0";
+	for (const doc of ["README.md", "README.ru.md"])
+		expect(readFileSync(doc, "utf8")).toContain(
+			[
+				"```sh",
+				"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.fetch \\",
+				`GIT_CONFIG_VALUE_0=${fetch} \\`,
+				`pi update ${next}`,
+				"```",
+			].join("\n"),
+		);
+	const updated = readFileSync(pin, "utf8").replace(source, next);
+	writeFileSync(pin, updated);
+	const update = (offline: boolean) => {
+		// With an explicit fetch ref Pi can leave the tag only in FETCH_HEAD.
+		// Keep the exact tag locally too, without relaxing loader verification.
+		const result = spawnSync("pi", ["update", next], {
+			cwd: t.root,
+			env: {
+				...t.env,
+				GIT_CONFIG_COUNT: "1",
+				GIT_CONFIG_KEY_0: "remote.origin.fetch",
+				GIT_CONFIG_VALUE_0: fetch,
+				PI_OFFLINE: offline ? "1" : "0",
+			},
+			encoding: "utf8",
+			timeout: 30000,
+		});
+		expect(result.status, result.stdout + result.stderr).toBe(0);
+	};
+	update(true);
+	expect(t.git(first.path, "rev-parse", "HEAD")).toBe(first.head.trim());
+	await refused(t, t.root);
+	t.menu(
+		join(t.root, "sub"),
+		"Version mismatch. Check the project pin and installation.",
+	);
+	update(false);
+	expect(readFileSync(pin, "utf8")).toBe(updated);
+	await checkSelected(t, "0.2.0");
+}
+
+test("Pi updates only the selected project's pinned release", async () => {
+	const t = fixture();
+	try {
+		installRecoveryProject(t);
+		mkdirSync(join(t.root, "sub"));
+		const neighbor = join(t.home, "neighbor");
+		t.git(t.home, "clone", "-q", t.root, neighbor);
+		t.trust.set(neighbor, true);
+		mkdirSync(join(neighbor, "sub"));
+		expect(t.install("yes\n", neighbor).status).toBe(0);
+		const first = await locate(context(t.root));
+		const second = await locate(context(neighbor));
+		expect(second.head).toBe(first.head);
+		expect(first.path).not.toBe(second.path);
+		const file = personal(t.agent, t.root);
+		mkdirSync(dirname(file), { recursive: true });
+		save(file, { ...recovery.personal, permanent: null });
+		save(personal(t.agent, neighbor), {
+			version: 1,
+			groups: {},
+			roles: { architect: { model: "pi", thinking: "off" } },
+		});
+		await editor(t, "activate");
+		const saved = readFileSync(file, "utf8");
+		expect(JSON.parse(saved)).toEqual(recovery.personal);
+		const status = (dir: string) =>
+			t.git(dir, "status", "--porcelain", "--untracked-files=all");
+		const snapshot = () =>
+			[
+				personal(t.agent, neighbor),
+				...["settings", "agent-models", "agent-models.rules"].map((name) =>
+					join(neighbor, `.pi/${name}.json`),
+				),
+			].map((file) => readFileSync(file, "utf8"));
+		const original = snapshot();
+		const checkNeighbor = async () => {
+			expect(snapshot()).toEqual(original);
+			expect(status(neighbor)).toBe("");
+			expect(await locate(context(neighbor))).toEqual(second);
+			checkMenuRelease(t, neighbor, pkg.version);
+			checkMenuRelease(t, join(neighbor, "sub"), pkg.version, true);
+			t.menu(
+				neighbor,
+				"architect Unknown off",
+				"Pi default · My settings My settings",
+			);
+			await checkLaunches(
+				t,
+				neighbor,
+				undefined,
+				"demo/alpha",
+				"off",
+				["--thinking", "off"],
+				pkg.version,
+				{
+					model: { source: "role-pi", scope: "personal" },
+					thinking: { source: "role", scope: "personal" },
+				},
+			);
+		};
+		t.publishNext("published");
+		const published = t.git(t.release, "rev-parse", "v0.2.0");
+		expect(published).not.toBe(first.head.trim());
+		for (const project of [first, second])
+			expect(t.git(project.path, "ls-remote", "origin", "HEAD")).toBe(
+				`${published}\tHEAD`,
+			);
+		await checkSelected(t, pkg.version);
+		await checkNeighbor();
+		expect(status(t.root)).toBe("");
+		await checkRunningPi(t, async () => {
+			await updateSelected(t);
+			expect(readFileSync(file, "utf8")).toBe(saved);
+			await editor(t, "edit");
+		});
+		await editor(t, "reopen");
+		expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+			...recovery.personal,
+			roles: { ...recovery.personal.roles, architect: { model: "demo/alpha" } },
+		});
+		expect(readFileSync(`${file}.bak`, "utf8")).toBe(saved);
+		expect(
+			JSON.parse(readFileSync(join(t.root, ".pi/agent-models.json"), "utf8")),
+		).toEqual(recovery.project);
+		expect(status(t.root)).toBe("M .pi/settings.json");
+		await checkSelected(t, "0.2.0");
+		await checkNeighbor();
+		const other = join(t.home, "other");
+		mkdirSync(other);
+		t.git(other, "init", "-q");
+		t.trust.set(other, true);
+		expect(t.commands(other, true)).toEqual([]);
+		mkdirSync(join(other, "sub"));
+		expect(t.commands(join(other, "sub"), true)).toEqual([]);
+		const profile = join(t.home, "separate");
+		mkdirSync(profile);
+		for (const name of ["settings.json", "models.json"])
+			writeFileSync(join(profile, name), readFileSync(join(t.agent, name)));
+		new ProjectTrustStore(profile).set(t.root, true);
+		t.env.PI_CODING_AGENT_DIR = profile;
+		vi.stubEnv("PI_CODING_AGENT_DIR", profile);
+		t.git(t.release, "checkout", "-q", "--detach", "v0.2.0");
+		expect(t.install("yes\n").status).toBe(0);
+		t.menu(join(t.root, "sub"), "architect demo/alpha high");
+		mkdirSync(dirname(personal(profile, t.root)), { recursive: true });
+		writeFileSync(personal(profile, t.root), readFileSync(file));
+		await editor(t, "recovery");
+		t.env.PI_CODING_AGENT_DIR = t.agent;
+		vi.stubEnv("PI_CODING_AGENT_DIR", t.agent);
+		const loader = join(t.agent, "extensions/agent-models");
+		renameSync(loader, join(t.home, "removed-loader"));
+		for (const dir of [t.root, neighbor]) {
+			expect(t.commands(dir, true)).toEqual([]);
+			expect(t.commands(join(dir, "sub"), true)).toEqual([]);
+		}
+		expect(snapshot()).toEqual(original);
+		expect(await locate(context(neighbor))).toEqual(second);
+		expect(status(neighbor)).toBe("");
+		expect(status(t.root)).toBe("M .pi/settings.json");
+	} finally {
+		t.close();
+	}
+}, 180000);
 
 test("trusted non-Git adapter supplies the root and custom directory before Pi opens the menu", async () => {
 	const t = fixture();
@@ -960,6 +1341,7 @@ test("loader and both adapters fail closed on ambiguous pins, redirected paths, 
 	const t = fixture();
 	try {
 		t.prepare();
+		t.publishNext();
 		t.trust.set(t.root, false);
 		expect(t.install("yes\n").status).toBe(1);
 		expect(existsSync(join(t.root, ".pi/settings.json"))).toBe(false);
