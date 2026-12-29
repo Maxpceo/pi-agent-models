@@ -56,6 +56,9 @@ setup, not a support matrix. For the full checks, including Git hooks, follow
 
 ## Rehearse the Git package
 
+The `v0.1.0` candidate targets Pi 1.10.0 and Node.js 24 on macOS and Linux.
+Verification is pending. The release is not published.
+
 From a clean full clone of a trusted revision, after `npm ci`, use the tools
 in [Contributing](CONTRIBUTING.md), including Gitleaks 8.30.1:
 
@@ -64,8 +67,9 @@ npm run rehearse:release
 ```
 
 This runs both README examples with real Pi in disposable projects. It uses
-the Git files and a fresh build, not your local `dist` or Pi profile. With
-no tracked build it tests a **local fixture only**, not an installable commit.
+the Git files and a fresh build, not your local `dist` or Pi profile. For a
+candidate, the build must match the `dist` committed to Git. With `Unreleased`
+and no tracked build it tests a **local fixture only**, not an installable commit.
 It prints an unpublished draft or verifies an existing local tag. It never
 publishes a release or establishes a support range.
 Local rehearsal environment: Pi 1.10.0, Node.js 24.24.0, macOS 26.7.4 arm64.

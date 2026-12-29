@@ -376,15 +376,25 @@ export function presetMenu(
 		if (d.stale) return;
 		// Only the forecast knows which agents actually use this pair.
 		const plan = await reviewPreset(lib, selection(d));
-		if (plan)
-			d.incompatible.roles = plan.rows
-				.filter(
-					({ proposed }) =>
-						proposed.reason === errors.incompatible[0] &&
-						proposed.model.value === d.model &&
-						proposed.thinking.value === level,
-				)
-				.map(({ role }) => role);
+		if (!plan) return;
+		// Unchanged rows can carry errors even when the plan allows saving.
+		if (
+			!d.thinking &&
+			plan.canSave &&
+			plan.rows.length &&
+			plan.rows.every(({ proposed }) => !proposed.reason)
+		) {
+			delete d.incompatible;
+			return;
+		}
+		d.incompatible.roles = plan.rows
+			.filter(
+				({ proposed }) =>
+					proposed.reason === errors.incompatible[0] &&
+					proposed.model.value === d.model &&
+					proposed.thinking.value === level,
+			)
+			.map(({ role }) => role);
 	}
 	function editSingle(
 		d: Single,
@@ -954,8 +964,7 @@ export function presetMenu(
 			if (key === esc) {
 				notice = [];
 				activation = undefined;
-				if (single && !single.thinking && library)
-					return refreshThinking(single, library);
+				if (single && library) return refreshThinking(single, library);
 				if (mode && !single) return back();
 			} else if (key === enter && visible && activation.canSave)
 				return apply(activation);

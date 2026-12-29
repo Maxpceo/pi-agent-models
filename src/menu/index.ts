@@ -711,11 +711,11 @@ export function bindMenu(operations: Operations) {
 			}
 			type MemberFocus = { member: string; field: Field };
 			let affected: string[] = [];
+			// A nested editor can return only to a clean snapshot, never to a second draft.
 			let editor: Editor | undefined,
 				focus: Action = "m",
 				lastEdit: Action = "m",
 				memberField: Field = "model",
-				// A nested editor can return only to a clean snapshot, never to a second draft.
 				groupBase: Editor | undefined,
 				parent: (MemberFocus & { query: string }) | undefined,
 				switchTo: string | undefined;
@@ -1707,8 +1707,8 @@ export function bindMenu(operations: Operations) {
 					let valid = true,
 						separate = false;
 					for (const { label, value, diagnostic } of sections) {
+						// An unreadable diagnostic path must not suppress the cause on a blocked frame.
 						const title = exactRows(...label.split("\n")),
-							// An unreadable diagnostic path must not suppress the cause on a blocked frame.
 							text =
 								exactRows(value) ??
 								(diagnostic && !fits ? lines(value) : undefined);

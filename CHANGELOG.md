@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
 
 - Show all three sections and explain how preset activation works. In
   **One model for all**, Tab opens language and scope settings. The card

@@ -57,7 +57,12 @@ async function setup(
 		`${createHash("sha256").update(cwd).digest("hex")}.json`,
 	);
 	if (raw) writeFileSync(file, raw);
-	const defaults = { model: "demo/alpha", thinking: "low", offline: false };
+	const defaults = {
+		model: "demo/alpha",
+		thinking: "low",
+		offline: false,
+		plainLevels: ["off"],
+	};
 	const app = wire(
 		async (actions, target) => {
 			if (defaults.offline) return null;
@@ -71,7 +76,7 @@ async function setup(
 			if (proof && model === "openai-codex/gpt-5.3-codex")
 				return { ...proof, supported: ["off", "medium", "xhigh"] };
 			return proof && model === "demo/plain"
-				? { ...proof, supported: ["off"] }
+				? { ...proof, supported: defaults.plainLevels }
 				: proof;
 		},
 		async () => ["demo/alpha", "demo/plain"],
@@ -861,6 +866,88 @@ test.each(["ru", "en"] as const)(
 		});
 	},
 );
+
+test("one model allows inherited Thinking when session off protects every agent", async () => {
+	const { press, read } = await setup(
+		"en",
+		JSON.stringify(active),
+		{ assignments: { session: { roles: { architect: { thinking: "off" } } } } },
+		2,
+	);
+	const draft = await press(...singleKeys, enter, down, enter);
+	expect(visibleText(draft)).toContain("Thinking Pi default");
+	expect(draft).not.toContain("Incompatible Thinking");
+	const forecast = await press(end, enter);
+	expect(forecast).toContain("Exceptions · Model 0 · Thinking 1");
+	expect(forecast).toContain("off");
+	expect(forecast).toContain("› Confirm");
+	expect(read()).toEqual(active);
+	await press(enter);
+	expect(read().permanent).toEqual({
+		kind: "forceAllModel",
+		model: "demo/plain",
+	});
+});
+
+test.each([{}, sample.catalog])(
+	"one model keeps inherited rejection without a verified agent forecast: %j",
+	async (catalog) => {
+		const { press, defaults } = await setup(
+			"en",
+			undefined,
+			{ catalog, assignments: {} },
+			2,
+		);
+		defaults.model = "demo/plain";
+		const draft = await press(...singleKeys, enter, down, enter, end);
+		expect(draft).toContain("demo/plain · low");
+		expect(draft).toContain("Incompatible Thinking");
+		expect(await press(enter)).toEqual(draft);
+	},
+);
+
+test("one model still blocks an explicit unsupported level masked by session Thinking", async () => {
+	const { press, read } = await setup(
+		"en",
+		JSON.stringify(active),
+		{ assignments: { session: { roles: { architect: { thinking: "off" } } } } },
+		2,
+	);
+	await press(...singleKeys, enter, enter, down, enter, end, enter);
+	const draft = await press(up, enter, down, enter, end);
+	expect(draft).toContain("demo/plain · high");
+	expect(draft).toContain("Incompatible Thinking");
+	expect(await press(enter)).toEqual(draft);
+	expect(read()).toEqual(active);
+});
+
+test("one model refreshes explicit Thinking on Esc from a revised forecast", async () => {
+	const { press, defaults, read } = await setup(
+		"en",
+		JSON.stringify(active),
+		{},
+		2,
+	);
+	defaults.plainLevels = ["off", "low", "high"];
+	await press(...singleKeys, enter, down, enter, down, enter, end, enter);
+	expect(await press(end, enter)).toContain("› Confirm");
+	defaults.plainLevels = ["off", "low", "medium"];
+	const revised = await press(enter);
+	expect(revised).toContain("Settings changed. Review the draft.");
+	expect(revised).not.toContain("Enter Confirm");
+	const draft = await press(esc);
+	expect(draft).toMatch(/Thinking +high/);
+	expect(draft).toContain("architect · demo/plain · high");
+	expect(draft).toContain("Choose a supported level: off, low, medium");
+	expect(draft).not.toContain("Enter");
+	expect(await press(enter)).toEqual(draft);
+	const picker = await press(up, enter);
+	expect(picker).not.toContain("high");
+	expect(picker).toContain("medium");
+	expect(await press(end, enter)).toMatch(/Thinking +medium/);
+	expect(await press(end, enter)).toContain("› Confirm");
+	expect(read()).toEqual(active);
+});
 
 test.each(["ru", "en"] as const)(
 	"%s one model distinguishes missing child evidence, inherited off and explicit off",
