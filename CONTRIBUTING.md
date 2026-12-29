@@ -58,6 +58,10 @@ YAML dependency offline, redirects the release URL to local Git and starts
 Pi without extension flags. The launcher checks the installed public export
 and bin with no evidence first. Positive cases use synthetic child facts
 only through the installed wiring in the test adapter.
+The same suite runs the targeted update from both READMEs in one clone,
+checks the other clone’s release and child arguments, and reopens the
+[recovery fixture](tests/fixtures/shared-recovery.json) after an edit.
+It also tests cold offline worktrees and removal of the shared loader.
 
 Use Node.js 24, npm, Git, Bash and Python 3 (with POSIX PTY support). From
 the repository root with Gitleaks 8.30.1 on PATH, run:

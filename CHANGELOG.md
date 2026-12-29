@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Verify a targeted Pi update between local Git tags in one of two projects.
+  Both READMEs show how to retain the tag for verification, check saved
+  settings after an edit and remove the shared loader without deleting data.
+
 - Test a prebuilt Git package with one opt-in installer. A profile loader
   checks Pi trust, project paths and the main worktree's pinned release
   before opening `/agent-models` from a root or subdirectory. A trusted

@@ -83,6 +83,37 @@ Without standard markers outside Git, a trusted adapter must provide the same
 absolute project root and role directory before opening and launching; see
 the [example](tests/installation.test.ts). A pin alone is not a root marker.
 
+### Update just one test project
+
+In the fixture, both projects keep `v0.1.0` when `v0.2.0` appears. Check
+the current version in the `/agent-models` command description and confirm
+with `pi list` that the package is project-local, not also a user package.
+In the selected main worktree, change only `@v0.1.0` to `@v0.2.0` in
+`.pi/settings.json`. From that root, run the targeted update with Pi online
+against the local Git fixture. The command keeps the exact tag locally for
+verification. Pi 1.10.0 can otherwise fetch it only into `FETCH_HEAD`.
+
+```sh
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.fetch \
+GIT_CONFIG_VALUE_0=refs/tags/v0.2.0:refs/tags/v0.2.0 \
+pi update git:github.com/Maxpceo/pi-agent-models@v0.2.0
+```
+
+Restart Pi and the adapter. An offline update can exit zero and leave the
+old code installed. Check for one menu command with the new version, the
+previous selection, matching API and CLI versions and an actual test launch.
+After a confirmed edit, reopen and compare personal and shared assignments,
+presets and the persistent choice. Check the other project still runs its
+original version with unchanged settings before committing the pin.
+
+In a fresh trusted linked worktree without a local package, offline starts
+from the root and subdirectory used the verified main worktree package.
+Without it the fixture had no menu and launched no child.
+
+To remove the shared loader, close Pi and move just `extensions/agent-models`
+out of the Pi profile. This removes the menu for **all** projects in that
+profile. It leaves project packages, pins and saved settings in place.
+
 ## Find project agents
 
 Protocol 1 still accepts the original `project` and `catalog` together. To
