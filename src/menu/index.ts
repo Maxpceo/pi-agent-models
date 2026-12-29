@@ -885,10 +885,17 @@ export function bindMenu(operations: Operations) {
 					setting = move(
 						key,
 						setting,
-						languageIndex() + 1 + Number(retryRules()),
+						presets?.singleScope
+							? 2
+							: languageIndex() + 1 + Number(retryRules()),
 					);
 					if (key !== enter) return;
-					if (!setting && !editor) {
+					if (setting && presets?.singleScope) {
+						settings = undefined;
+						presets.openScope();
+						return;
+					}
+					if (!setting && !editor && !presets?.singleScope) {
 						settings = undefined;
 						if (presets) return leavePresets();
 						return;
@@ -2134,13 +2141,14 @@ export function bindMenu(operations: Operations) {
 					const settingsTitle = t.settings.slice(4);
 					const hint = selectHint;
 					if (settings === "menu") {
-						if (editor)
+						const scope = editor?.scope ?? presets?.singleScope;
+						if (scope)
 							return viewport(
 								[settingsTitle, bar],
 								[
 									option("Language / Язык", setting === 0),
 									option(t.whereTitle, setting === 1),
-									`  ${scopeName(editor.scope)}`,
+									`  ${scopeName(scope)}`,
 								],
 								setting,
 								hint,
@@ -3311,6 +3319,11 @@ export function bindMenu(operations: Operations) {
 							]),
 						);
 					const headerStart = head.length;
+					// An active single model already needs three pinned rows above the search.
+					const compactTabs =
+						!wide && v2 && hasLibrary() && (!disable || h >= 16);
+					if (compactTabs)
+						head.push(line([part(`${t.presets} · ${t.allModel}`, "ink")]));
 					if (disable) {
 						const scope =
 							disable.scope === "personal" ? t.permanent : t.listSession;
@@ -3592,12 +3605,19 @@ export function bindMenu(operations: Operations) {
 						const labels = d && fieldLabels(d, team, marks, true);
 						// Initial combining marks can join the indent or separator. Measure
 						// the assembled row once, with the minimum one-cell gap.
-						const gap =
+						let gap =
 							!wide && labels
 								? w +
 									1 -
 									measure("  " + labels.map((f) => f.value + f.mark).join(" "))
 								: 0;
+						// With six rows for the group and two roles, drop padding before splitting a pair.
+						const tight = compactTabs && bodyRoom <= 6 && gap <= 0;
+						if (tight && labels)
+							gap =
+								w +
+								1 -
+								measure(labels.map((f) => f.value + f.mark.trim()).join(" "));
 						if (own || !d) {
 							const names = wide
 								? wrap(fullTitle.slice(2), w - 2).map(
@@ -3628,8 +3648,6 @@ export function bindMenu(operations: Operations) {
 						}
 						if (labels) {
 							const [m, l] = labels;
-							const model = m.value + m.mark,
-								level = l.value + l.mark;
 							const value = (text: string, tone: Tone, mark: string) =>
 								valueParts(text, tone, mark, selected);
 							if (wide) {
@@ -3703,14 +3721,16 @@ export function bindMenu(operations: Operations) {
 								for (let i = 0; i < Math.max(from.length, to.length); i++)
 									emit(part(columns("", from[i] ?? "", to[i] ?? ""), "sub"));
 							} else {
-								if (gap > 0)
+								const modelMark = tight ? m.mark.trim() : m.mark;
+								const levelMark = tight ? l.mark.trim() : l.mark;
+								if (gap > 0) {
 									emit(
-										part("  "),
-										...value(model, "ink", m.mark),
+										part(tight ? "" : "  "),
+										...value(m.value + modelMark, "ink", modelMark),
 										part(" ".repeat(gap)),
-										...value(level, "violet", l.mark),
+										...value(l.value + levelMark, "violet", levelMark),
 									);
-								else {
+								} else {
 									for (const f of [m, l]) {
 										const parts = markedLines(f.value, w - 2, f.mark);
 										const remaining =
@@ -4165,11 +4185,11 @@ export function bindMenu(operations: Operations) {
 					key === "\t" &&
 					!dialog &&
 					profile &&
-					(!presets || presets.listing)
+					(!presets || presets.listing || presets.singleScope)
 				) {
 					resetView();
 					settings = "menu";
-					setting = presets ? 1 : 0;
+					setting = presets?.listing ? 1 : 0;
 					languageNotice = "";
 				} else if (presets) task = presets.input(key, visible);
 				else if (editor) task = change(editor, key, visible);

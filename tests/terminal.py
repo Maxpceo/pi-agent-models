@@ -1409,6 +1409,23 @@ def verify_presets():
                     print("Preset frame:", json.dumps(dict(mode=mode, language=language,
                           width=cols, height=rows, step=step, lines=lines), ensure_ascii=False))
 
+            single = "Одна модель для всех" if ru else "One model for all"
+            agents = "Агенты 1" if ru else "Agents 1"
+            tabs = f"{agents} · {single}" if w == 38 else f"{agents}    [ {presets} ]    {single}"
+            if w == 38:
+                narrow = json.loads(json.dumps(data))
+                narrow["catalog"]["code-reviewer"] = "strong"
+                narrow["assignments"]["project"]["roles"]["code-reviewer"] = {
+                    "model": "demo/long-model-for-testing", "thinking": "high"}
+                view = home / "view.json"
+                view.write_text(json.dumps({"request": dict(narrow, protocolVersion=2), "edit": True}))
+                command("agent-models")
+                key(None, f"{presets} · {single}", "›   architect", "code-reviewer",
+                    "demo/long-model-for-testing◆ high◆", "Thinking", "Esc")
+                capture("compact-sections")
+                close()
+                view.write_text(json.dumps({"request": data, "edit": True}))
+
             def library():
                 command("agent-models")
                 key(None, "›   architect", "demo/alpha", "high")
@@ -1549,7 +1566,10 @@ def verify_presets():
                 cells = [line.split("│")[2].rstrip() for line in frame(terminal)[0] if line.count("│") == 4]
                 assert [cell for cell in cells if cell.startswith("›")] == ["› " + label], cells
 
-            key(None, "› " + create)
+            key(None, "› " + create, tabs)
+            intro = ("«Включить» — для всех ваших сессий проекта. Временный выбор не меняет постоянный." if ru
+                     else "Activate applies to all your sessions in this project. A temporary choice keeps your permanent selection intact.")
+            assert intro + " › " + create in " ".join(text().split())
             key(down, "› " + pause)
             listing = " ".join(text().split())
             assert listing.index(create) < listing.index(pause) < listing.index("╭─ Atlas"), listing
@@ -1572,6 +1592,7 @@ def verify_presets():
             card_key(down, more)
             capture("more-command")
             card_key(enter, "  " + rename)
+            key(None, tabs, "Atlas", copy, "Удалить" if ru else "Delete")
             capture("expanded-commands")
             card_key(esc, more)
             card_key(up, edit)
@@ -1605,14 +1626,96 @@ def verify_presets():
             key(enter, saved)
             assert json.loads(path.read_text()) == final
             key(esc, "Atlas")
-            single = "Одна модель для всех" if ru else "One model for all"
             key(b"\t", "› Агенты" if ru else "› Agents")
             key(down, "› " + presets)
             key(down, "› " + single)
-            key(enter, "Thinking")
+            settings = "Tab Настройки" if ru else "Tab Settings"
+            where = "Куда сохранять" if ru else "Where to save"
+            draft = "Черновик" if ru else "Draft"
+            model = "› Модель" if ru else "› Model"
+            hint = ("После сохранения одна модель будет действовать для новых запусков дочерних агентов." if ru
+                    else "After saving, one model will apply to new child agent launches.")
+            restore = ("После отключения снова будут действовать обычные настройки агентов и групп." if ru
+                       else "Turning this off will restore regular agent and group settings.")
+            pi_default = "По умолчанию в Pi" if ru else "Pi default"
+            inherited = "Thinking low " + pi_default
+            def check_single_card():
+                body = " ".join(text().split())
+                assert personal_context in body and inherited + " " + hint in body, body
+                if w != 38:
+                    assert f"{hint} {restore} {save[2:]}" in body, body
+                key(down, "› Thinking", "low")
+                key(down, save)
+                assert f"{inherited} {hint} {restore} {save}" in " ".join(text().split()), text()
+                key(up, "› Thinking")
+                key(up, model)
+                assert " ".join(text().split()) == body
+            session = "Только эта сессия" if ru else "This session only"
+            personal_context = mine + " " + (
+                "Только для вас в этом проекте. Действуют во всех ваших сессиях. Файлы проекта не изменятся." if ru
+                else "Only for you in this project. Applies across your sessions. No project files change.")
+            session_context = session + " " + (
+                "Только для новых запусков в текущей сессии. В новой сессии эти настройки не действуют." if ru
+                else "Only for new launches in this session. These settings do not carry over to a new session.")
+            key(enter, settings, model, mine, "Thinking")
+            assert draft not in text()
+            check_single_card()
+            capture("single-clean")
+            key(b"\t", "› Language / Язык", where, mine)
+            key(enter, "Auto —", "Русский", "English")
+            key(esc, "› Language / Язык")
+            key(esc, model, settings)
+            key(b"\t", "› Language / Язык")
+            key(down, "› " + where)
+            key(enter, "✓ " + mine)
+            key(down, "› " + session)
+            key(enter, session, settings)
+            assert session_context in " ".join(text().split())
+            key(down, model)
+            key(enter, "› demo/alpha", session)
+            key(b"extended", "› demo/extended", session)
+            assert session_context in " ".join(text().split())
+            key(enter, model, "demo/extended", draft)
+            assert f"Thinking minimal {pi_default}" in " ".join(text().split()), text()
+            key(down, "› Thinking")
+            key(enter, "max", session)
+            assert session_context in " ".join(text().split())
+            key(end, "› max")
+            key(enter, "› Thinking", "max", draft)
+            assert pi_default not in text()
+            key(up, model)
+            key(enter, "› ✓ demo/extended")
+            key(first, "› demo/alpha")
+            key(enter, model, "architect · demo/alpha · max")
+            key(end, save, "Несовместимый Thinking" if ru else "Incompatible Thinking")
+            assert "Enter" not in text()
+            capture("single-incompatible")
+            key(b"\t", "› Language / Язык", session)
+            key(down, "› " + where)
+            key(enter, "✓ " + session)
+            key(up, "› " + mine)
+            key(enter, "› Остаться" if ru else "› Stay")
+            key(down, "› Отменить правки" if ru else "› Discard changes")
+            key(enter, settings, mine)
+            assert draft not in text() and "max" not in text()
+            key(down, model)
             key(enter, "demo/alpha")
-            key(enter, "demo/alpha", "Thinking")
-            key(end, "› После сохранения" if ru else "› After saving")
+            assert personal_context in " ".join(text().split())
+            key(enter, model, "demo/alpha", "Thinking", draft, "Tab")
+            check_single_card()
+            capture("single-draft")
+            key(b"\t", "› Language / Язык", where, mine)
+            capture("single-settings")
+            key(down, "› " + where)
+            key(enter, "✓ " + mine)
+            key(down, "› Только эта сессия" if ru else "› This session only")
+            scope_hints = ("✓ Мои настройки Для вас в этом проекте, между сессиями. › Только эта сессия Только для новых запусков в этой сессии." if ru
+                           else "✓ My settings For you in this project, across sessions. › This session only Only for new launches in this session.")
+            assert scope_hints in " ".join(text().split())
+            key(enter, "› Остаться" if ru else "› Stay", "Отменить правки" if ru else "Discard changes")
+            capture("single-switch-warning")
+            key(esc, model, "demo/alpha", draft, mine)
+            key(end, save)
             key(enter, confirm, "demo/alpha", "Atlas")
             capture("replace-with-single")
             assert json.loads(path.read_text()) == final

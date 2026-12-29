@@ -108,6 +108,50 @@ No global package, provider key or private tools are needed.
 - Run only one coverage-producing check per working copy.
   Use separate checkouts for concurrent coverage runs.
 
+## Release rehearsal
+
+From a clean full clone of a **trusted** revision, after `npm ci` and the
+full suite, run `npm run rehearse:release`. Keep the public npm cache from
+`npm ci`: the test copies only the locked YAML tarball into its temporary
+cache after checking integrity. The separate `main` job runs only after
+`check` succeeds. It checks out that SHA again without persisted credentials,
+scans it, installs locked dependencies and builds anew. No PR artifacts,
+publication permissions, real tags or GitHub Releases are used.
+
+- The script unpacks regular text files from Git, checks the package and
+  license metadata, scans the unpacked contents with Gitleaks and compares
+  the Git build with clean compiler output. Review the file inventory,
+  provenance, notices and any attachments manually too. Missing or failed
+  checks block release. Never paste scanner findings or raw session logs.
+- With `## Unreleased` and no tracked `dist`, only the disposable Git fixture
+  gets the build. **This does not make the source commit installable.** A
+  candidate needs the complete matching `dist` in the checked commit itself
+  and a first changelog heading `## X.Y.Z` matching the manifest and lock.
+  A build on a runner or attached to a release does not count.
+  If the candidate's version tag already exists locally, it must resolve to
+  that commit. The report then identifies the existing tag instead of a draft.
+- Each README gets a fresh profile and project. The terminal test checks
+  the next launch forecast before confirming the edit and reset. Both
+  launch paths and Pi state are checked before and after each change. The
+  update uses a synthetic `0.0.0` starting fixture and substitutes the
+  manifest version for the README's example target. It reopens assignments
+  and presets after a save and checks the neighboring clone.
+- Review the unpublished PR list against merged changes since the previous
+  stable tag (initial history for the first release). It uses the repository's
+  squash subject suffix `(#number)`. Check the changelog for user impact,
+  incompatibilities, limitations and update instructions.
+
+Before any publication, separately verify a real fork's isolated CI, the
+private reporting form as an external user, and server-side release protection.
+The local Git role fixture does not establish GitHub permissions. Only the
+release process may create version tags; nobody may move or delete them.
+Test installation and the main journey on every proposed Pi/Node/OS combination,
+including minimum and current versions. Obtain explicit owner approval for
+the exact checked commit and version. After publication, match the immutable
+`vX.Y.Z` tag, package, changelog and GitHub Release to that commit. Repeat both
+READMEs and the update on the distributed version before recommending a pin
+and runnable example to either integration.
+
 ## Architecture
 
 `startup` wires the three independent entry points (menu, ESM API and JSON

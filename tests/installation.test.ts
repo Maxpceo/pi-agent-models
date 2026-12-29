@@ -33,10 +33,16 @@ import { install } from "../src/startup/setup.js";
 import { fixtureFacts, fixtureModels } from "./facts.js";
 import recovery from "./fixtures/shared-recovery.json" with { type: "json" };
 
-const source = `git:github.com/Maxpceo/pi-agent-models@v${pkg.version}`;
+const versionA = "0.1.0",
+	versionB = "0.2.0";
+const otherVersion = (version: string) =>
+	version === versionB ? versionA : versionB;
+const pin = (version: string) =>
+	`git:github.com/Maxpceo/pi-agent-models@v${version}`;
+const source = pin(versionA);
 const save = (file: string, obj: unknown) =>
 	writeFileSync(file, JSON.stringify(obj));
-function fixture() {
+function fixture(candidate?: { tree: string; update: boolean }) {
 	const home = realpathSync(mkdtempSync(join(tmpdir(), "install-"))),
 		agent = join(home, "profile"),
 		root = join(home, "project"),
@@ -73,7 +79,12 @@ function fixture() {
 	const trust = new ProjectTrustStore(agent);
 	const git = (cwd: string, ...args: string[]) =>
 		execFileSync("git", args, { cwd, env, encoding: "utf8" }).trim();
-	function commit(cwd: string, files: Map<string, Buffer>, parent?: string) {
+	function commit(
+		cwd: string,
+		files: Map<string, Buffer>,
+		parent?: string,
+		executable = new Set<string>(),
+	) {
 		// Build synthetic, local Git objects without staging the developer checkout.
 		const data: Buffer[] = [
 			Buffer.from(
@@ -83,7 +94,9 @@ function fixture() {
 		if (parent) data.push(Buffer.from(`from ${parent}\n`));
 		for (const [name, bytes] of files)
 			data.push(
-				Buffer.from(`M 100644 inline ${name}\ndata ${bytes.length}\n`),
+				Buffer.from(
+					`M ${executable.has(name) ? "100755" : "100644"} inline ${name}\ndata ${bytes.length}\n`,
+				),
 				bytes,
 				Buffer.from("\n"),
 			);
@@ -94,7 +107,76 @@ function fixture() {
 		});
 		git(cwd, "reset", "--hard", "sample");
 	}
-	function prepare(gitProject = true) {
+	// Seed only the public, integrity-checked tarball in a fresh cache. The Git
+	// candidate keeps the real manifest and lock, including the registry URL.
+	function cacheYaml() {
+		const lock = JSON.parse(readFileSync("package-lock.json", "utf8")).packages[
+			"node_modules/yaml"
+		];
+		const archive = execFileSync(
+			"npm",
+			[
+				"pack",
+				`https://registry.npmjs.org/yaml/-/yaml-${pkg.dependencies.yaml}.tgz`,
+				"--ignore-scripts",
+				"--silent",
+				"--offline",
+			],
+			{
+				cwd: home,
+				env: { ...env, npm_config_cache: process.env.npm_config_cache },
+				encoding: "utf8",
+			},
+		).trim();
+		const bytes = readFileSync(join(home, archive));
+		expect(
+			`sha512-${createHash("sha512").update(bytes).digest("base64")}`,
+		).toBe(lock.integrity);
+		execFileSync("npm", ["cache", "add", `./${archive}`], { cwd: home, env });
+	}
+	function installCandidateTree(tree: string, prior = false) {
+		const revision = process.env.RELEASE_COMMIT;
+		if (!prior && revision) {
+			git(release, "fetch", "-q", "--no-tags", resolve("."), revision);
+			git(release, "checkout", "--detach", "-q", revision);
+		} else {
+			const files = new Map<string, Buffer>();
+			const executable = new Set<string>();
+			for (const item of readdirSync(tree, {
+				recursive: true,
+				withFileTypes: true,
+			})) {
+				if (item.isDirectory()) continue;
+				const path = join(item.parentPath, item.name);
+				const name = path.slice(tree.length + 1);
+				if (!item.isFile() || !/^[a-zA-Z0-9._/-]+$/u.test(name))
+					throw Error("Invalid candidate path");
+				files.set(name, readFileSync(path));
+				if (statSync(path).mode & 0o111) executable.add(name);
+			}
+			if (prior) {
+				const lock = JSON.parse(
+					readFileSync(join(tree, "package-lock.json"), "utf8"),
+				);
+				lock.version = lock.packages[""].version = "0.0.0";
+				files.set(
+					"package.json",
+					Buffer.from(JSON.stringify({ ...pkg, version: lock.version })),
+				);
+				files.set("package-lock.json", Buffer.from(JSON.stringify(lock)));
+			}
+			commit(
+				release,
+				files,
+				candidate?.update && !prior
+					? git(release, "rev-parse", "HEAD")
+					: undefined,
+				executable,
+			);
+		}
+		git(release, "tag", `v${prior ? "0.0.0" : pkg.version}`);
+	}
+	function prepare(gitProject = true, version = versionA) {
 		git(
 			home,
 			"config",
@@ -105,6 +187,13 @@ function fixture() {
 		);
 		mkdirSync(release);
 		git(release, "init", "-q", "-b", "sample");
+		if (candidate) {
+			cacheYaml();
+			installCandidateTree(candidate.tree, candidate.update);
+		} else instrument(gitProject, version);
+		profile(gitProject);
+	}
+	function instrument(gitProject: boolean, version: string) {
 		const archive = execFileSync(
 			"npm",
 			["pack", "--silent", "--ignore-scripts", resolve("node_modules/yaml")],
@@ -118,6 +207,7 @@ function fixture() {
 				Buffer.from(
 					JSON.stringify({
 						...pkg,
+						version,
 						devDependencies: {},
 						dependencies: { yaml: "file:yaml.tgz" },
 					}),
@@ -160,7 +250,9 @@ function fixture() {
 			);
 		}
 		commit(release, files);
-		git(release, "tag", `v${pkg.version}`);
+		git(release, "tag", `v${version}`);
+	}
+	function profile(gitProject: boolean) {
 		if (gitProject) git(root, "init", "-q", "-b", "sample");
 		trust.set(root, true);
 		save(join(agent, "settings.json"), {
@@ -184,11 +276,12 @@ function fixture() {
 		});
 	}
 	function publishNext(originHead: "original" | "published" = "original") {
+		if (candidate) return installCandidateTree(candidate.tree);
 		const original = git(release, "rev-parse", "HEAD");
 		const manifest = JSON.parse(
 			readFileSync(join(release, "package.json"), "utf8"),
 		);
-		manifest.version = "0.2.0";
+		manifest.version = otherVersion(manifest.version);
 		commit(
 			release,
 			new Map([["package.json", Buffer.from(JSON.stringify(manifest))]]),
@@ -231,6 +324,7 @@ function fixture() {
 		expect(result.status, result.stderr).toBe(0);
 	}
 	return {
+		candidate,
 		agent,
 		root,
 		env,
@@ -255,6 +349,33 @@ function fixture() {
 		},
 	};
 }
+
+test("install-terminal reaps Pi on SIGTERM", () => {
+	const t = fixture();
+	try {
+		writeFileSync(
+			join(t.home, "pi"),
+			'#!/bin/sh\necho $$ > pid\nkill -TERM "$PPID"\nexec sleep 30\n',
+			{ mode: 0o700 },
+		);
+		const result = spawnSync(
+			"python3",
+			["-I", "-S", resolve("tests/install-terminal.py")],
+			{
+				cwd: t.home,
+				env: { ...t.env, PATH: `${t.home}:${t.env.PATH}` },
+				timeout: 10000,
+			},
+		);
+		const pid = Number(readFileSync(join(t.home, "pid"), "utf8"));
+		expect(pid).toBeGreaterThan(1);
+		// A failed assertion also stops the leaked process group.
+		expect(() => process.kill(-pid, "SIGKILL")).toThrow(/ESRCH/);
+		expect(result.status).toBe(1);
+	} finally {
+		t.close();
+	}
+});
 
 test("installer names both writes and has no side effects without explicit consent", () => {
 	for (const doc of ["README.md", "README.ru.md"])
@@ -338,7 +459,7 @@ test("installer never replaces packages changed while Pi installs dependencies",
 		mkdirSync(dirname(file));
 		save(file, { packages: [] });
 		const changed = JSON.stringify({
-			packages: ["./other", source.replace("@v0.1.0", "@v0.2.0")],
+			packages: ["./other", pin(versionB)],
 		});
 		const hook = join(t.home, "change.mjs");
 		writeFileSync(
@@ -540,7 +661,7 @@ test("one pinned Git release: real Pi, main and linked roots and subdirectories"
 		const target = await locate(context(t.root));
 		checkTypes(t, target.types);
 		expect(target.head.trim()).toBe(
-			t.git(t.release, "rev-parse", `v${pkg.version}`),
+			t.git(t.release, "rev-parse", `v${versionA}`),
 		);
 		t.commit(
 			t.root,
@@ -571,7 +692,7 @@ test("one pinned Git release: real Pi, main and linked roots and subdirectories"
 				const commands = t.commands(cwd);
 				expect(commands).toHaveLength(dir === other ? 0 : 1);
 				if (dir !== other) {
-					expect(commands[0].description).toContain(pkg.version);
+					expect(commands[0].description).toContain(versionA);
 					expect(await locate(context(cwd))).toEqual(target);
 				}
 				if (dir !== other)
@@ -620,7 +741,7 @@ test("one pinned Git release: real Pi, main and linked roots and subdirectories"
 		);
 		await checkLaunches(t, sub, undefined, "demo/alpha", "high", null);
 		const marker = join(t.home, "menu-loaded");
-		expect(readFileSync(marker, "utf8")).toContain(pkg.version);
+		expect(readFileSync(marker, "utf8")).toContain(versionA);
 		rmSync(marker);
 		const menu = join(target.path, "dist/startup/menu.js");
 		const original = readFileSync(menu);
@@ -642,12 +763,12 @@ test("one pinned Git release: real Pi, main and linked roots and subdirectories"
 			"project",
 		);
 		if (!local) throw Error("Missing worktree installation");
-		t.git(local, "checkout", "--detach", "-q", "v0.2.0");
+		t.git(local, "checkout", "--detach", "-q", `v${versionB}`);
 		expect(t.git(local, "rev-parse", "HEAD")).toBe(
-			t.git(t.release, "rev-parse", "v0.2.0"),
+			t.git(t.release, "rev-parse", `v${versionB}`),
 		);
 		save(join(linked, ".pi/settings.json"), {
-			packages: ["git:github.com/Maxpceo/pi-agent-models@v0.2.0"],
+			packages: [pin(versionB)],
 		});
 		await refused(t, sub);
 		await refused(t, linked);
@@ -658,12 +779,12 @@ test("one pinned Git release: real Pi, main and linked roots and subdirectories"
 		);
 		expect(existsSync(marker)).toBe(false);
 		// Positive control for the same B module under a matching declaration.
-		t.git(target.path, "checkout", "--detach", "-q", "v0.2.0");
+		t.git(target.path, "checkout", "--detach", "-q", `v${versionB}`);
 		save(join(t.root, ".pi/settings.json"), {
-			packages: ["git:github.com/Maxpceo/pi-agent-models@v0.2.0"],
+			packages: [pin(versionB)],
 		});
 		expect(t.commands(sub)).toHaveLength(1);
-		expect(readFileSync(marker, "utf8")).toBe("0.2.0\n");
+		expect(readFileSync(marker, "utf8")).toBe(`${versionB}\n`);
 	} finally {
 		t.close();
 	}
@@ -729,6 +850,17 @@ async function adapter(
 		assignments: {},
 	} as const;
 	const input: DiscoveryInput = catalog ? { ...base, ...catalog } : base;
+	function checkState(stdout: string, answer: Launch<2>) {
+		const state = stdout
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line))
+			.find((item) => item.command === "get_state" && item.success)?.data;
+		expect(`${state?.model.provider}/${state?.model.id}`).toBe(
+			answer.model.value,
+		);
+		expect(state?.thinkingLevel).toBe(answer.thinking.value);
+	}
 	if (mode === "bash") {
 		const run = (cli: string) =>
 			spawnSync("/bin/bash", [resolve("tests/launch.sh"), ...service], {
@@ -747,6 +879,7 @@ async function adapter(
 		expect(result.status, result.stderr).toBe(
 			answer.kind === "allowed" ? 0 : 1,
 		);
+		if (answer.kind === "allowed") checkState(result.stdout, answer);
 		return { standalone, answer };
 	}
 	const {
@@ -810,11 +943,18 @@ async function adapter(
 		const flags = Object.entries(answer.actions).flatMap(([name, a]) =>
 			a.action === "send" ? [`--${name}`, a.value] : [],
 		);
-		execFileSync(process.execPath, [env.PI_BIN, ...service, ...flags], {
-			cwd,
-			env,
-			input: '{"type":"get_state"}\n',
-		});
+		const stdout = execFileSync(
+			process.execPath,
+			[env.PI_BIN, ...service, ...flags],
+			{
+				encoding: "utf8",
+				timeout: 15000,
+				cwd,
+				env,
+				input: '{"type":"get_state"}\n',
+			},
+		);
+		checkState(stdout, answer);
 	}
 	return { standalone, answer };
 }
@@ -832,7 +972,7 @@ async function checkLaunches(
 	model: string,
 	thinking: string,
 	flags: string[] | null,
-	version = pkg.version,
+	version = t.candidate ? pkg.version : versionA,
 	sources: {
 		model: Partial<Launch<2>["model"]>;
 		thinking: Partial<Launch<2>["thinking"]>;
@@ -872,6 +1012,194 @@ async function checkLaunches(
 					[...service, ...flags],
 				]
 			: [],
+	);
+}
+
+const tree = process.env.RELEASE_TREE;
+if (tree) {
+	test(
+		"Git candidate: update one project and reopen settings",
+		() =>
+			independentUpdate(fixture({ tree, update: true }), "0.0.0", pkg.version),
+		180000,
+	);
+	test.each(["README.md", "README.ru.md"])(
+		"Git candidate: %s installation, personal model and reset",
+		async (doc) => {
+			const t = fixture({ tree, update: false });
+			try {
+				t.prepare();
+				const instructions = readFileSync(join(t.release, doc), "utf8");
+				expect(instructions).toContain(
+					'```sh\nnode "$RELEASE/dist/startup/install.js"\n```',
+				);
+				const ru = doc === "README.ru.md",
+					project = ru ? "Проект" : "Project",
+					mine = ru ? "Мои настройки" : "My settings";
+				mkdirSync(join(t.agent, "agent-models"));
+				save(join(t.agent, "agent-models/settings.json"), {
+					version: 1,
+					language: ru ? "ru" : "en",
+				});
+				expect(t.install("no\n").status).toBe(1);
+				expect(existsSync(join(t.agent, "extensions/agent-models"))).toBe(
+					false,
+				);
+				expect(existsSync(join(t.root, ".pi"))).toBe(false);
+				const result = t.install("yes\n");
+				expect(result.status, result.stderr).toBe(0);
+				const target = await locate(context(t.root));
+				expect(target.head.trim()).toBe(
+					process.env.RELEASE_COMMIT || t.git(t.release, "rev-parse", "HEAD"),
+				);
+				checkTypes(t, target.types);
+				for (const name of [
+					"package.json",
+					"LICENSE",
+					"README.md",
+					"README.ru.md",
+					"CHANGELOG.md",
+				])
+					expect(readFileSync(join(target.path, name))).toEqual(
+						readFileSync(join(tree, name)),
+					);
+				expect(
+					readFileSync(join(target.path, "node_modules/yaml/LICENSE")),
+				).toEqual(readFileSync("node_modules/yaml/LICENSE"));
+				expect(existsSync(join(target.path, "node_modules/typescript"))).toBe(
+					false,
+				);
+				t.commit(
+					t.root,
+					new Map([
+						[
+							".pi/settings.json",
+							readFileSync(join(t.root, ".pi/settings.json")),
+						],
+						[
+							".pi/agents/helper.md",
+							Buffer.from(instructions.match(/```yaml\n([^`]+)```/)?.[1] ?? ""),
+						],
+					]),
+				);
+				const linked = join(t.home, "linked");
+				t.git(t.root, "worktree", "add", "-q", "--detach", linked);
+				t.trust.set(linked, true);
+				save(join(t.root, ".pi/agent-models.json"), {
+					version: 1,
+					groups: { strong: { model: "demo/alpha" } },
+					roles: { architect: { thinking: "high" } },
+				});
+				const status = () =>
+					t.git(t.root, "status", "--porcelain", "--untracked-files=all");
+				const before = status();
+				const sub = join(linked, "sub");
+				const dirs = [t.root, join(t.root, "sub"), linked, sub];
+				const initial = (cwd: string) =>
+					checkLaunches(t, cwd, undefined, "demo/alpha", "high", [
+						"--model",
+						"demo/alpha",
+						"--thinking",
+						"high",
+					]);
+				for (const root of [t.root, linked]) mkdirSync(join(root, "sub"));
+				for (const dir of dirs) {
+					checkMenuRelease(t, dir, pkg.version, true);
+					expect(await locate(context(dir))).toEqual(target);
+					t.menu(
+						dir,
+						"architect demo/alpha high",
+						`${project} · strong ${project}`,
+					);
+					await initial(dir);
+				}
+				function edit(action: "set" | "reset") {
+					const cwd = action === "set" ? t.root : sub;
+					save(join(t.home, "view.json"), {
+						edit: true,
+						request: {
+							discovery: true,
+							protocolVersion: 2,
+							user: "demo",
+							session: "sample",
+							assignments: {},
+						},
+					});
+					const run = spawnSync(
+						"python3",
+						[
+							"-I",
+							"-S",
+							resolve("tests/install-terminal.py"),
+							"architect",
+							action === "set" ? "demo/alpha" : "demo/beta",
+						],
+						{
+							cwd,
+							encoding: "utf8",
+							timeout: 60000,
+							env: {
+								...childEnv(t, cwd),
+								LAB_EDITOR: join(target.path, "tests/extension.mjs"),
+								LAB_LANGUAGE: ru ? "ru" : "en",
+								LAB_ACTION: action,
+							},
+						},
+					);
+					expect(run.status, run.stderr).toBe(0);
+					expect(
+						JSON.parse(readFileSync(join(t.home, "menu-build"), "utf8")),
+					).toEqual({
+						version: pkg.version,
+						path: join(target.path, "dist/startup/wire.js"),
+					});
+				}
+				edit("set");
+				t.menu(sub, "architect demo/beta ◆ high", `${mine} ${project}`);
+				await checkLaunches(
+					t,
+					sub,
+					undefined,
+					"demo/beta",
+					"high",
+					["--model", "demo/beta", "--thinking", "high"],
+					pkg.version,
+					{
+						model: { source: "role", scope: "personal" },
+						thinking: { source: "role", scope: "project" },
+					},
+				);
+				edit("reset");
+				t.menu(
+					t.root,
+					"architect demo/alpha high",
+					`${project} · strong ${project}`,
+				);
+				await initial(sub);
+				expect(status()).toBe(before);
+				const declaration = join(linked, ".pi/settings.json");
+				const original = readFileSync(declaration);
+				save(declaration, { packages: [pin(otherVersion(pkg.version))] });
+				for (const dir of [linked, sub]) {
+					t.menu(
+						dir,
+						"Version mismatch. Check the project pin and installation.",
+						"Версии не совпадают. Проверьте закреплённый выпуск и установку.",
+					);
+					await refused(t, dir);
+				}
+				writeFileSync(declaration, original);
+				expect(await locate(context(sub))).toEqual(target);
+				t.trust.set(t.root, false);
+				for (const dir of dirs) {
+					expect(t.commands(dir, true)).toEqual([]);
+					await refused(t, dir);
+				}
+			} finally {
+				t.close();
+			}
+		},
+		150000,
 	);
 }
 
@@ -918,7 +1246,9 @@ function checkMenuRelease(
 	expect(t.commands(cwd, offline)).toMatchObject([
 		{ description: `pi-agent-models v${version}` },
 	]);
-	expect(readFileSync(marker, "utf8")).toBe(`${version}\n`);
+	// Only the instrumented build writes the evaluation marker. A candidate
+	// must stay byte-for-byte identical; its loader registers after import.
+	if (!t.candidate) expect(readFileSync(marker, "utf8")).toBe(`${version}\n`);
 }
 
 test("first offline start in a fresh worktree verifies the main package or refuses without a child", async () => {
@@ -942,7 +1272,7 @@ test("first offline start in a fresh worktree verifies the main package or refus
 			} else expect(await local(fresh)).toBeFalsy();
 			mkdirSync(join(dir, "sub"));
 			for (const cwd of [dir, join(dir, "sub")]) {
-				checkMenuRelease(t, cwd, pkg.version, true);
+				checkMenuRelease(t, cwd, versionA, true);
 				expect(await locate(context(cwd))).toEqual(main);
 				t.menu(
 					cwd,
@@ -959,7 +1289,7 @@ test("first offline start in a fresh worktree verifies the main package or refus
 			"demo/alpha",
 			"high",
 			["--model", "demo/alpha", "--thinking", "high"],
-			pkg.version,
+			versionA,
 			{
 				model: { scope: "project", source: "group" },
 				thinking: { scope: "project", source: "group" },
@@ -1030,7 +1360,7 @@ async function checkSelected(t: Lab, version: string) {
 	);
 }
 
-async function updateSelected(t: Lab) {
+async function updateSelected(t: Lab, from: string, to: string) {
 	const first = await locate(context(t.root));
 	const listed = execFileSync("pi", ["list"], {
 		cwd: t.root,
@@ -1040,13 +1370,19 @@ async function updateSelected(t: Lab) {
 	});
 	expect(listed).toContain("Project packages:");
 	expect(listed).not.toContain("User packages:");
-	expect(listed).toContain(source);
+	const current = pin(from);
+	expect(listed).toContain(current);
 	expect(listed).toContain(first.path);
-	const pin = join(t.root, ".pi/settings.json");
-	const next = source.replace(`@v${pkg.version}`, "@v0.2.0");
-	const fetch = "refs/tags/v0.2.0:refs/tags/v0.2.0";
+	const pinFile = join(t.root, ".pi/settings.json");
+	const next = pin(to);
+	const fetch = `refs/tags/v${to}:refs/tags/v${to}`;
 	for (const doc of ["README.md", "README.ru.md"])
-		expect(readFileSync(doc, "utf8")).toContain(
+		expect(
+			readFileSync(join(t.candidate?.tree ?? ".", doc), "utf8").replaceAll(
+				"v0.2.0",
+				`v${to}`,
+			),
+		).toContain(
 			[
 				"```sh",
 				"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.fetch \\",
@@ -1055,8 +1391,8 @@ async function updateSelected(t: Lab) {
 				"```",
 			].join("\n"),
 		);
-	const updated = readFileSync(pin, "utf8").replace(source, next);
-	writeFileSync(pin, updated);
+	const updated = readFileSync(pinFile, "utf8").replace(current, next);
+	writeFileSync(pinFile, updated);
 	const update = (offline: boolean) => {
 		// With an explicit fetch ref Pi can leave the tag only in FETCH_HEAD.
 		// Keep the exact tag locally too, without relaxing loader verification.
@@ -1082,12 +1418,17 @@ async function updateSelected(t: Lab) {
 		"Version mismatch. Check the project pin and installation.",
 	);
 	update(false);
-	expect(readFileSync(pin, "utf8")).toBe(updated);
-	await checkSelected(t, "0.2.0");
+	expect(readFileSync(pinFile, "utf8")).toBe(updated);
+	await checkSelected(t, to);
 }
 
-test("Pi updates only the selected project's pinned release", async () => {
-	const t = fixture();
+test(
+	"Pi updates only the selected project's pinned release",
+	() => independentUpdate(fixture(), versionA, versionB),
+	180000,
+);
+
+async function independentUpdate(t: Lab, from: string, to: string) {
 	try {
 		installRecoveryProject(t);
 		mkdirSync(join(t.root, "sub"));
@@ -1125,8 +1466,8 @@ test("Pi updates only the selected project's pinned release", async () => {
 			expect(snapshot()).toEqual(original);
 			expect(status(neighbor)).toBe("");
 			expect(await locate(context(neighbor))).toEqual(second);
-			checkMenuRelease(t, neighbor, pkg.version);
-			checkMenuRelease(t, join(neighbor, "sub"), pkg.version, true);
+			checkMenuRelease(t, neighbor, from);
+			checkMenuRelease(t, join(neighbor, "sub"), from, true);
 			t.menu(
 				neighbor,
 				"architect Unknown off",
@@ -1139,7 +1480,7 @@ test("Pi updates only the selected project's pinned release", async () => {
 				"demo/alpha",
 				"off",
 				["--thinking", "off"],
-				pkg.version,
+				from,
 				{
 					model: { source: "role-pi", scope: "personal" },
 					thinking: { source: "role", scope: "personal" },
@@ -1147,17 +1488,19 @@ test("Pi updates only the selected project's pinned release", async () => {
 			);
 		};
 		t.publishNext("published");
-		const published = t.git(t.release, "rev-parse", "v0.2.0");
+		const published = t.git(t.release, "rev-parse", `v${to}`);
+		if (t.candidate && process.env.RELEASE_COMMIT)
+			expect(published).toBe(process.env.RELEASE_COMMIT);
 		expect(published).not.toBe(first.head.trim());
 		for (const project of [first, second])
 			expect(t.git(project.path, "ls-remote", "origin", "HEAD")).toBe(
 				`${published}\tHEAD`,
 			);
-		await checkSelected(t, pkg.version);
+		await checkSelected(t, from);
 		await checkNeighbor();
 		expect(status(t.root)).toBe("");
 		await checkRunningPi(t, async () => {
-			await updateSelected(t);
+			await updateSelected(t, from, to);
 			expect(readFileSync(file, "utf8")).toBe(saved);
 			await editor(t, "edit");
 		});
@@ -1171,7 +1514,7 @@ test("Pi updates only the selected project's pinned release", async () => {
 			JSON.parse(readFileSync(join(t.root, ".pi/agent-models.json"), "utf8")),
 		).toEqual(recovery.project);
 		expect(status(t.root)).toBe("M .pi/settings.json");
-		await checkSelected(t, "0.2.0");
+		await checkSelected(t, to);
 		await checkNeighbor();
 		const other = join(t.home, "other");
 		mkdirSync(other);
@@ -1187,7 +1530,7 @@ test("Pi updates only the selected project's pinned release", async () => {
 		new ProjectTrustStore(profile).set(t.root, true);
 		t.env.PI_CODING_AGENT_DIR = profile;
 		vi.stubEnv("PI_CODING_AGENT_DIR", profile);
-		t.git(t.release, "checkout", "-q", "--detach", "v0.2.0");
+		t.git(t.release, "checkout", "-q", "--detach", `v${to}`);
 		expect(t.install("yes\n").status).toBe(0);
 		t.menu(join(t.root, "sub"), "architect demo/alpha high");
 		mkdirSync(dirname(personal(profile, t.root)), { recursive: true });
@@ -1208,7 +1551,7 @@ test("Pi updates only the selected project's pinned release", async () => {
 	} finally {
 		t.close();
 	}
-}, 180000);
+}
 
 test("trusted non-Git adapter supplies the root and custom directory before Pi opens the menu", async () => {
 	const t = fixture();
@@ -1339,8 +1682,10 @@ function registration(
 
 test("loader and both adapters fail closed on ambiguous pins, redirected paths, stale or edited builds and lost trust", async () => {
 	const t = fixture();
+	// This test also reinstalls through the source installer, which reads the real manifest.
+	const source = pin(pkg.version);
 	try {
-		t.prepare();
+		t.prepare(true, pkg.version);
 		t.publishNext();
 		t.trust.set(t.root, false);
 		expect(t.install("yes\n").status).toBe(1);
@@ -1399,9 +1744,9 @@ test("loader and both adapters fail closed on ambiguous pins, redirected paths, 
 		for (const value of [
 			`${source}\n`,
 			`${source}junk`,
-			source.replace("@v0.", "@v00."),
+			source.replace("@v", "@v0"),
 			source.replace("git:", "npm:"),
-			source.replace("@v0.1.0", "@latest"),
+			source.replace(`@v${pkg.version}`, "@latest"),
 		]) {
 			save(file, { packages: [value] });
 			await expect(settings(t.root, t.agent)).rejects.toThrow();
@@ -1418,7 +1763,13 @@ test("loader and both adapters fail closed on ambiguous pins, redirected paths, 
 		await refused(t, t.root);
 		rmSync(target.path);
 		renameSync(hidden, target.path);
-		t.git(target.path, "checkout", "--detach", "-q", "v0.2.0");
+		t.git(
+			target.path,
+			"checkout",
+			"--detach",
+			"-q",
+			`v${otherVersion(pkg.version)}`,
+		);
 		await refused(t, t.root);
 		const stale = registration(t.root);
 		await stale.start();

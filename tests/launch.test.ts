@@ -619,6 +619,21 @@ test.each([
 				};
 				t.write("profile/models.json", JSON.stringify({ providers }));
 			}
+			if (scenario === "personal presets") {
+				const { providers } = JSON.parse(t.read("profile/models.json"));
+				providers.demo.models.push({
+					id: "long-model-for-testing",
+					reasoning: true,
+				});
+				t.write("profile/models.json", JSON.stringify({ providers }));
+				t.write(
+					"profile/settings.json",
+					JSON.stringify({
+						...JSON.parse(t.read("profile/settings.json")),
+						modelThinkingLevels: { "demo/extended": "minimal" },
+					}),
+				);
+			}
 			const before = t.settings();
 			t.write("request.json", JSON.stringify(t.data));
 			const result = spawnSync(
@@ -3509,13 +3524,16 @@ test("single model menu replaces two temporary choices; repeated connected launc
 							down,
 							down,
 							enter,
+							"\t",
+							down,
+							enter,
+							down,
+							enter,
+							down,
 							enter,
 							down,
 							enter,
 							...(level ? [down, enter, down, enter] : []),
-							"\t",
-							down,
-							enter,
 							end,
 							enter,
 						],

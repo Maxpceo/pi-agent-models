@@ -54,6 +54,34 @@ Enter opens details, Esc returns and Esc again closes the menu. These versions d
 setup, not a support matrix. For the full checks, including Git hooks, follow
 [Contributing](CONTRIBUTING.md). See [architecture and integration boundaries](CONTRIBUTING.md#architecture).
 
+## Rehearse the Git package
+
+From a clean full clone of a trusted revision, after `npm ci`, use the tools
+in [Contributing](CONTRIBUTING.md), including Gitleaks 8.30.1:
+
+```sh
+npm run rehearse:release
+```
+
+This runs both README examples with real Pi in disposable projects. It uses
+the Git files and a fresh build, not your local `dist` or Pi profile. With
+no tracked build it tests a **local fixture only**, not an installable commit.
+It prints an unpublished draft or verifies an existing local tag. It never
+publishes a release or establishes a support range.
+Local rehearsal environment: Pi 1.10.0, Node.js 24.24.0, macOS 26.7.4 arm64.
+
+The [terminal test](tests/install-terminal.py) sends the keys automatically.
+For the role below, the project supplies `demo/alpha` from `strong` and
+`high` from `architect`. In the [test adapter](tests/extension.mjs) the test
+types `arch`, presses Enter twice, types `beta` and presses Enter. Under
+**My settings** it sends `s`, Enter and checks the next launch forecast
+before confirming with Enter. The test child runs `demo/beta` with `high`.
+The test reopens the role, sends `r`, `s`, Enter and checks the forecast
+before confirming the reset. Both forecast and child return to `demo/alpha`
+and `high`. No keyboard input is needed.
+The ordinary installed menu is read-only without child verification; the
+example supplies synthetic settings only in its isolated editor and launchers.
+
 ## Test a local Git release
 
 No public release exists yet. Run `npm test -- tests/installation.test.ts` to
@@ -63,18 +91,18 @@ temporary Pi profile, not yours. Do not point the installer at a live project.
 
 In that fixture, `RELEASE` is the absolute path to the verified tag checkout
 with `dist` already included. With Pi on PATH and persistent trust in the
-main worktree, run **one command at the project root**:
+main worktree, the test runs **one command at the project root**:
 
 ```sh
 node "$RELEASE/dist/startup/install.js"
 ```
 
-Type `yes` to pin the Git package in `.pi/settings.json` and add a loader
+The test answers `yes` to pin the Git package in `.pi/settings.json` and add a loader
 under `extensions/agent-models` in the Pi profile. Any other answer cancels
 before Pi starts. This creates no assignments or rules. The profile contains
 no fallback core. The project package supplies the menu, ESM export and bin.
 
-Start `pi` normally and open `/agent-models` from the root or a subdirectory.
+The test starts `pi` normally and opens `/agent-models` from roots and subdirectories.
 Linked worktrees need persistent trust too and the same declaration as the
 main worktree. The loader checks active and saved trust, the project package
 path, local Git tag, checkout and version. If verification fails, check those
@@ -239,7 +267,7 @@ From Agents or Presets, press Tab for **Sections · Settings**, then use ↓
 and Enter on **Language / Язык**. If the rules check failed, **Recheck project
 rules** is the last action, just below the language setting. It rereads both
 personal and shared assignments as well as the rules.
-From an agent or group card use Tab, Enter. Choose a mode
+From an agent, group or **One model for all** card, press Tab, Enter. Choose a mode
 with ↑/↓ and review the current → future mode and profile scope. Enter applies it
 immediately, without another dialog. Esc backs out one level. Changing language
 never saves the assignment draft. Tab leaves a model or Thinking picker alone.
@@ -398,10 +426,16 @@ In the library, **Skip persistent presets this session** appears between
 Resume uses the latest permanent selection. **Clear all session settings**
 clears temporary assignments, selection and pause.
 
-With protocol 2, open **Tab → One model for all**, choose a model, optional
-Thinking and scope (Tab), then review **After saving**. Counts and per-agent
-details include filtered and collapsed rows. This replaces the preset in
-that scope. Unspecified Thinking follows Pi unless a session assignment
+With protocol 2, open **Tab → One model for all**. Use **Save to** or
+Tab → **Where to save** to choose the scope before editing. Switching scope
+with unsaved changes asks whether to stay or discard them. Choose a model
+and optional Thinking. With **Pi default**, the card shows the child’s
+verified level if known. This does not pin the level. The card also
+explains what happens when you turn the preset off.
+
+Open **Save changes** to review the forecast before confirming. Counts and
+per-agent details include filtered and collapsed rows. This replaces the
+preset in that scope. Unspecified Thinking follows Pi unless a session assignment
 overrides the permanent choice. In Agents, press Home then Enter to preview
 turning it off. Esc cancels; Enter confirms. Disabling never restores the
 replaced preset. Removing a temporary choice can reveal a permanent one.

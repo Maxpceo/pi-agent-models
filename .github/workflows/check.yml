@@ -11,11 +11,13 @@ jobs:
     env:
       BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - &checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Scan history and messages before running project code
+      - &scan
+        name: Scan history and messages before running project code
         shell: bash
         run: |
           set -euo pipefail
@@ -30,7 +32,8 @@ jobs:
           flags=(--config "$RUNNER_TEMP/config.toml" --gitleaks-ignore-path "$RUNNER_TEMP/empty.ignore" --ignore-gitleaks-allow --redact=100 --no-banner --log-level=error)
           ./scanner/gitleaks git "${flags[@]}" --log-opts='--root --full-history -m --no-renames HEAD' "$GITHUB_WORKSPACE"
           git -C "$GITHUB_WORKSPACE" log --format=%B HEAD -- | ./scanner/gitleaks stdin "${flags[@]}"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - &node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24'
       - name: Check public lockfile metadata before installation
@@ -57,3 +60,14 @@ jobs:
           fi
           npm run check
           exit "$status"
+  rehearse:
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *scan
+      - *node
+      - run: node scripts/check-dependencies.mjs
+      - run: npm ci
+      - run: npm run rehearse:release

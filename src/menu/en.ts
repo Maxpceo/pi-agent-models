@@ -27,6 +27,8 @@ export default {
 	noPresets: "No presets yet.",
 	createPreset: "Create preset",
 	create: "Create",
+	activationHint:
+		"Activate applies to all your sessions in this project. A temporary choice keeps your permanent selection intact.",
 	createSummary: "From current settings · From another preset · From scratch",
 	start:
 		"Where would you like to start? The new preset is saved separately and starts inactive.",
@@ -81,6 +83,12 @@ export default {
 	replaces: "Replaces",
 	exceptions: "Exceptions",
 	allModel: "One model for all",
+	allModelRestore:
+		"Turning this off will restore regular agent and group settings.",
+	allModelRestorePreset: "Turning this off will restore the “{name}” preset.",
+	allModelRestorePause: "Turning this off will pause persistent presets again.",
+	allModelHint:
+		"After saving, one model will apply to new child agent launches.",
 	more: "▸ More actions",
 	actions: "▾ Actions",
 	presetAudience: "Only you can use this in this project.",

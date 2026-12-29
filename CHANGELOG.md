@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Show all three sections and explain how preset activation works. In
+  **One model for all**, Tab opens language and scope settings. The card
+  shows the scope first, marks only unsaved edits as a draft and asks
+  before discarding them on a scope change. It shows the verified child
+  Thinking level above **Pi default** when known and explains what
+  happens when you turn the preset off. If a new model does not
+  support an explicitly selected Thinking level, the card keeps the
+  draft and lists supported levels. Correct the choice to open the
+  forecast with **Save changes**. A conflicting edit requires reopening
+  the card.
+
+- Rehearse a Git package without publishing. Check a fresh build, scan the
+  unpacked files and try both README examples, including a personal model
+  change, reset and targeted update. Print a draft of included pull requests.
+
 - Verify a targeted Pi update between local Git tags in one of two projects.
   Both READMEs show how to retain the tag for verification, check saved
   settings after an edit and remove the shared loader without deleting data.

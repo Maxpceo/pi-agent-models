@@ -323,7 +323,10 @@ export function presetMenu(
 	const v2 = request.protocolVersion === 2;
 	type Single = Awaited<ReturnType<PresetLibrary["singleOptions"]>> & {
 		levels: string[];
+		inherited: string | null;
+		incompatible?: { level: string; roles: string[] };
 		scope: "personal" | "session";
+		nextScope?: "personal" | "session";
 		model: string;
 		thinking: string;
 		cursor: number;
@@ -351,6 +354,38 @@ export function presetMenu(
 		if (field === "thinking") return ["", ...d.levels];
 		return d.models.map((m) => m.id).filter(matches(d.pick?.query ?? ""));
 	}
+	function pickSingle(d: Single, field: "model" | "thinking" | "scope") {
+		page = undefined;
+		d.pick = {
+			field,
+			cursor: Math.max(0, values(d, field).indexOf(d[field])),
+			query: "",
+		};
+	}
+	function canReviewSingle(d: Single) {
+		return !!d.model && !d.stale && !d.incompatible;
+	}
+	async function refreshThinking(d: Single, lib: PresetLibrary) {
+		const { levels, inherited, rejected } = await d.thinkingFor(d.model);
+		d.levels = levels;
+		d.inherited = inherited;
+		delete d.incompatible;
+		const level = d.thinking || rejected;
+		if (!level || !levels.length || levels.includes(level)) return;
+		d.incompatible = { level, roles: [] };
+		if (d.stale) return;
+		// Only the forecast knows which agents actually use this pair.
+		const plan = await reviewPreset(lib, selection(d));
+		if (plan)
+			d.incompatible.roles = plan.rows
+				.filter(
+					({ proposed }) =>
+						proposed.reason === errors.incompatible[0] &&
+						proposed.model.value === d.model &&
+						proposed.thinking.value === level,
+				)
+				.map(({ role }) => role);
+	}
 	function editSingle(
 		d: Single,
 		lib: PresetLibrary,
@@ -359,8 +394,19 @@ export function presetMenu(
 	) {
 		if (discard !== undefined) {
 			discard = move(key, discard, 2);
-			if (key === esc || (key === enter && !discard)) discard = undefined;
-			else if (key === enter && visible) return back();
+			if (key === esc || (key === enter && !discard)) {
+				discard = undefined;
+				delete d.nextScope;
+			} else if (key === enter && visible) {
+				if (!d.nextScope) return back();
+				d.scope = d.nextScope;
+				delete d.nextScope;
+				discard = undefined;
+				d.model = d.thinking = "";
+				d.dirty = false;
+				d.cursor = 0;
+				return refreshThinking(d, lib);
+			}
 			return;
 		}
 		const p = d.pick;
@@ -382,20 +428,28 @@ export function presetMenu(
 			if (key === enter && value !== undefined) {
 				if (p.field === "model") {
 					if (d.models.find((m) => m.id === value)?.issue) return;
-					return d.levelsFor(value).then((levels) => {
-						d.levels = levels;
-						d.dirty ||= d.model !== value;
-						d.model = value;
-						delete d.pick;
-					});
+					d.dirty ||= d.model !== value;
+					d.model = value;
+					delete d.pick;
+					return refreshThinking(d, lib);
 				}
-				if (p.field === "scope")
-					d.scope = value === "session" ? "session" : "personal";
-				else if (value !== d[p.field]) {
+				if (p.field === "scope") {
+					const target = value === "session" ? "session" : "personal";
+					if (d.stale && target !== d.scope) return;
+					if (target !== d.scope && d.dirty) {
+						d.nextScope = target;
+						discard = 0;
+					} else {
+						d.scope = target;
+						d.cursor = 0;
+					}
+				} else if (value !== d[p.field]) {
 					d[p.field] = value;
+					delete d.incompatible;
 					d.dirty = true;
 				}
 				delete d.pick;
+				if (p.field === "thinking" && !value) return refreshThinking(d, lib);
 			}
 			return;
 		}
@@ -405,28 +459,20 @@ export function presetMenu(
 			return;
 		}
 		d.cursor = move(key, d.cursor, 4);
-		if (key !== enter && key !== "\t") return;
-		const field =
-			key === "\t"
-				? "scope"
-				: (["model", "thinking", "scope"] as const)[d.cursor];
-		if (field)
-			d.pick = {
-				field,
-				cursor: Math.max(0, values(d, field).indexOf(d[field])),
-				query: "",
-			};
-		else if (d.model && !d.stale) return switchPreset(lib, selection(d));
+		if (key !== enter) return;
+		const field = (["scope", "model", "thinking"] as const)[d.cursor];
+		if (field) pickSingle(d, field);
+		else if (canReviewSingle(d)) return switchPreset(lib, selection(d));
 	}
 	let activation: Activation | undefined;
-	async function switchPreset(lib: PresetLibrary, change: ActivationChange) {
+	async function reviewPreset(lib: PresetLibrary, change: ActivationChange) {
 		const result = await lib.plan(change);
 		if (result.kind === "denied") {
 			if (single) {
 				if (result.reason === errors.selectionConflict[0]) {
 					activation = undefined;
 					single.stale = true;
-					notice = [translate().collision];
+					notice = [];
 				} else notice = readError(result);
 				return;
 			}
@@ -439,7 +485,11 @@ export function presetMenu(
 				issue: result.modelIssue(id),
 			}));
 		notice = [];
-		activation = result;
+		return result;
+	}
+	async function switchPreset(lib: PresetLibrary, change: ActivationChange) {
+		const plan = await reviewPreset(lib, change);
+		if (plan) activation = plan;
 	}
 	function outcome(t: Text, plan: Activation, lib: PresetLibrary) {
 		const { change, proposedPreset } = plan;
@@ -597,13 +647,16 @@ export function presetMenu(
 		library = fresh;
 		cursor = 0;
 		if (mode === "single") {
+			const options = await fresh.singleOptions();
+			const { levels, inherited } = await options.thinkingFor("");
 			single = {
-				...(await fresh.singleOptions()),
-				levels: [],
+				...options,
+				levels,
+				inherited,
 				scope: "personal",
 				model: "",
 				thinking: "",
-				cursor: 0,
+				cursor: 1,
 				dirty: false,
 			};
 		} else if (mode) {
@@ -901,6 +954,8 @@ export function presetMenu(
 			if (key === esc) {
 				notice = [];
 				activation = undefined;
+				if (single && !single.thinking && library)
+					return refreshThinking(single, library);
 				if (mode && !single) return back();
 			} else if (key === enter && visible && activation.canSave)
 				return apply(activation);
@@ -1074,11 +1129,18 @@ export function presetMenu(
 					? line([
 							part(`${agents}    `, "sub"),
 							part(`[ ${t.presets} ]`, "accent", true),
+							...(v2 ? [part(`    ${t.allModel}`, "sub")] : []),
 						])
-					: text(agents, "sub"),
+					: v2
+						? text(`${agents} · ${t.allModel}`)
+						: text(agents, "sub"),
 			);
 			const headingRows = head.length;
 			messages();
+			if (v2) {
+				write(t.activationHint);
+				if (masked) write(t.scopeEffect, "sub");
+			}
 			const create = cursor === 0;
 			const label = `＋ ${t.createPreset}`;
 			if (measure(label + t.createSummary) + 6 <= w) {
@@ -1681,6 +1743,8 @@ export function presetMenu(
 				for (const msg of warning(row.proposed, true)) write(msg, "warn");
 			}
 		}
+		const scopeName = (v: string) => (v === "personal" ? t.mine : t.temporary);
+		const masked = library?.pause || library?.activePreset?.scope === "session";
 		if (deletion) {
 			const { name, permanent, temporary, final, impact, exceptions } =
 				deletion;
@@ -1830,10 +1894,17 @@ export function presetMenu(
 			keys = canSave ? hint(t.applyPreset) : t.back;
 			roleDetails(activation);
 		} else if (discard !== undefined) {
-			title(t.exitQuestion);
-			write(t.exitHint);
+			const target = single?.nextScope;
+			title(target ? t.whereTitle : t.exitQuestion);
+			write(
+				target && single
+					? t.lost
+							.replace("{from}", scopeName(single.scope))
+							.replace("{to}", scopeName(target))
+					: t.exitHint,
+			);
 			action(t.stay, discard === 0);
-			action(t.exit, discard === 1);
+			action(target ? t.discard : t.exit, discard === 1);
 			confirm = true;
 			focus = 0;
 			until = body.length;
@@ -1853,8 +1924,12 @@ export function presetMenu(
 		} else if (single) {
 			const d = single,
 				p = d.pick;
-			const scopeName = (v: string) =>
-				v === "personal" ? t.mine : t.temporary;
+			const audience = wrapNotice(
+				d.scope === "personal" ? t.audience : t.sessionAudience,
+				w,
+			);
+			if (d.scope === "personal" && masked)
+				audience.push(...wrapNotice(t.scopeEffect, w));
 			if (p) {
 				title(
 					p.field === "model"
@@ -1863,9 +1938,14 @@ export function presetMenu(
 							? t.whereTitle
 							: "Thinking",
 				);
+				if (p.field === "scope") write(t.summaryScope);
 				if (p.field === "model") {
 					query(p.query, t.searchModel);
 					keys = hint(t.select, !!p.query);
+				}
+				if (p.field !== "scope") {
+					head.push(text(scopeName(d.scope), "accent"));
+					for (const row of audience) head.push(text(row, "sub"));
 				}
 				const list = values(d, p.field);
 				if (!list.length) write(t.noResults);
@@ -1876,11 +1956,19 @@ export function presetMenu(
 						p.field === "model"
 							? d.models.find((m) => m.id === value)?.issue
 							: null;
+					const staleScope =
+						p.field === "scope" && d.stale && value !== d.scope;
 					action(
 						(value === d[p.field] ? "✓ " : "") + label,
 						i === p.cursor,
-						!!issue,
+						!!issue || staleScope,
 					);
+					if (p.field === "scope")
+						write(
+							"  " + (value === "personal" ? t.personalHint : t.sessionHint),
+							"sub",
+						);
+					if (staleScope) write("  " + t.collision, "warn");
 					if (issue?.restriction)
 						write("  " + restrictionLabel(t, issue.restriction), "warn");
 					else if (issue)
@@ -1888,16 +1976,80 @@ export function presetMenu(
 					if (i === p.cursor) until = body.length;
 				});
 			} else {
-				title(t.allModel, t.draft);
+				if (!d.dirty) title(t.allModel, t.settings);
+				else {
+					const tab = wide ? `  ${t.settings}` : " · Tab";
+					const badge = [part(t.draft, "warn"), part(tab, "accent", true)];
+					const room = w - measure(t.draft + tab);
+					if (measure(t.allModel) < room)
+						head.push(
+							line([part(pad(t.allModel, room), "accent", true), ...badge]),
+						);
+					else {
+						title(t.allModel);
+						head.push(line(badge));
+					}
+				}
+				messages();
 				for (const msg of notice) write(msg, "warn");
-				action(
-					t.model + ": " + (d.model || t.chooseModelTitle),
-					d.cursor === 0,
-				);
-				action("Thinking: " + (d.thinking || t.piDefault), d.cursor === 1);
-				action(t.whereTitle + ": " + scopeName(d.scope), d.cursor === 2);
-				if (d.scope === "personal") write(t.scopeEffect, "sub");
-				action(t.forecast, d.cursor === 3, !d.model || d.stale);
+				function field(label: string, value: string, index: number) {
+					const on = d.cursor === index;
+					const tone = index === 2 ? "violet" : "accent";
+					if (on) focus = body.length;
+					const inline = measure(label + value) + 3 <= w;
+					body.push(
+						line(
+							[
+								part(on ? "› " : "  ", "accent", on),
+								part(
+									inline ? pad(label, w - measure(value) - 2) : label,
+									on ? "accent" : "ink",
+									on,
+								),
+								...(inline ? [part(value, tone, true)] : []),
+							],
+							on ? "focus" : "bg",
+						),
+					);
+					if (!inline) write(`  ${value}`, tone, on ? "focus" : "bg");
+					if (on) until = body.length;
+				}
+				field(t.to, scopeName(d.scope), 0);
+				for (const row of audience) body.push(text(row, "sub"));
+				field(t.model, d.model || t.chooseModelTitle, 1);
+				field("Thinking", d.thinking || d.inherited || t.piDefault, 2);
+				if (!d.thinking && d.inherited) {
+					write(`  ${t.piDefault}`, "sub", d.cursor === 2 ? "focus" : "bg");
+					if (d.cursor === 2) until = body.length;
+				}
+				let restore = t.allModelRestore;
+				if (d.scope === "session") {
+					if (library.pause) restore = t.allModelRestorePause;
+					else if (d.afterSession) {
+						const name = presetLabel(t, d.afterSession);
+						restore = t.allModelRestorePreset.replace("{name}", () => name);
+					}
+				} else if (masked) restore = "";
+				write(restore ? `${t.allModelHint} ${restore}` : t.allModelHint);
+				if (d.incompatible) {
+					write(
+						[...d.incompatible.roles, d.model, d.incompatible.level].join(
+							" · ",
+						),
+						"warn",
+					);
+					write(t.incompatible, "warn");
+					write(`${t.supported}: ${d.levels.join(", ")}`, "warn");
+					write(`${t.model} / Thinking`, "warn");
+					if (d.cursor === 1 || d.cursor === 2) until = body.length;
+				}
+				if (d.stale) write(t.collision, "warn");
+				action(t.save, d.cursor === 3, !canReviewSingle(d));
+				if (!d.dirty) {
+					write(`  ${t.noChanges}`, "warn");
+					if (d.cursor === 3) until = body.length;
+				}
+				if (d.cursor === 1 || d.cursor === 2) keys = hint(t.edit);
 			}
 		} else if (start !== undefined) startView(library, start);
 		else libraryView(library);
@@ -1945,6 +2097,18 @@ export function presetMenu(
 		load,
 		input,
 		render,
+		get singleScope() {
+			return single &&
+				!single.pick &&
+				!activation &&
+				!failure &&
+				discard === undefined
+				? single.scope
+				: undefined;
+		},
+		openScope() {
+			if (single) pickSingle(single, "scope");
+		},
 		get listing() {
 			return !mode && !deletion && !activation && !draft && start === undefined;
 		},
