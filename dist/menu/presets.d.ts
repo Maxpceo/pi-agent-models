@@ -8,7 +8,7 @@ type Issue = {
 };
 export declare const targetName: (name: string) => string;
 export declare function presetLabel(t: Text, preset: NonNullable<PresetEditor["activePreset"]>): string;
-export declare function presetMenu(session: EditorSession, request: ListInput, translate: () => Text, warning: (issue: Issue, full: boolean) => string[], back: (message?: string[]) => Promise<void>, mode?: "single" | NonNullable<PresetLibrary["activePreset"]>): {
+export declare function presetMenu(session: EditorSession, request: ListInput, translate: () => Text, warning: (issue: Issue, full: boolean) => string[], back: (message?: (text: Text) => string[]) => Promise<void>, mode?: "single" | NonNullable<PresetLibrary["activePreset"]>): {
     load: () => Promise<void>;
     input: (key: string, visible: boolean) => Promise<void> | undefined;
     render: (w: number, h: number, wide: boolean, agents: string, total: number, languageNotice: string) => {

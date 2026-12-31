@@ -2,6 +2,10 @@
 
 ## 0.1.0
 
+- After turning **One model for all** on or off, switching languages on
+  **Agents** now updates both the save confirmation and the next launch
+  result without reopening the menu.
+
 - Use ←/→ as well as ↑/↓ to select an action when deleting a preset.
   Each step still defaults to **Cancel** and requires Enter to proceed.
 

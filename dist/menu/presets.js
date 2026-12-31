@@ -503,7 +503,7 @@ export function presetMenu(session, request, translate, warning, back, mode) {
                 ];
             };
             if (mode)
-                return back(receipt(translate()));
+                return back(receipt);
             return;
         }
         receipt = failureMessage;
@@ -603,7 +603,7 @@ export function presetMenu(session, request, translate, warning, back, mode) {
                 current.scope !== mode.scope ||
                 current.model !== mode.model ||
                 current.thinking !== mode.thinking)
-                return back([translate().changed]);
+                return back((t) => [t.changed]);
             await switchPreset(fresh, { scope: mode.scope, id: null });
         }
     }

@@ -357,7 +357,7 @@ export function presetMenu(
 	request: ListInput,
 	translate: () => Text,
 	warning: (issue: Issue, full: boolean) => string[],
-	back: (message?: string[]) => Promise<void>,
+	back: (message?: (text: Text) => string[]) => Promise<void>,
 	mode?: "single" | NonNullable<PresetLibrary["activePreset"]>,
 ) {
 	const v2 = request.protocolVersion === 2;
@@ -629,7 +629,7 @@ export function presetMenu(
 					...advice,
 				];
 			};
-			if (mode) return back(receipt(translate()));
+			if (mode) return back(receipt);
 			return;
 		}
 		receipt = failureMessage;
@@ -745,7 +745,7 @@ export function presetMenu(
 				current.model !== mode.model ||
 				current.thinking !== mode.thinking
 			)
-				return back([translate().changed]);
+				return back((t) => [t.changed]);
 			await switchPreset(fresh, { scope: mode.scope, id: null });
 		}
 	}

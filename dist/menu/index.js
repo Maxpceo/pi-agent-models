@@ -636,7 +636,7 @@ export function bindMenu(operations) {
             }
             async function leavePresets(message) {
                 const restoreDisable = disableFocused && !message;
-                status = message ? () => message : undefined;
+                status = message ? () => message(t) : undefined;
                 presets = undefined;
                 await reload();
                 disableFocused = restoreDisable && !!singleActive();

@@ -1416,6 +1416,44 @@ test("one model language switch saves only the profile and restores the draft fo
 	});
 });
 
+test.each(["en", "ru"] as const)(
+	"single model receipts follow language changes on Agents starting in %s",
+	async (lang) => {
+		const { press, read } = await setup(lang, JSON.stringify(active), {}, 2);
+		const other = lang === "en" ? "ru" : "en";
+		const switchTo = async (target: Language) => {
+			const before = read();
+			const choice = target === "ru" ? [end] : [home, down];
+			const list = await press("\t", end, enter, ...choice, enter);
+			expect(read()).toEqual(before);
+			expect
+				.soft(list)
+				.not.toContain(target === "ru" ? "Saved ·" : "Сохранено ·");
+			return visibleText(list);
+		};
+		const enabled = {
+			en: "Saved · Activate · One model for all · demo/alpha · Pi default · My settings One model for all · demo/alpha · Pi default · My settings",
+			ru: "Сохранено · Включить · Одна модель для всех · demo/alpha · По умолчанию в Pi · Мои настройки Одна модель для всех · demo/alpha · По умолчанию в Pi · Мои настройки",
+		};
+		const disabled = {
+			en: "Saved · Turn off single model · My settings Ordinary assignments",
+			ru: "Сохранено · Отключить режим «Одна модель для всех» · Мои настройки Обычные назначения",
+		};
+		const saved = await press(...singleKeys, enter, enter, end, enter, enter);
+		expect(visibleText(saved)).toContain(enabled[lang]);
+		const list = await switchTo(other);
+		expect.soft(list).toContain(enabled[other]);
+		expect(list).toContain(
+			other === "ru"
+				? "Home · Отключить режим «Одна модель для всех»"
+				: "Home · Turn off single model",
+		);
+		const result = await press(home, enter, enter);
+		expect(visibleText(result)).toContain(disabled[other]);
+		expect(await switchTo(lang)).toContain(disabled[lang]);
+	},
+);
+
 test("single model search and navigation accept batched Pi input before redraw", async () => {
 	const { press, panel, frame } = await setup(
 		"en",
