@@ -429,7 +429,8 @@ Use **Edit** to change a saved preset. **More actions** offers **Rename**,
 
 You can delete even the last or active preset. Check the name and next launch.
 If selected permanently (even if paused or hidden) or temporarily here, confirm
-once more. **Cancel** or Esc at either step leaves everything intact.
+once more. Each step starts on **Cancel**. Use ←/→ or ↑/↓ to select an action
+and Enter to perform it. **Cancel** or Esc at either step leaves everything intact.
 Other sessions may use the preset. On the next launch or retry they use the
 remaining selection or ordinary assignments. Running agents are unaffected.
 

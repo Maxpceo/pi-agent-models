@@ -896,7 +896,10 @@ export function presetMenu(session, request, translate, warning, back, mode) {
                 origins.delete(context);
         }
         if (deletion) {
-            deleteCursor = move(key, deleteCursor, 2);
+            if (key === left || key === right)
+                deleteCursor = key === left ? 0 : 1;
+            else
+                deleteCursor = move(key, deleteCursor, 2);
             if (key === esc || (key === enter && !deleteCursor))
                 deletion = undefined;
             else if (key === enter && visible)
@@ -1036,10 +1039,15 @@ export function presetMenu(session, request, translate, warning, back, mode) {
             part(label.endsWith(" ◆") ? label.slice(0, -2) : label, "ink"),
             ...(label.endsWith(" ◆") ? [part(" ◆", "warn")] : []),
         ];
+        const arrows = deletion ? "↑↓ ←→" : "↑↓";
         const hint = (label = t.select, clear = false) => {
             const command = `Enter ${label}`;
             const back = clear ? `Esc ${t.clear}` : t.back;
-            const move = activation || draft?.reviewing ? "" : wide ? `↑↓ ${t.move}  ` : "↑↓ ";
+            const move = activation || draft?.reviewing
+                ? ""
+                : wide
+                    ? `${arrows} ${t.move}  `
+                    : `${arrows} `;
             const full = `${move}${command}  ${back}`;
             if (measure(full) <= w)
                 return full;
@@ -1927,7 +1935,7 @@ export function presetMenu(session, request, translate, warning, back, mode) {
         const range = `PgUp/PgDn ${offsetY + 1}–${Math.min(body.length, offsetY + room)}/${body.length}`;
         const offscreen = foldable && (boundary < offsetY || boundary >= offsetY + room);
         if (compactDeletion && max)
-            keys = "↑↓ Enter Esc PgUp/PgDn";
+            keys = `${arrows} Enter Esc PgUp/PgDn`;
         if (!compactDeletion) {
             const space = w - measure(range) - 1;
             const hint = offscreen

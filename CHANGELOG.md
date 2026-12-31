@@ -2,6 +2,9 @@
 
 ## 0.1.0
 
+- Use ←/→ as well as ↑/↓ to select an action when deleting a preset.
+  Each step still defaults to **Cancel** and requires Enter to proceed.
+
 - Keep focus on the matching disable command after activating a named
   preset permanently or for this session. Show ↑/↓ for backup choices,
   not for a single confirmation action. Group and preset forecasts show

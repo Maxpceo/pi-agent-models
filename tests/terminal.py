@@ -1395,6 +1395,7 @@ def verify_presets():
     data = {k: v for k, v in request.items() if k != "role"}
     (home / "view.json").write_text(json.dumps({"request": data, "edit": True}))
     first = b"\x1b[H"
+    left, right = b"\x1b[D", b"\x1b[C"
     before = starts()
     for language in ("en", "ru"):
         set_language(language)
@@ -1851,9 +1852,15 @@ def verify_presets():
             capture("delete-command")
             key(enter, "Atlas", proceed, "› " + cancel)
             capture("delete-warning")
+            key(right, "› " + proceed, "↑↓ ←→")
+            key(left, "› " + cancel)
             key(down, "› " + proceed)
             key(enter, "Atlas", "› " + cancel, "постоянно" if ru else "selected")
             capture("delete-scopes")
+            key(right, "› " + remove, "↑↓ ←→")
+            key(left, "› " + cancel)
+            key(right, "› " + remove)
+            assert json.loads(path.read_text()) == final
             key(esc, "›   " + remove)
             assert json.loads(path.read_text()) == final
             key(enter, proceed)

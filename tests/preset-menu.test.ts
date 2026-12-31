@@ -499,6 +499,7 @@ test.each(["ru", "en"] as const)(
 		expect(frame).toContain(lang === "ru" ? "постоянно" : "selected");
 		expect(frame).toContain(lang === "ru" ? "временно" : "temporarily");
 		expect(frame).toContain(lang === "ru" ? "Отмена" : "Cancel");
+		expect(frame).toContain("↑↓ ←→");
 		await press(esc);
 		expect(read()).toEqual(active);
 	},
@@ -712,6 +713,36 @@ const withoutFocus = (frame: string) =>
 	frame
 		.split("\n")
 		.map((line) => (line.includes("Esc ") ? "" : line.replace("›", " ")));
+
+test.each(screens)(
+	"$lang $w×$h deletion: horizontal arrows only select at both steps",
+	async ({ lang, w, h }) => {
+		const raw = JSON.stringify(active);
+		const { press, panel, size, file, read } = await setup(lang, raw, {}, 2);
+		Object.assign(size, { w, h });
+		const ru = lang === "ru";
+		const cancel = ru ? "Отмена" : "Cancel";
+		const remove = ru ? "Удалить" : "Delete";
+		let summary = await press(...library, ...deleteV2);
+		for (const action of [ru ? "Продолжить" : "Continue", remove]) {
+			expect(summary).toContain(`› ${cancel}`);
+			const selected = await press(right);
+			expect(selected).toContain(`› ${action}`);
+			expect(selected).toContain("↑↓ ←→");
+			expect(await press(right)).toEqual(selected);
+			expect(await press(left)).toEqual(summary);
+			expect(await press(left)).toEqual(summary);
+			expect(await press(down)).toEqual(selected);
+			expect(await press(up)).toEqual(summary);
+			await panel.handleInput(right);
+			await panel.handleInput(enter);
+			expect(await press()).toEqual(selected);
+			expect(readFileSync(file, "utf8")).toBe(raw);
+			summary = await press(enter);
+		}
+		expect(read()).toEqual({ ...active, permanent: null, presets: {} });
+	},
+);
 
 test.each(["ru", "en"] as const)(
 	"%s preset draft arrows retain the editor and only Enter opens a cancellable review",
