@@ -2,6 +2,12 @@
 
 ## 0.1.0
 
+- Keep focus on the matching disable command after activating a named
+  preset permanently or for this session. Show ↑/↓ for backup choices,
+  not for a single confirmation action. Group and preset forecasts show
+  changed assignments first. Press F2 to show or hide unchanged details;
+  warnings, exceptions and source changes stay visible.
+
 - Keep menu rows in place when ↑/↓ move focus. Scroll only as needed to
   show the selected item and its context. In the preset editor, focusing
   **Save changes** no longer opens the summary. Press Enter to review, then

@@ -331,8 +331,8 @@ sources below the selected record; wide lists put sources under the values.
   in the selected scope; Enter applies it to the group draft. Repeat to undo.
 - Compare **Now** and **After saving**. The arrows and `s` only move focus:
   **Back** does not leave the card until you press Enter. On **Save changes**,
-  press Enter to review the summary without writing. Only PgUp/PgDn, Esc and
-  Enter work here. PgUp/PgDn scroll the details. Esc keeps the draft and
+  press Enter to review the summary without writing. PgUp/PgDn scroll the
+  details. A single confirmation action has no ↑/↓ hint. Esc keeps the draft and
   returns to **Save changes** on the card, or to the selected group member
   if you used **Save and switch**. In details, Enter just brings the summary
   back. Press Enter on the complete, current summary to save.
@@ -342,6 +342,12 @@ sources below the selected record; wide lists put sources under the values.
   offers **Stay and keep editing** or **Discard and leave**. Discard requires the full
   warning and both choices to be visible. It does not write assignments.
   Reading a valid shared file refreshes its private copy (see below).
+
+Forecasts for groups, presets and **One model for all** show changed
+assignments first. You can still see warnings, exceptions and changes of
+source even when the values stay the same. When the menu shows **Unchanged**
+with F2, press F2 to show or hide unchanged details. This does not change
+your selection or what gets saved.
 
 Only one editor can be open per project, including linked worktrees and
 subdirectories. A member card uses the same editor. If the editor is busy,
@@ -378,7 +384,8 @@ need this layer. There is no automatic recovery.
 
 For damaged personal settings, retry reading after a manual repair, or choose
 **Restore from backup** when available. Check the date, selection and details
-(PgDn). Cancel is selected by default. Confirm only if you want to replace
+(PgDn). **Cancel** is selected by default. Use ↑/↓ to switch between
+**Cancel** and **Restore from backup**. Confirm only if you want to replace
 all personal settings for this project. A changed file or backup stops the
 replacement. End Pi sessions using temporary named presets (including this
 one if necessary), then reopen the menu to retry.
@@ -430,7 +437,9 @@ With protocol 2, the preset card lists the permanent and temporary choices
 in that order, before **Edit** and **More actions**. Choose **Activate** for
 all your project sessions or **Activate for this session only**. Check the
 affected count and per-field sources (PgDn for details). Enter confirms the
-visible summary; Esc cancels. Disable either selection separately.
+visible summary; Esc cancels. After activation, focus stays on the same
+card, on **Disable permanent preset** or **Disable temporary preset**.
+You can disable each selection separately.
 
 In the library, **Skip persistent presets this session** appears between
 **Create preset** and the first card. It keeps your session assignments.

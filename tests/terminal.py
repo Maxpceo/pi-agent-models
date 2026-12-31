@@ -335,13 +335,14 @@ def resize(width, height):
     os.kill(main.pid, signal.SIGWINCH)
 
 
-enter, esc, up, down, end, pgdn = (
+enter, esc, up, down, end, pgdn, f2 = (
     b"\r",
     b"\x1b",
     b"\x1bOA",
     b"\x1bOB",
     b"\x1b[F",
     b"\x1b[6~",
+    b"\x1bOQ",
 )
 
 
@@ -906,6 +907,9 @@ def verify_shared():
         if not ru:
             key(None, "architect", "code-reviewer", "of 2")
         summary = text()
+        assert "↑↓" not in summary
+        if not ru:
+            assert summary.index("→ code-reviewer") < summary.index("= architect")
         ignored_keys(
             up, down, b"\x1b[D", b"\x1b[C", b"\x1b[H", end, b"\t",
             b"s", b"m", b"t", b"p", b"r", b"u", then=(pgdn, "PgUp/PgDn 1/"),
@@ -913,6 +917,15 @@ def verify_shared():
         ignored_keys(b"u", b"r", then=(b"\x1b[5~", confirm))
         assert text() == summary
         key(pgdn, "PgUp/PgDn 1/")
+        if not ru and wide:
+            # The summary keeps the exception; F2 shows its unchanged details.
+            key(None, "F2 ▸ Unchanged", "code-reviewer")
+            folded = text()
+            assert "architect" not in folded
+            key(f2, "F2 ▾ Unchanged", "architect", "high")
+            assert text().index("code-reviewer") < text().index("architect")
+            key(f2, "F2 ▸ Unchanged")
+            assert text() == folded
         key(enter, confirm)
         assert text() == summary
         assert (path.read_bytes() if path.exists() else None) == previous
@@ -1208,12 +1221,12 @@ def verify_recovery():
             key(None, retry)
             action = 'Восстановить из резервной копии' if ru else 'Restore from backup'
             key(down, '› ' + action)
-            key(enter, '› Отмена' if ru else '› Cancel', 'demo/alpha')
+            key(enter, '› Отмена' if ru else '› Cancel', 'demo/alpha', '↑↓')
             capture('personal-confirmation')
             assert personal.read_text() == '{'
             key(esc, '› ' + action)
             key(enter, 'Отмена' if ru else 'Cancel')
-            key(down, '› ' + action)
+            key(down, '› ' + action, '↑↓')
             key(enter, 'architect', 'demo/alpha')
             assert personal.read_text() == original == backup.read_text()
             close()
@@ -1460,6 +1473,7 @@ def verify_presets():
                 previous = preset_bytes()
                 editor = frame(terminal)[0]
                 key(enter, save, confirm_save, *expected)
+                assert "↑↓" not in text()
                 review = frame(terminal)[0]
                 assert preset_bytes() == previous
                 key(esc, save, "↑↓")
@@ -1503,6 +1517,18 @@ def verify_presets():
             review_save(mine, "Atlas", inactive)
             capture("summary")
             check_palette()
+            if w >= 104:
+                # Saving this inactive snapshot changes no launches. Only the
+                # forecast folds; the preset's own grid still lists architect.
+                same = "Без изменений" if ru else "Unchanged"
+                key(None, "F2", "▸ " + same)
+                folded = frame(terminal)[0]
+                assert text().count("architect") == 1
+                key(f2, "▾ " + same, save, confirm_save, "Thinking")
+                assert text().count("architect") == 2 and not path.exists()
+                capture("summary-expanded")
+                key(f2, "▸ " + same, save, confirm_save)
+                assert frame(terminal)[0] == folded
             if w == 38:
                 for small in ((37, 16), (38, 15)):
                     resize(*small)
@@ -1607,6 +1633,8 @@ def verify_presets():
             library()
             activate = "Включить" if ru else "Activate"
             temporary = "Включить только в этой сессии" if ru else "Activate for this session only"
+            disable = "Отключить постоянный набор" if ru else "Disable permanent preset"
+            disable_temporary = "Отключить временный набор" if ru else "Disable temporary preset"
             edit = "Изменить" if ru else "Edit"
             more = "▸ Другие действия" if ru else "▸ More actions"
             pause = "Без постоянных пресетов в этой сессии" if ru else "Skip persistent presets this session"
@@ -1630,11 +1658,17 @@ def verify_presets():
             capture("permanent-command")
             confirm = "› Подтвердить" if ru else "› Confirm"
             key(enter, confirm, "Atlas", mine, "Thinking")
+            assert "↑↓" not in text()
+            if w >= 83:
+                # Values match the snapshot, but their sources change.
+                key(None, "architect", "demo/alpha", "high")
+                assert "F2" not in text()
             capture("activate")
             card_key(esc, activate)
             card_key(down, temporary)
             capture("temporary-command")
             key(enter, confirm, "Atlas", "Только эта сессия" if ru else "This session only", "Thinking")
+            assert "↑↓" not in text()
             capture("activate-temporary")
             card_key(esc, temporary)
             card_key(down, edit)
@@ -1652,24 +1686,34 @@ def verify_presets():
             card_key(up, activate)
             assert json.loads(path.read_text()) == final
             key(enter, confirm)
-            key(enter, saved, "› " + create)
+            card_key(enter, disable)
+            key(None, saved, "Atlas")
+            capture("activated-permanent")
             final["permanent"] = dict(kind="named", id=next(iter(final["presets"])))
             assert json.loads(path.read_text()) == final
-            # Reload already focused Create; exercise Home from a different action.
-            key(down, "› " + pause)
+            key(up, "› " + pause)
             key(first, "› " + create)
             key(down, "› " + pause)
             capture("pause-command")
             key(enter, confirm, pause, "Thinking")
             capture("pause")
             key(esc, "› " + pause)
-            card_key(down, "Отключить постоянный набор" if ru else "Disable permanent preset")
+            card_key(down, disable)
             key(up, "› " + pause)
             key(enter, confirm, pause)
             key(enter, saved)
             key(end, "› " + reset)
             key(up, "› " + resume)
             card_key(up, more)
+            card_key(up, edit)
+            card_key(up, temporary)
+            key(enter, confirm, "Delta", "Thinking")
+            card_key(enter, disable_temporary)
+            key(None, saved, "Delta")
+            capture("activated-temporary")
+            assert json.loads(path.read_text()) == final
+            card_key(down, edit)
+            card_key(down, more)
             key(down, "› " + resume)
             key(down, "› " + reset)
             capture("reset-command")
@@ -1794,7 +1838,7 @@ def verify_presets():
             key(down, "› " + presets)
             key(enter, create)
             key(down, "› " + pause)
-            card_key(down, "Отключить постоянный набор" if ru else "Disable permanent preset")
+            card_key(down, disable)
             capture("disable-command")
             card_key(down, temporary)
             card_key(down, edit)

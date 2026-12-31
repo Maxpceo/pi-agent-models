@@ -2815,6 +2815,8 @@ test("incompatible exception blocks the whole group until the affected pair is e
 		"Save changes before editing settings for architect?",
 	);
 	expect(disabled).toContain("› Save and switch");
+	expect(disabled).toContain("↑↓ Move");
+	expect(disabled).not.toContain("Enter Select");
 	expect(disabled).toContain("code-reviewer · demo/beta · max");
 	expect(disabled).toContain("Choose a supported level: off, low, high");
 	expect(await edit(enter)).toEqual(disabled);
@@ -4903,6 +4905,116 @@ function rowOf(frame: string, text: string) {
 	expect(row, text).toBeGreaterThanOrEqual(0);
 	return row;
 }
+test.each(["en", "ru"] as const)(
+	"%s backup confirmation advertises both choices and still defaults to Cancel",
+	async (lang) => {
+		const { app, file, backup } = editing();
+		writeFileSync(file, "{");
+		writeFileSync(backup, JSON.stringify(emptyPersonal));
+		const { role: _, ...list } = strong;
+		const { press, size, frame } = terminal(await app.menu(list, lang), 66, 20);
+		const summary = await press(down, enter);
+		expect(summary).toContain(lang === "ru" ? "› Отмена" : "› Cancel");
+		expect(summary).toContain(lang === "ru" ? "↑↓ Выбор" : "↑↓ Move");
+		expect(await press(pgDown)).not.toContain("↑↓");
+		expect(await press(enter)).toEqual(summary);
+		Object.assign(size, { width: 38, height: 24 });
+		expect(frame()).toContain("↑↓ Enter");
+		const restore = await press(down);
+		expect(restore).toContain(
+			lang === "ru"
+				? "› Восстановить из резервной копии"
+				: "› Restore from backup",
+		);
+		expect(restore).toContain("↑↓ Enter");
+		expect(restore).toContain("PgUp/PgDn");
+		await press(up, enter);
+		expect(readFileSync(file, "utf8")).toBe("{");
+	},
+);
+test.each(["en", "ru"] as const)(
+	"%s member reset shows arrows only when a different member can be selected",
+	async (lang) => {
+		const { app } = editing();
+		const single = terminal(await app.menu(input, lang), 38, 24);
+		expect(await single.press("g", "u")).not.toContain("↑↓");
+		single.panel.dispose();
+		const { press } = terminal(await app.menu(strong, lang), 38, 24);
+		expect(await press("g", "u")).toContain("↑↓ Enter");
+		expect(await press(down)).toContain("code-reviewer");
+		expect(await press(esc, ...selectBeta, "s", enter)).not.toContain("↑↓");
+	},
+);
+test.each(["en", "ru"] as const)(
+	"%s group review keeps exceptions in the summary and folds only duplicate unchanged details",
+	async (lang) => {
+		const { app, file } = editing();
+		const { press, panel } = terminal(
+			await app.menu(
+				{
+					...strong,
+					assignments: {
+						project: { groups: { strong: { model: "demo/beta" } } },
+						personal: { roles: { architect: pair } },
+					},
+				},
+				lang,
+			),
+			104,
+			36,
+		);
+		const ru = lang === "ru";
+		const draft = await press("g", ...selectBeta, "s");
+		expect(rowOf(draft, "architect")).toBeLessThan(
+			rowOf(draft, "code-reviewer"),
+		);
+		const summary = await press(enter);
+		expect(summary).toContain(ru ? "1 из 2" : "1 of 2");
+		expect(summary).toContain("demo/alpha");
+		expect(rowOf(summary, "→ code-reviewer")).toBeLessThan(
+			rowOf(summary, "= architect"),
+		);
+		const details = await press(pgDown);
+		expect(details).toContain("code-reviewer");
+		expect(details).toContain(ru ? "Проект" : "Project");
+		expect(details).toContain(ru ? "Мои настройки" : "Personal");
+		expect(details).not.toContain("architect");
+		expect(details).toContain(
+			ru ? "F2 ▸ Без изменений · 1" : "F2 ▸ Unchanged · 1",
+		);
+		for (const ignored of [
+			"\x1b[1;2Q",
+			"\x1b[1;1:3Q",
+			"\x1b[57365;1:3u",
+			"\x1b[57365;5u",
+		])
+			expect(await press(ignored)).toEqual(details);
+		for (const key of [
+			"\x1bOQ",
+			"\x1b[12~",
+			"\x1b[[B",
+			"\x1b[1;1Q",
+			"\x1b[57365u",
+		]) {
+			const expanded = await press(key);
+			expect(expanded).toContain(
+				ru ? "F2 ▾ Без изменений · 1" : "F2 ▾ Unchanged · 1",
+			);
+			expect(rowOf(expanded, "code-reviewer")).toBeLessThan(
+				rowOf(expanded, "architect"),
+			);
+			expect(expanded).toContain("demo/alpha");
+			expect(await press(key)).toEqual(details);
+		}
+		await panel.handleInput("\x1bOQ");
+		await panel.handleInput(enter);
+		await panel.handleInput(enter);
+		expect(existsSync(file)).toBe(false);
+		expect(await press()).toEqual(summary);
+		expect(await press(esc, enter, pgDown)).toEqual(details);
+		expect(await press(enter, esc)).toEqual(draft);
+	},
+);
 test.each(["ru", "en"] as const)(
 	"%s arrows keep visible agents and filtered model choices in place until the viewport edge",
 	async (lang) => {
@@ -11436,6 +11548,7 @@ test.each(["inline", "dialog"])(
 				"Project blocks provider other",
 			);
 			expect(blocked).not.toContain("Enter Select");
+			if (path === "dialog") expect(blocked).toContain("↑↓ Move");
 			expect(await press(enter)).toEqual(blocked);
 			panel.dispose();
 			policy([], ["demo/beta-plus"]);

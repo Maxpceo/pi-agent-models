@@ -528,6 +528,155 @@ const left = "\x1b[D",
 	right = "\x1b[C",
 	pgDown = "\x1b[6~",
 	pgUp = "\x1b[5~";
+const f2 = "\x1bOQ";
+
+test.each(["ru", "en"] as const)(
+	"%s named preset activation keeps focus on its own scope on the last card",
+	async (lang) => {
+		const { press, size } = await setup(
+			lang,
+			JSON.stringify({
+				...active,
+				presets: { p: original, q: { ...original, name: "Orion" } },
+			}),
+			{},
+			2,
+		);
+		Object.assign(size, { w: 38, h: 16 });
+		await press(...library, end, up, up, up, up);
+		for (const label of lang === "ru"
+			? ["Отключить постоянный набор", "Отключить временный набор"]
+			: ["Disable permanent preset", "Disable temporary preset"]) {
+			const preview = await press(enter);
+			expect(preview).toContain("Orion");
+			expect(preview).not.toContain("↑↓");
+			expect(preview).not.toContain("F2");
+			expect(await press(f2)).toEqual(preview);
+			const saved = await press(enter);
+			expect(saved).toContain("Orion");
+			expect(cardRows(saved)).toContain(`› ${label}`);
+			await press(down);
+		}
+	},
+);
+
+test.each(["ru", "en"] as const)(
+	"%s F2 folds only identical launch details, not the preset draft grid or review summary",
+	async (lang) => {
+		const { press, size, read, panel, frame } = await setup(
+			lang,
+			JSON.stringify(active),
+			{ catalog: { reviewer: "strong", architect: "strong" } },
+			2,
+		);
+		Object.assign(size, { w: 160, h: 49 });
+		const same = lang === "ru" ? "Без изменений" : "Unchanged";
+		const save = lang === "ru" ? "Сохранить изменения" : "Save changes";
+		const draft = await press(
+			...library,
+			...editV2,
+			enter,
+			end,
+			enter,
+			down,
+			enter,
+			end,
+			enter,
+			...apply,
+			home,
+		);
+		expect(draft).toContain(`F2 ▸ ${same} · 1`);
+		expect(draft.split("reviewer")).toHaveLength(2);
+		expect(draft.split("architect")).toHaveLength(3);
+		expect(draft).toContain(`› ${save}`);
+		const expanded = await press(f2);
+		expect(expanded).toContain(`F2 ▾ ${same} · 1`);
+		expect(expanded.lastIndexOf("reviewer")).toBeGreaterThan(
+			expanded.lastIndexOf("architect"),
+		);
+		expect(await press("\x1b[12~")).toEqual(draft);
+		const review = await press(enter);
+		expect(review).toContain(`Enter ${save}`);
+		expect(review).not.toContain("↑↓");
+		expect(review).toContain(`▸ ${same} · 1`);
+		await panel.handleInput("\x1b[57365u");
+		await panel.handleInput(enter);
+		expect(frame()).toContain(`▾ ${same} · 1`);
+		expect(read()).toEqual(active);
+		expect(await press(esc)).toEqual(draft);
+	},
+);
+
+test("activation and single model keep source changes and warnings above expandable unchanged roles", async () => {
+	const { press, size } = await setup(
+		"en",
+		JSON.stringify({ ...active, permanent: null }),
+		{
+			catalog: {
+				stable: "strong",
+				invalid: "strong",
+				equal: "strong",
+				architect: "strong",
+			},
+			assignments: {
+				session: {
+					roles: {
+						stable: { model: "demo/alpha", thinking: "low" },
+						invalid: { model: "demo/plain", thinking: "high" },
+					},
+				},
+				project: {
+					roles: { equal: { model: "demo/alpha", thinking: "high" } },
+				},
+			},
+		},
+		2,
+	);
+	Object.assign(size, { w: 160, h: 49 });
+	for (const path of [
+		[...library, ...firstCardV2, enter],
+		[esc, esc, "\t", down, down, enter, enter, enter, end, enter],
+	]) {
+		const preview = await press(...path);
+		expect(preview).toContain("› Confirm");
+		expect(preview).not.toContain("↑↓");
+		expect(preview).toContain("F2 ▸ Unchanged · 1");
+		expect(preview).not.toContain("stable");
+		expect(preview).toContain("invalid");
+		expect(preview).toContain("Incompatible Thinking");
+		expect(preview).toContain("equal");
+		expect(preview).toContain("architect");
+		const details = await press(f2);
+		expect(details.indexOf("stable")).toBeGreaterThan(
+			details.indexOf("architect"),
+		);
+		expect(await press(f2)).toEqual(preview);
+	}
+});
+
+test("deletion keeps both choices and requires a visible summary after paging expanded details", async () => {
+	const initial = { ...active, permanent: null };
+	const { press, size, read, panel } = await setup(
+		"en",
+		JSON.stringify(initial),
+		{ catalog: { architect: "strong", reviewer: "strong", helper: "strong" } },
+		2,
+	);
+	Object.assign(size, { w: 38, h: 16 });
+	const preview = await press(...library, ...deleteV2, down);
+	for (const label of ["↑↓", "› Delete", "F2"])
+		expect(preview).toContain(label);
+	const page = await press(f2, pgDown);
+	for (const label of ["Show focus", "PgUp/PgDn"])
+		expect(page).toContain(label);
+	await panel.handleInput(enter);
+	await panel.handleInput(enter);
+	expect(read()).toEqual(initial);
+	expect(await press(f2)).toEqual(preview);
+	expect(await press(f2, pgDown, f2)).toEqual(preview);
+	expect(await press(enter)).toContain("Preset deleted");
+});
+
 test("single model stored permanent choice can be disabled independently while paused", async () => {
 	const { press, read } = await setup(
 		"en",
@@ -1522,7 +1671,7 @@ test("temporary preset role exceptions remain visible when group Thinking change
 	size.w = 104;
 	size.h = 36;
 	await press(...library, ...temporaryV2, enter, enter);
-	expect(await press(...editV2)).toContain("› Edit");
+	expect(await press(down)).toContain("› Edit");
 	const summary = await press(
 		enter,
 		enter,
@@ -1547,7 +1696,8 @@ test("temporary selection is identified in edit and masked permanent activation 
 	const receipt = await press(...library, ...temporaryV2, enter, enter);
 	expect(receipt).toContain("This session only");
 	expect(read().permanent).toBeNull();
-	const edit = await press(...editV2, enter);
+	expect(receipt).toContain("› Disable temporary preset");
+	const edit = await press(down, enter);
 	expect(edit).toContain("Active in: This session only");
 	const summary = await press(esc, up, up, enter);
 	expect(summary).toContain("Disable temporary preset");
@@ -2271,6 +2421,7 @@ test("preview separates per-field session Pi, fixed equal values and the stored 
 		enter,
 		down,
 		enter,
+		f2,
 	);
 	expect(frame).toContain("Pi default · Agent in preset");
 	expect(frame).toContain("Agent in preset");
@@ -2629,6 +2780,7 @@ test("new policy on single-model confirmation keeps the same draft, but locks th
 	const stale = await press(enter);
 	expect(stale).toContain("🔒 Project blocks this model");
 	expect(stale).not.toContain("Enter Confirm");
+	expect(stale).not.toContain("↑↓");
 	const locked = await press(esc, home, down, enter);
 	expect(locked).toContain("› ✓ demo/plain");
 	expect(locked).toContain("🔒 Project blocks this model");

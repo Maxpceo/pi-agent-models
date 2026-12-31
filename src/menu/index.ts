@@ -53,6 +53,7 @@ import {
 } from "./terminal.js";
 
 const { pad, ellipsize, wrapNotice } = editorText;
+const f2 = "\x1bOQ";
 
 // Normalize legacy, application-cursor, Kitty and modifyOtherKeys sequences
 // once. Modified keys and release events must not trigger plain actions.
@@ -60,8 +61,9 @@ function decodeKey(data: string) {
 	if (data === "\n" || data === "\x1bOM") return "\r";
 	if (data === "\x1b" || !data.startsWith("\x1b")) return data;
 	const sequence = data.slice(1);
+	if (sequence === "[[B" || sequence === "[12~") return f2;
 	const page = /^\[\[?([145678])(?:;(\d+)(?::[12])?)?~$/.exec(sequence);
-	const arrow = /^(?:O|\[(?:1(?:;(\d+)(?::[12])?)?)?)([ABCDFH])$/.exec(
+	const arrow = /^(?:O|\[(?:1(?:;(\d+)(?::[12])?)?)?)([ABCDFHQ])$/.exec(
 		sequence,
 	);
 	const kitty = /^\[(\d+)(?::\d*){0,2}(?:;(\d+)(?::[12])?)?u$/.exec(sequence);
@@ -76,6 +78,8 @@ function decodeKey(data: string) {
 	const n = Number(kitty?.[1] ?? other?.[2]);
 	if (modifiers === 4 && n === 117) return "\x15";
 	if (modifiers) return;
+	if (n === 57365 || arrow?.[2] === "Q")
+		return /:2[Qu]$/.test(sequence) ? undefined : f2;
 	if (page)
 		return page[1] === "5"
 			? pgUp
@@ -398,6 +402,17 @@ const differs = (item: Editor["members"][number]) =>
 			b = item.proposed[key];
 		return a.scope !== b.scope || a.source !== b.source || a.value !== b.value;
 	});
+const unchangedDetail = (member: Editor["members"][number]) =>
+	!differs(member) &&
+	!member.current.reason &&
+	!member.proposed.reason &&
+	!member.current.restriction &&
+	!member.proposed.restriction &&
+	fields.every(
+		(k) =>
+			member.before[k] === member.assignment[k] &&
+			member.current[k].preset === member.proposed[k].preset,
+	);
 const removed = (item: Editor["members"][number]) =>
 	fields.some(
 		(k) => item.before[k] !== undefined && item.assignment[k] === undefined,
@@ -1308,9 +1323,11 @@ export function bindMenu(operations: Operations) {
 			// A fresh refusal can be longer than either initial restriction. Keep
 			// its space on movement, not its authority over other methods.
 			let defaultNotice: ReturnType<typeof defaultIssue>;
+			let showUnchanged = false;
 			function startSave() {
 				// Keep the refusal on the card until the user asks for a fresh summary.
 				if (status === shownStatus) status = undefined;
+				showUnchanged = false;
 				dialog = "save";
 			}
 			function change(card: Editor, key: string, visible: boolean) {
@@ -1665,6 +1682,12 @@ export function bindMenu(operations: Operations) {
 					cut(width >= 128 && H >= 46 ? t.limit : t.enlarge),
 				];
 				const pager = "PgUp/PgDn";
+				const moveHint = wide ? `↑↓ ${t.move}  ` : "↑↓ ";
+				const reviewMove =
+					restoring ||
+					(dialog === "member" && editor && editor.members.length > 1)
+						? moveHint
+						: "";
 				const bar = "─".repeat(w);
 				function queryBar(value: string, placeholder: string) {
 					if (!value) return pair(`⌕ ${ellipsize(placeholder, w - 5)}`, "/", w);
@@ -1758,13 +1781,24 @@ export function bindMenu(operations: Operations) {
 					confirmed = true;
 					return footer(summary, [hint]);
 				}
-				function review(summary: string[], sections: Section[], fits = true) {
+				function review(
+					summary: string[],
+					sections: Section[],
+					fits = true,
+					unchanged?: { start: number; count: number },
+				) {
 					const pages: string[][] = [];
-					const capacity = h - 1;
+					const disclosure = unchanged?.count
+						? [
+								`F2 ${showUnchanged ? "▾" : "▸"} ${t.unchanged} · ${unchanged.count}`,
+							]
+						: [];
+					const capacity = h - 1 - disclosure.length;
 
 					let valid = true,
 						separate = false;
-					for (const { label, value, diagnostic } of sections) {
+					for (const [index, section] of sections.entries()) {
+						const { label, value, diagnostic } = section;
 						// An unreadable diagnostic path must not suppress the cause on a blocked frame.
 						const title = exactRows(...label.split("\n")),
 							text =
@@ -1774,6 +1808,9 @@ export function bindMenu(operations: Operations) {
 							valid = false;
 							break;
 						}
+						// Validate even folded rows before authorizing a summary.
+						if (unchanged?.count && !showUnchanged && index >= unchanged.start)
+							continue;
 						const step = capacity - title.length;
 						if (text.length > step) {
 							separate = true;
@@ -1799,6 +1836,7 @@ export function bindMenu(operations: Operations) {
 						page = Math.min(page, total);
 						hidden = true;
 						return footer(pages[page - 1] ?? [], [
+							...disclosure,
 							`Enter ${t.summary}  ${t.back}  ${pager} ${page}/${total}`.replace(
 								`  ${t.back}  `,
 								w < 40 ? "  " : `  ${t.back}  `,
@@ -1811,7 +1849,7 @@ export function bindMenu(operations: Operations) {
 						if (dialog === "save") shownStatus = status;
 						return footer([...enlarge(), ...summary], [pager]);
 					}
-					const action = `Enter ${intent}`;
+					const action = `${reviewMove}Enter ${intent}`;
 					const hint =
 						measure(`${action}  ${t.back} ${pager}`) <= w
 							? `${action}  ${t.back}`
@@ -1954,7 +1992,15 @@ export function bindMenu(operations: Operations) {
 							label: `${ellipsize(name, 22)} · ${t.forecast} · ${fieldName(f.key)}`,
 							value: `${f.label} · ${f.source}`,
 						});
-					const roster = card.members.map((m, i) => {
+					const changed: typeof card.members = [],
+						stable: typeof card.members = [];
+					for (const member of card.members) {
+						if (unchangedDetail(member)) stable.push(member);
+						else changed.push(member);
+					}
+					const unchanged = { start: 0, count: stable.length };
+					const roster = [...changed, ...stable].map((m, i) => {
+						if (i === changed.length) unchanged.start = sections.length;
 						const id = `${t.card} ${i + 1}/${card.members.length}`;
 						const { byField, overrides } = memberData(card, m);
 						sections.push({ label: id, value: m.role });
@@ -2041,7 +2087,7 @@ export function bindMenu(operations: Operations) {
 					);
 					if (!resultRows) return enlarge();
 					const full = [...header, ...resultRows, ...members, command];
-					if (full.length < h) return review(full, sections);
+					if (full.length < h) return review(full, sections, true, unchanged);
 					const compactHeading = exactRows(
 						`${card.name}${count ? ` · ${wide ? "" : t.launchImpact + " "}${count}` : ""}`,
 						...(v2 && card.activePreset ? [permanent(card.activePreset)] : []),
@@ -2095,7 +2141,7 @@ export function bindMenu(operations: Operations) {
 						...compactMembers,
 						command,
 					];
-					if (brief.length < h) return review(brief, sections);
+					if (brief.length < h) return review(brief, sections, true, unchanged);
 					if (v2 && card.activePreset) return enlarge();
 					const short = [
 						...core,
@@ -2111,7 +2157,12 @@ export function bindMenu(operations: Operations) {
 					const label = removed(m) ? t.undo : t.resetField;
 					const title = `› ${label} · ${m.role}`;
 					if (retryRefresh)
-						return viewport([cut(title)], lines(...diagnostics), 0, t.back);
+						return viewport(
+							[cut(title)],
+							lines(...diagnostics),
+							0,
+							`${reviewMove}${t.back}`,
+						);
 					if (!next)
 						return [
 							cut(identity(card)),
@@ -2126,7 +2177,7 @@ export function bindMenu(operations: Operations) {
 								...labels(next.proposed, card.name),
 							),
 							0,
-							t.back,
+							`${reviewMove}${t.back}`,
 						);
 					if (!v2 && card.activePreset) {
 						const rows = exactRows(
@@ -2137,7 +2188,9 @@ export function bindMenu(operations: Operations) {
 								(k) => `${fieldName(k)}: ${display(next.assignment[k])}`,
 							),
 						);
-						return rows ? decision(rows, selectHint) : enlarge();
+						return rows
+							? decision(rows, `${reviewMove}Enter ${t.select}  ${t.back}`)
+							: enlarge();
 					}
 					const after = next.proposed;
 					const id = `${t.card} ${choice + 1}/${card.members.length}`;
@@ -2200,7 +2253,7 @@ export function bindMenu(operations: Operations) {
 					);
 				}
 				const selectHint = wide
-					? `↑↓ ${t.move}  Enter ${t.select}  ${t.back}`
+					? `${moveHint}Enter ${t.select}  ${t.back}`
 					: t.pick;
 				function configureView() {
 					const settingsTitle = t.settings.slice(4);
@@ -2483,7 +2536,7 @@ export function bindMenu(operations: Operations) {
 							explanation = [...wrap(pair, w, true), ...explanation];
 						}
 						const blockedChoice = choice === 1 && disabled;
-						let hint = blockedChoice ? t.back : selectHint;
+						let hint = blockedChoice ? `${moveHint}${t.back}` : selectHint;
 						if (
 							disabled &&
 							lines(scope, ...prompt, ...items.map((s) => `  ${s}`)).length +
@@ -4233,6 +4286,18 @@ export function bindMenu(operations: Operations) {
 					page = Math.max(0, Math.min(total, page + (key === pgDown ? 1 : -1)));
 					confirmed = false;
 					redraw();
+					return;
+				}
+				if (key === f2 && (!presets || settings)) {
+					if (
+						dialog === "save" &&
+						page &&
+						editor?.members.some(unchangedDetail)
+					) {
+						showUnchanged = !showUnchanged;
+						confirmed = false;
+						redraw();
+					}
 					return;
 				}
 				if (dialog === "save" && key !== enter && key !== esc) return;

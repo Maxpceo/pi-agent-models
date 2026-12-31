@@ -68,6 +68,35 @@ function itemChanged(d, item) {
 function active(card) {
     return (card.proposedPreset?.kind === "named" && card.proposedPreset.id === card.id);
 }
+// Impact counts only value changes. Equal values can still change their source.
+function unchanged(plan, row) {
+    const { current, proposed } = row;
+    if (row.masked?.length ||
+        current.reason ||
+        proposed.reason ||
+        "restriction" in current ||
+        "restriction" in proposed)
+        return false;
+    return fields.every((field) => {
+        const a = current[field], b = proposed[field];
+        if (a.value === null ||
+            a.value !== b.value ||
+            a.source !== b.source ||
+            a.scope !== b.scope ||
+            a.preset !== b.preset ||
+            (plan.kind === "preset" && plan.fileNotice && a.source === "unset"))
+            return false;
+        if (!a.preset)
+            return true;
+        const before = plan.activePreset, after = plan.proposedPreset;
+        return (before?.scope === after?.scope &&
+            (a.preset !== "named" ||
+                (before?.kind === "named" &&
+                    after?.kind === "named" &&
+                    before.id === after.id &&
+                    before.name === after.name)));
+    });
+}
 function source(t, f, group, preset) {
     const pi = f.source === "unset" || f.source.endsWith("-pi");
     const owner = f.source.startsWith("group")
@@ -171,7 +200,7 @@ function cardActions(lib, id, v2, opened) {
     const list = [];
     if (v2)
         for (const change of toggles(lib, id))
-            list.push({ kind: "switch", change });
+            list.push({ kind: "switch", change, id });
     list.push({ kind: "edit", id }, { kind: "more", id });
     if (opened)
         list.push({ kind: "rename", id }, { kind: "copy", id }, { kind: "delete", id });
@@ -456,6 +485,11 @@ export function presetMenu(session, request, translate, warning, back, mode) {
         if (!mode)
             await load();
         if (result === "saved" && previous) {
+            const { change } = plan;
+            if (library && "id" in change && change.id != null)
+                cursor = Math.max(0, actions(library, v2).findIndex((a) => a.kind === "switch" &&
+                    a.id === change.id &&
+                    a.change.scope === change.scope));
             receipt = (t) => {
                 const { title, effective, advice } = outcome(t, plan, previous);
                 return [
@@ -830,7 +864,21 @@ export function presetMenu(session, request, translate, warning, back, mode) {
                 filter(d, query);
         }
     }
+    const expandedForecasts = new WeakSet();
+    let foldable;
+    function forecastContext() {
+        if (discard !== undefined || name || item)
+            return;
+        return deletion ?? activation ?? (draft?.reviewing ? draft.card : draft);
+    }
     function input(key, visible) {
+        if (key === "\x1bOQ") {
+            if (foldable && foldable === forecastContext()) {
+                if (!expandedForecasts.delete(foldable))
+                    expandedForecasts.add(foldable);
+            }
+            return;
+        }
         if (key === pgDown || key === pgUp) {
             if (!name) {
                 const next = Math.max(0, Math.min(max, (page ?? origin) + (key === pgDown ? step : -step)));
@@ -991,7 +1039,8 @@ export function presetMenu(session, request, translate, warning, back, mode) {
         const hint = (label = t.select, clear = false) => {
             const command = `Enter ${label}`;
             const back = clear ? `Esc ${t.clear}` : t.back;
-            const full = `↑↓ ${wide ? `${t.move}  ` : ""}${command}  ${back}`;
+            const move = activation || draft?.reviewing ? "" : wide ? `↑↓ ${t.move}  ` : "↑↓ ";
+            const full = `${move}${command}  ${back}`;
             if (measure(full) <= w)
                 return full;
             return measure(`${command}  ${back}`) <= w
@@ -1261,40 +1310,64 @@ export function presetMenu(session, request, translate, warning, back, mode) {
             const reason = first && second ? warning(first.proposed, false)[0] : undefined;
             return { problems, reason };
         }
+        foldable = undefined;
+        let disclosure = "", shortDisclosure = "", boundary = -1;
+        function forecastRows(plan, show) {
+            const rows = plan.kind === "preset"
+                ? plan.groups.flatMap(({ name, roles }) => roles.map((row) => ({ ...row, group: name })))
+                : plan.rows;
+            const same = [];
+            for (const row of rows) {
+                if (unchanged(plan, row))
+                    same.push(row);
+                else
+                    show(row);
+            }
+            if (!same.length)
+                return;
+            foldable = forecastContext();
+            const open = foldable && expandedForecasts.has(foldable);
+            boundary = body.length;
+            const toggle = `${foldable ? "F2 " : ""}${open ? "▾" : "▸"}`;
+            disclosure = `${toggle} ${t.unchanged} · ${same.length}`;
+            shortDisclosure = `${toggle} ${same.length}`;
+            write(disclosure, "accent", "group");
+            if (open)
+                same.forEach(show);
+        }
         function forecast(card) {
             body.push(divider);
             write(t.savedLaunch, "accent");
             if (!v2 && card.activePreset)
                 write(t.presetProtocol, "warn");
-            for (const group of card.groups)
-                for (const row of group.roles) {
-                    write(row.role, "accent", "group");
-                    for (const field of fields) {
-                        const label = field === "model" ? t.model : "Thinking";
-                        const before = row.current[field], after = row.proposed[field];
-                        const fieldText = (value, preset) => [
-                            value.value,
-                            card.fileNotice && value.source === "unset"
-                                ? t.unknown
-                                : source(t, value, group.name, preset),
-                        ]
-                            .filter(Boolean)
-                            .join(" · ");
-                        const a = fieldText(before, card.activePreset), b = fieldText(after, card.proposedPreset);
-                        const tone = field === "model" ? "ink" : "violet";
-                        const cell = Math.floor((w - 14) / 2);
-                        if (wide && measure(a) < cell && measure(b) <= cell) {
-                            write(pad("", 14) + pad(t.current, cell) + t.forecast, "sub");
-                            write(pad(label, 14) + pad(a, cell) + b, tone);
-                        }
-                        else {
-                            write(`${label} · ${t.current} → ${t.forecast}`, "sub");
-                            write(`${a} → ${b}`, tone);
-                        }
+            forecastRows(card, (row) => {
+                write(row.role, "accent", "group");
+                for (const field of fields) {
+                    const label = field === "model" ? t.model : "Thinking";
+                    const before = row.current[field], after = row.proposed[field];
+                    const fieldText = (value, preset) => [
+                        value.value,
+                        card.fileNotice && value.source === "unset"
+                            ? t.unknown
+                            : source(t, value, row.group, preset),
+                    ]
+                        .filter(Boolean)
+                        .join(" · ");
+                    const a = fieldText(before, card.activePreset), b = fieldText(after, card.proposedPreset);
+                    const tone = field === "model" ? "ink" : "violet";
+                    const cell = Math.floor((w - 14) / 2);
+                    if (wide && measure(a) < cell && measure(b) <= cell) {
+                        write(pad("", 14) + pad(t.current, cell) + t.forecast, "sub");
+                        write(pad(label, 14) + pad(a, cell) + b, tone);
                     }
-                    for (const msg of warning(row.proposed, true))
-                        write(msg, "warn");
+                    else {
+                        write(`${label} · ${t.current} → ${t.forecast}`, "sub");
+                        write(`${a} → ${b}`, tone);
+                    }
                 }
+                for (const msg of warning(row.proposed, true))
+                    write(msg, "warn");
+            });
         }
         function summary(d) {
             const { card } = d, rename = card.operation === "rename";
@@ -1526,8 +1599,9 @@ export function presetMenu(session, request, translate, warning, back, mode) {
             for (const msg of diagnostics(d.card).problems)
                 write(msg, "warn");
         }
-        function roleDetails({ rows, activePreset, proposedPreset, }) {
-            for (const row of rows) {
+        function roleDetails(plan) {
+            const { activePreset, proposedPreset } = plan;
+            forecastRows(plan, (row) => {
                 write(row.role, "accent", "group");
                 for (const key of fields) {
                     const show = (f, preset) => (f.value ?? t.unknown) + " · " + source(t, f, row.group, preset);
@@ -1538,7 +1612,7 @@ export function presetMenu(session, request, translate, warning, back, mode) {
                 }
                 for (const msg of warning(row.proposed, true))
                     write(msg, "warn");
-            }
+            });
         }
         const scopeName = (v) => (v === "personal" ? t.mine : t.temporary);
         const masked = library?.pause || library?.activePreset?.scope === "session";
@@ -1842,6 +1916,8 @@ export function presetMenu(session, request, translate, warning, back, mode) {
         origin = Math.min(focus, max, Math.max(previous, until - room));
         if (context)
             origins.set(context, origin);
+        if (foldable && page !== undefined && page > max)
+            page = max === origin ? undefined : max;
         const offsetY = page ?? origin;
         if (confirm && until > room)
             return {
@@ -1849,12 +1925,19 @@ export function presetMenu(session, request, translate, warning, back, mode) {
                 confirmed: false,
             };
         const range = `PgUp/PgDn ${offsetY + 1}–${Math.min(body.length, offsetY + room)}/${body.length}`;
+        const offscreen = foldable && (boundary < offsetY || boundary >= offsetY + room);
         if (compactDeletion && max)
             keys = "↑↓ Enter Esc PgUp/PgDn";
-        if (!compactDeletion)
-            head.push(max
-                ? text(pair("─".repeat(Math.max(0, w - measure(range) - 1)), range, w), "sub")
-                : divider);
+        if (!compactDeletion) {
+            const space = w - measure(range) - 1;
+            const hint = offscreen
+                ? measure(disclosure) <= space
+                    ? disclosure
+                    : shortDisclosure
+                : "";
+            const rule = hint + "─".repeat(Math.max(0, space - measure(hint)));
+            head.push(max ? text(pair(rule, range, w), "sub") : divider);
+        }
         const visible = body.slice(offsetY, offsetY + room);
         // The complete summary must precede its command, even when details continue below.
         if (confirm && draft && discard === undefined && page === undefined) {
@@ -1866,10 +1949,15 @@ export function presetMenu(session, request, translate, warning, back, mode) {
         }
         if (page !== undefined)
             keys = `Enter ${t.focus}  ${t.back}`;
-        else if (locked) {
+        else if (locked && !activation) {
             const clear = picker?.query || single?.pick?.query;
             keys = `↑↓  ${clear ? `Esc ${t.clear}` : t.back}`;
         }
+        if (compactDeletion && offscreen)
+            keys +=
+                measure(keys + shortDisclosure) + 2 <= w
+                    ? `  ${shortDisclosure}`
+                    : "  F2";
         return {
             view: [...head, ...visible, listKeys(keys)],
             confirmed: confirm && page === undefined,
