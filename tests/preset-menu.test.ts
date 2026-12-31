@@ -57,7 +57,12 @@ async function setup(
 		`${createHash("sha256").update(cwd).digest("hex")}.json`,
 	);
 	if (raw) writeFileSync(file, raw);
-	const defaults = { model: "demo/alpha", thinking: "low", offline: false };
+	const defaults = {
+		model: "demo/alpha",
+		thinking: "low",
+		offline: false,
+		plainLevels: ["off"],
+	};
 	const app = wire(
 		async (actions, target) => {
 			if (defaults.offline) return null;
@@ -68,8 +73,10 @@ async function setup(
 					? actions.thinking.value
 					: defaults.thinking;
 			const proof = await mockFacts({ model, thinking })(actions, target);
+			if (proof && model === "openai-codex/gpt-5.3-codex")
+				return { ...proof, supported: ["off", "medium", "xhigh"] };
 			return proof && model === "demo/plain"
-				? { ...proof, supported: ["off"] }
+				? { ...proof, supported: defaults.plainLevels }
 				: proof;
 		},
 		async () => ["demo/alpha", "demo/plain"],
@@ -94,6 +101,7 @@ async function setup(
 	};
 	return {
 		file,
+		languageFile: join(profile, "agent-models/settings.json"),
 		cwd,
 		defaults,
 		panel,
@@ -110,7 +118,7 @@ test("Presets opens from Sections and prepares a personal snapshot without savin
 	expect(await press(home, enter)).toContain("From current settings");
 	expect(await press(enter)).toContain("Preset name");
 	expect(await press(enter, "Atlas", enter)).toContain("architect");
-	const summary = await press(home, down);
+	const summary = await press(home, down, enter);
 	expect(summary).toContain("Saving does not activate a preset");
 	expect(summary).toContain("My settings");
 	expect(summary).toContain("› Save changes");
@@ -319,11 +327,14 @@ test.each([
 	{ name: releaseTeam, expanded: false },
 	{ name: team.repeat(4), expanded: true },
 ])(
-	"v2 keeps the name and commands visible on the first choice at 38×16 (expanded: $expanded)",
+	"v2 keeps the name and commands visible from either direction at 38×16 (expanded: $expanded)",
 	async ({ name, expanded }) => {
 		const { press, size } = await setup(
 			"en",
-			JSON.stringify({ ...active, presets: { p: { ...original, name } } }),
+			JSON.stringify({
+				...active,
+				presets: { p: { ...original, name }, q: original },
+			}),
 			{},
 			2,
 		);
@@ -345,6 +356,16 @@ test.each([
 		expect(frame).toContain("Agents 1");
 		expect(frame).toContain("Tab Sections");
 		expect(frame).toContain("PgUp/PgDn");
+		const last = await press(...commands.map(() => down), up);
+		expect(compact(last)).toContain(compact(name));
+		const rows = cardRows(last);
+		const first = rows.indexOf("  Disable permanent preset");
+		expect(first).toBeGreaterThanOrEqual(0);
+		expect(rows.slice(first, first + commands.length)).toEqual(
+			commands.map((s, i) =>
+				i === commands.length - 1 ? `›${s.slice(1)}` : s.replace("›", " "),
+			),
+		);
 	},
 );
 test("v2 keeps the expanded card visible after a language change at 38×16", async () => {
@@ -372,7 +393,8 @@ test("v2 keeps the expanded card visible after a language change at 38×16", asy
 		"    Удалить",
 	]);
 	expect(compact(frame)).toContain(compact(name));
-	expect(await press(pgUp, pgUp)).toContain(notice);
+	expect(await press(pgUp, pgUp)).toContain("＋ Создать пресет");
+	expect(await press(pgUp)).toContain(notice);
 	expect(await press(enter)).toEqual(frame);
 });
 test.each([team, releaseTeam])(
@@ -477,6 +499,7 @@ test.each(["ru", "en"] as const)(
 		expect(frame).toContain(lang === "ru" ? "постоянно" : "selected");
 		expect(frame).toContain(lang === "ru" ? "временно" : "temporarily");
 		expect(frame).toContain(lang === "ru" ? "Отмена" : "Cancel");
+		expect(frame).toContain("↑↓ ←→");
 		await press(esc);
 		expect(read()).toEqual(active);
 	},
@@ -506,6 +529,155 @@ const left = "\x1b[D",
 	right = "\x1b[C",
 	pgDown = "\x1b[6~",
 	pgUp = "\x1b[5~";
+const f2 = "\x1bOQ";
+
+test.each(["ru", "en"] as const)(
+	"%s named preset activation keeps focus on its own scope on the last card",
+	async (lang) => {
+		const { press, size } = await setup(
+			lang,
+			JSON.stringify({
+				...active,
+				presets: { p: original, q: { ...original, name: "Orion" } },
+			}),
+			{},
+			2,
+		);
+		Object.assign(size, { w: 38, h: 16 });
+		await press(...library, end, up, up, up, up);
+		for (const label of lang === "ru"
+			? ["Отключить постоянный набор", "Отключить временный набор"]
+			: ["Disable permanent preset", "Disable temporary preset"]) {
+			const preview = await press(enter);
+			expect(preview).toContain("Orion");
+			expect(preview).not.toContain("↑↓");
+			expect(preview).not.toContain("F2");
+			expect(await press(f2)).toEqual(preview);
+			const saved = await press(enter);
+			expect(saved).toContain("Orion");
+			expect(cardRows(saved)).toContain(`› ${label}`);
+			await press(down);
+		}
+	},
+);
+
+test.each(["ru", "en"] as const)(
+	"%s F2 folds only identical launch details, not the preset draft grid or review summary",
+	async (lang) => {
+		const { press, size, read, panel, frame } = await setup(
+			lang,
+			JSON.stringify(active),
+			{ catalog: { reviewer: "strong", architect: "strong" } },
+			2,
+		);
+		Object.assign(size, { w: 160, h: 49 });
+		const same = lang === "ru" ? "Без изменений" : "Unchanged";
+		const save = lang === "ru" ? "Сохранить изменения" : "Save changes";
+		const draft = await press(
+			...library,
+			...editV2,
+			enter,
+			end,
+			enter,
+			down,
+			enter,
+			end,
+			enter,
+			...apply,
+			home,
+		);
+		expect(draft).toContain(`F2 ▸ ${same} · 1`);
+		expect(draft.split("reviewer")).toHaveLength(2);
+		expect(draft.split("architect")).toHaveLength(3);
+		expect(draft).toContain(`› ${save}`);
+		const expanded = await press(f2);
+		expect(expanded).toContain(`F2 ▾ ${same} · 1`);
+		expect(expanded.lastIndexOf("reviewer")).toBeGreaterThan(
+			expanded.lastIndexOf("architect"),
+		);
+		expect(await press("\x1b[12~")).toEqual(draft);
+		const review = await press(enter);
+		expect(review).toContain(`Enter ${save}`);
+		expect(review).not.toContain("↑↓");
+		expect(review).toContain(`▸ ${same} · 1`);
+		await panel.handleInput("\x1b[57365u");
+		await panel.handleInput(enter);
+		expect(frame()).toContain(`▾ ${same} · 1`);
+		expect(read()).toEqual(active);
+		expect(await press(esc)).toEqual(draft);
+	},
+);
+
+test("activation and single model keep source changes and warnings above expandable unchanged roles", async () => {
+	const { press, size } = await setup(
+		"en",
+		JSON.stringify({ ...active, permanent: null }),
+		{
+			catalog: {
+				stable: "strong",
+				invalid: "strong",
+				equal: "strong",
+				architect: "strong",
+			},
+			assignments: {
+				session: {
+					roles: {
+						stable: { model: "demo/alpha", thinking: "low" },
+						invalid: { model: "demo/plain", thinking: "high" },
+					},
+				},
+				project: {
+					roles: { equal: { model: "demo/alpha", thinking: "high" } },
+				},
+			},
+		},
+		2,
+	);
+	Object.assign(size, { w: 160, h: 49 });
+	for (const path of [
+		[...library, ...firstCardV2, enter],
+		[esc, esc, "\t", down, down, enter, enter, enter, end, enter],
+	]) {
+		const preview = await press(...path);
+		expect(preview).toContain("› Confirm");
+		expect(preview).not.toContain("↑↓");
+		expect(preview).toContain("F2 ▸ Unchanged · 1");
+		expect(preview).not.toContain("stable");
+		expect(preview).toContain("invalid");
+		expect(preview).toContain("Incompatible Thinking");
+		expect(preview).toContain("equal");
+		expect(preview).toContain("architect");
+		const details = await press(f2);
+		expect(details.indexOf("stable")).toBeGreaterThan(
+			details.indexOf("architect"),
+		);
+		expect(await press(f2)).toEqual(preview);
+	}
+});
+
+test("deletion keeps both choices and requires a visible summary after paging expanded details", async () => {
+	const initial = { ...active, permanent: null };
+	const { press, size, read, panel } = await setup(
+		"en",
+		JSON.stringify(initial),
+		{ catalog: { architect: "strong", reviewer: "strong", helper: "strong" } },
+		2,
+	);
+	Object.assign(size, { w: 38, h: 16 });
+	const preview = await press(...library, ...deleteV2, down);
+	for (const label of ["↑↓", "› Delete", "F2"])
+		expect(preview).toContain(label);
+	const page = await press(f2, pgDown);
+	for (const label of ["Show focus", "PgUp/PgDn"])
+		expect(page).toContain(label);
+	await panel.handleInput(enter);
+	await panel.handleInput(enter);
+	expect(read()).toEqual(initial);
+	expect(await press(f2)).toEqual(preview);
+	expect(await press(f2, pgDown, f2)).toEqual(preview);
+	expect(await press(enter)).toContain("Preset deleted");
+});
+
 test("single model stored permanent choice can be disabled independently while paused", async () => {
 	const { press, read } = await setup(
 		"en",
@@ -526,6 +698,762 @@ test("single model stored permanent choice can be disabled independently while p
 	expect(await press(end, up)).toContain("› Resume");
 });
 const singleKeys = ["\t", down, down, enter];
+const panelSizes = [
+	[38, 16],
+	[66, 20],
+	[83, 27],
+	[104, 36],
+	[160, 49],
+] as const;
+const screens = (["ru", "en"] as const).flatMap((lang) =>
+	panelSizes.map(([w, h]) => ({ lang, w, h })),
+);
+const visibleText = (frame: string) => frame.replace(/[│\s]+/gu, " ").trim();
+const withoutFocus = (frame: string) =>
+	frame
+		.split("\n")
+		.map((line) => (line.includes("Esc ") ? "" : line.replace("›", " ")));
+
+test.each(screens)(
+	"$lang $w×$h deletion: horizontal arrows only select at both steps",
+	async ({ lang, w, h }) => {
+		const raw = JSON.stringify(active);
+		const { press, panel, size, file, read } = await setup(lang, raw, {}, 2);
+		Object.assign(size, { w, h });
+		const ru = lang === "ru";
+		const cancel = ru ? "Отмена" : "Cancel";
+		const remove = ru ? "Удалить" : "Delete";
+		let summary = await press(...library, ...deleteV2);
+		for (const action of [ru ? "Продолжить" : "Continue", remove]) {
+			expect(summary).toContain(`› ${cancel}`);
+			const selected = await press(right);
+			expect(selected).toContain(`› ${action}`);
+			expect(selected).toContain("↑↓ ←→");
+			expect(await press(right)).toEqual(selected);
+			expect(await press(left)).toEqual(summary);
+			expect(await press(left)).toEqual(summary);
+			expect(await press(down)).toEqual(selected);
+			expect(await press(up)).toEqual(summary);
+			await panel.handleInput(right);
+			await panel.handleInput(enter);
+			expect(await press()).toEqual(selected);
+			expect(readFileSync(file, "utf8")).toBe(raw);
+			summary = await press(enter);
+		}
+		expect(read()).toEqual({ ...active, permanent: null, presets: {} });
+	},
+);
+
+test.each(["ru", "en"] as const)(
+	"%s preset draft arrows retain the editor and only Enter opens a cancellable review",
+	async (lang) => {
+		const { press, panel, file, frame, read } = await setup(
+			lang,
+			undefined,
+			{},
+			2,
+		);
+		const ru = lang === "ru";
+		const save = ru ? "› Сохранить изменения" : "› Save changes";
+		const reason = ru ? "Укажите имя пресета." : "Enter a preset name.";
+		const blank = await press(...library, enter, enter);
+		for (const text of [
+			"⌕",
+			ru ? "Название пресета" : "Preset name",
+			ru ? "Отмена" : "Cancel",
+			"◆",
+			"▾ strong",
+		])
+			expect(blank).toContain(text);
+		const locked = await press(down);
+		expect(withoutFocus(locked)).toEqual(withoutFocus(blank));
+		expect(locked).toContain(save);
+		expect(locked).toContain(reason);
+		expect(locked).not.toContain("Enter " + save.slice(2));
+		expect(await press(enter)).toBe(locked);
+		expect(withoutFocus(await press(down))).toEqual(withoutFocus(blank));
+		expect(await press(up, up)).toBe(blank);
+		const named = await press(enter, "Atlas", enter);
+		const focused = await press(down);
+		expect(withoutFocus(focused)).toEqual(withoutFocus(named));
+		expect(focused).toContain(save);
+		expect(focused).not.toContain(reason);
+		await panel.handleInput(enter);
+		await panel.handleInput(enter);
+		expect(existsSync(file)).toBe(false);
+		const review = frame();
+		expect(review).toContain("Enter " + save.slice(2));
+		expect(review).toContain(
+			ru
+				? "Сохранение не включает пресет"
+				: "Saving does not activate a preset",
+		);
+		expect(review).not.toContain("⌕");
+		expect(await press(esc)).toBe(focused);
+		expect(existsSync(file)).toBe(false);
+		expect(await press(enter)).toBe(review);
+		const receipt = await press(enter);
+		expect(withoutFocus(await press(down))).toEqual(withoutFocus(receipt));
+		expect(Object.values(read().presets).map((p) => p.name)).toEqual(["Atlas"]);
+	},
+);
+
+test.each(screens)(
+	"$lang $w×$h preset creation keeps the choices still as their hints change",
+	async ({ lang, w, h }) => {
+		const { press, size } = await setup(lang);
+		Object.assign(size, { w, h });
+		const choices = (frame: string) =>
+			frame
+				.split("\n")
+				.findIndex((line) =>
+					line.includes(
+						lang === "ru" ? "Из текущих настроек" : "From current settings",
+					),
+				);
+		const start = choices(await press(...library, enter));
+		expect(start).toBeGreaterThan(0);
+		for (const key of [down, down, down, up, up, up])
+			expect(choices(await press(key))).toBe(start);
+	},
+);
+
+test("preset editor does not scroll back when the previous agent is already visible", async () => {
+	const { press, size } = await setup("en", undefined, {
+		catalog: { architect: "strong", review: "strong", helper: "strong" },
+	});
+	size.w = 38;
+	size.h = 16;
+	const last = await press(...startEmpty, end);
+	expect(last).toContain("›   helper");
+	expect(last).toContain("review");
+	const previous = await press(up);
+	expect(previous).toContain("›   review");
+	expect(withoutFocus(previous)).toEqual(withoutFocus(last));
+});
+
+test.each(screens)(
+	"$lang $w×$h shows all available sections, library explanation and last preset actions",
+	async ({ lang, w, h }) => {
+		const ru = lang === "ru";
+		const { press, frame, size } = await setup(
+			lang,
+			JSON.stringify({
+				...active,
+				permanent: null,
+				roles: {
+					"code-reviewer": {
+						model: "openai-codex/gpt-5.3-codex",
+						thinking: "xhigh",
+					},
+				},
+			}),
+			{
+				catalog: {
+					architect: "strong",
+					"code-reviewer": "strong",
+					detective: "standard",
+					helper: "standard",
+					writer: "standard",
+					analyst: "cheap",
+					planner: "cheap",
+					documentation: "cheap",
+					reviewer: "cheap",
+					solo: null,
+				},
+				assignments: {
+					project: {
+						groups: {
+							strong: { model: "anthropic/claude-opus-4-6", thinking: "high" },
+						},
+					},
+				},
+			},
+			2,
+		);
+		Object.assign(size, { w, h });
+		const agents = ru ? "Агенты 10" : "Agents 10";
+		const presets = ru ? "Пресеты" : "Presets";
+		const all = ru ? "Одна модель для всех" : "One model for all";
+		const tabs =
+			w === 38 ? `${agents} · ${all}` : `${agents}    [ ${presets} ]    ${all}`;
+		const initial = frame();
+		expect
+			.soft(initial)
+			.toContain(
+				w === 38
+					? `${presets} · ${all}`
+					: `[ ${agents} ]    ${presets}    ${all}`,
+			);
+		expect(initial).toMatch(
+			/▾ strong[\s\S]*› {3}architect[\s\S]*high[\s\S]*code-reviewer[\s\S]*xhigh *◆/,
+		);
+		if (w === 38) {
+			expect
+				.soft(initial)
+				.toMatch(
+					/anthropic\/claude-opus-4-6 +high[\s\S]*code-reviewer[\s\S]*openai-codex\/gpt-5.3-codex◆ xhigh◆/,
+				);
+			const project = ru ? "Проект · strong" : "Project · strong";
+			expect(initial.split(project)).toHaveLength(3);
+			expect(
+				(await press(down)).split(ru ? "Мои настройки" : "My settings"),
+			).toHaveLength(3);
+		}
+		const list = await press(...library);
+		expect.soft(list).toContain(tabs);
+		const note = ru
+			? "«Включить» — для всех ваших сессий проекта. Временный выбор не меняет постоянный."
+			: "Activate applies to all your sessions in this project. A temporary choice keeps your permanent selection intact.";
+		expect
+			.soft(visibleText(list))
+			.toContain(`${note} › ＋ ${ru ? "Создать пресет" : "Create preset"}`);
+		const expanded = await press(end, up, enter);
+		expect.soft(expanded).toContain(tabs);
+		expect(expanded).toContain("Atlas");
+		expect(cardRows(expanded).slice(-3)).toEqual(
+			ru
+				? ["›   Переименовать", "    Создать копию", "    Удалить"]
+				: ["›   Rename", "    Make a copy", "    Delete"],
+		);
+	},
+);
+
+test.each(screens)(
+	"$lang $w×$h one model card opens Settings before and after editing without losing the choice",
+	async ({ lang, w, h }) => {
+		const { press, size, read, panel, frame } = await setup(
+			lang,
+			JSON.stringify(active),
+			{},
+			2,
+		);
+		Object.assign(size, { w, h });
+		const ru = lang === "ru";
+		const settings = ru ? "Настройки" : "Settings";
+		const mine = ru ? "Мои настройки" : "My settings";
+		const session = ru ? "Только эта сессия" : "This session only";
+		const personalAudience = ru
+			? "Только для вас в этом проекте. Действуют во всех ваших сессиях. Файлы проекта не изменятся."
+			: "Only for you in this project. Applies across your sessions. No project files change.";
+		const sessionAudience = ru
+			? "Только для новых запусков в текущей сессии. В новой сессии эти настройки не действуют."
+			: "Only for new launches in this session. These settings do not carry over to a new session.";
+		const personalContext = `${mine} ${personalAudience}`;
+		const sessionContext = `${session} ${sessionAudience}`;
+		const scope = ru ? "Куда сохранять" : "Where to save";
+		const to = ru ? "Куда сохранить?" : "Save to";
+		const save = ru ? "Сохранить изменения" : "Save changes";
+		const draft = ru ? "Черновик" : "Draft";
+		const note = ru
+			? "После сохранения одна модель будет действовать для новых запусков дочерних агентов."
+			: "After saving, one model will apply to new child agent launches.";
+		const restore = ru
+			? "После отключения снова будут действовать обычные настройки агентов и групп."
+			: "Turning this off will restore regular agent and group settings.";
+		const pi = ru ? "По умолчанию в Pi" : "Pi default";
+		let card = await press(...singleKeys);
+		for (const dirty of [false, true]) {
+			if (dirty) {
+				const picker = await press(enter);
+				expect(await press("\t")).toEqual(picker);
+				expect.soft(visibleText(picker)).toContain(personalContext);
+				expect
+					.soft(visibleText(await press("alpha")))
+					.toContain(personalContext);
+				card = await press(enter);
+				expect.soft(card).toContain(draft);
+			} else expect.soft(card).not.toContain(draft);
+			expect
+				.soft(card)
+				.toContain(dirty && w < 66 ? `${draft} · Tab` : `Tab ${settings}`);
+			const body = visibleText(card);
+			expect.soft(body).toContain(`${to} ${personalContext}`);
+			const model = `› ${ru ? "Модель" : "Model"} ${dirty ? "demo/alpha" : ru ? "Выбор модели" : "Choose model"}`;
+			const field = `Thinking low ${pi}`;
+			expect.soft(body).toContain(`${model} ${field} ${note}`);
+			expect
+				.soft(card)
+				.toMatch(new RegExp(`Thinking +low +│ *\\n *│ +${pi} +│`));
+			if (w !== 38) expect.soft(body).toContain(`${note} ${restore} ${save}`);
+			const thinking = await press(down);
+			expect(thinking).toContain("› Thinking");
+			expect(withoutFocus(thinking)).toEqual(withoutFocus(card));
+			const saving = await press(down);
+			if (w !== 38)
+				expect(withoutFocus(saving)).toEqual(withoutFocus(thinking));
+			expect
+				.soft(visibleText(saving))
+				.toContain(`${field} ${note} ${restore} › ${save}`);
+			if (dirty) {
+				expect(await press(enter)).toContain(
+					ru ? "› Подтвердить" : "› Confirm",
+				);
+				expect(read()).toEqual(active);
+				expect(await press(esc)).toEqual(saving);
+			}
+			expect(await press(up)).toEqual(thinking);
+			expect(await press(up)).toEqual(card);
+			const menu = await press("\t");
+			expect
+				.soft(visibleText(menu))
+				.toContain(`› Language / Язык ${scope} ${mine}`);
+			expect(await press(esc)).toEqual(card);
+		}
+		expect(await press("\t", enter)).toContain("Auto —");
+		expect(await press(esc, esc)).toEqual(card);
+		const picker = await press(down, enter);
+		expect(await press("\t")).toEqual(picker);
+		expect.soft(visibleText(picker)).toContain(personalContext);
+		const withLevel = await press(down, enter);
+		expect(withLevel).toMatch(/› Thinking +off/);
+		expect(withLevel).not.toContain(pi);
+		const choices = visibleText(await press("\t", down, enter, down));
+		expect(choices).toContain(
+			ru
+				? "✓ Мои настройки Для вас в этом проекте, между сессиями. › Только эта сессия Только для новых запусков в этой сессии."
+				: "✓ My settings For you in this project, across sessions. › This session only Only for new launches in this session.",
+		);
+		for (const key of [enter, down, enter]) await panel.handleInput(key);
+		expect(frame()).toContain(
+			ru ? "› Отменить правки и перейти" : "› Discard changes and switch",
+		);
+		expect(await press(esc)).toEqual(withLevel);
+		const warning = await press("\t", down, enter, down, enter);
+		expect(warning).toContain(
+			ru ? "› Остаться и продолжить правку" : "› Stay and keep editing",
+		);
+		expect(warning).toContain(
+			ru ? "Отменить правки и перейти" : "Discard changes and switch",
+		);
+		expect(visibleText(warning)).toContain(
+			ru
+				? `В области «${mine}» есть несохранённые изменения. При переходе в «${session}» они будут потеряны.`
+				: `You have unsaved changes in “${mine}”. Switching to “${session}” will discard them.`,
+		);
+		expect(await press(esc)).toEqual(withLevel);
+		expect(await press(home, enter, down, enter, enter)).toContain(
+			"demo/alpha",
+		);
+		const clean = await press(home, enter, down, enter, down, enter);
+		expect(clean).not.toContain(draft);
+		expect(clean).not.toContain("demo/alpha");
+		expect(clean).not.toMatch(/Thinking +off/);
+		expect(visibleText(clean)).toContain(`Thinking low ${pi}`);
+		expect(visibleText(clean)).toContain(`${to} ${sessionContext}`);
+		expect
+			.soft(visibleText(await press(down, enter)))
+			.toContain(sessionContext);
+		expect.soft(visibleText(await press("alpha"))).toContain(sessionContext);
+		expect
+			.soft(visibleText(await press(enter, down, enter)))
+			.toContain(sessionContext);
+		expect(read()).toEqual(active);
+	},
+);
+
+test.each(screens)(
+	"$lang $w×$h single model keeps an incompatible explicit level and blocks Save until corrected",
+	async ({ lang, w, h }) => {
+		const { press, size, read } = await setup(
+			lang,
+			JSON.stringify(active),
+			{},
+			2,
+		);
+		Object.assign(size, { w, h });
+		const ru = lang === "ru";
+		const issue = ru ? "Несовместимый Thinking" : "Incompatible Thinking";
+		const save = ru ? "› Сохранить изменения" : "› Save changes";
+		const confirm = ru ? "› Подтвердить" : "› Confirm";
+		const changed = await press(
+			...singleKeys,
+			enter,
+			enter,
+			down,
+			enter,
+			end,
+			enter,
+			up,
+			enter,
+			down,
+			enter,
+		);
+		expect(changed).toMatch(/Thinking +high/);
+		expect
+			.soft(visibleText(changed))
+			.toContain("architect · demo/plain · high");
+		const locked = await press(end);
+		expect(locked).toContain(save);
+		expect
+			.soft(visibleText(locked))
+			.toContain(
+				`${issue} ${ru ? "Выберите доступный уровень" : "Choose a supported level"}: off ${ru ? "Модель" : "Model"} / Thinking`,
+			);
+		expect.soft(locked).not.toContain("Enter");
+		expect(await press(enter)).toEqual(locked);
+		const restored = await press(up, up, enter, up, enter);
+		expect(restored).toMatch(/Thinking +high/);
+		expect(restored).not.toContain(issue);
+		expect(await press(end, enter)).toContain(confirm);
+		const fixed = await press(
+			esc,
+			up,
+			up,
+			enter,
+			down,
+			enter,
+			down,
+			enter,
+			end,
+			enter,
+		);
+		expect(fixed).toMatch(/Thinking +off/);
+		expect(fixed).not.toContain(issue);
+		expect(await press(end, enter)).toContain(confirm);
+		expect(read()).toEqual(active);
+	},
+);
+
+test.each(["ru", "en"] as const)(
+	"%s one model rejects incompatible Pi Thinking on model selection and restoring inheritance",
+	async (lang) => {
+		const { press, read } = await setup(lang, JSON.stringify(active), {}, 2);
+		const ru = lang === "ru";
+		const pi = ru ? "По умолчанию в Pi" : "Pi default";
+		const issue = ru ? "Несовместимый Thinking" : "Incompatible Thinking";
+		for (const keys of [
+			[...singleKeys, enter, down, enter],
+			[esc, up, enter, home, enter],
+		]) {
+			const draft = visibleText(await press(...keys));
+			expect(draft).toContain(`Thinking ${pi}`);
+			expect(draft).toContain(`architect · demo/plain · low ${issue}`);
+			expect(draft).toContain(
+				ru
+					? "Выберите доступный уровень: off"
+					: "Choose a supported level: off",
+			);
+			const locked = await press(end);
+			expect(locked).not.toContain("Enter");
+			expect(await press(enter)).toEqual(locked);
+			const levels = visibleText(await press(up, enter));
+			expect(levels).toContain(`› ✓ ${pi} off`);
+			expect(levels).not.toContain("low");
+			const fixed = await press(down, enter);
+			expect(fixed).toMatch(/› Thinking +off/);
+			expect(fixed).not.toContain(issue);
+			const forecast = await press(end, enter);
+			expect(forecast).toContain(ru ? "› Подтвердить" : "› Confirm");
+			expect(forecast).toContain("demo/plain");
+			expect(forecast).toContain("off");
+			expect(read()).toEqual(active);
+		}
+		await press(enter);
+		expect(read().permanent).toEqual({
+			kind: "forceAllModel",
+			model: "demo/plain",
+			thinking: "off",
+		});
+	},
+);
+
+test("one model allows inherited Thinking when session off protects every agent", async () => {
+	const { press, read } = await setup(
+		"en",
+		JSON.stringify(active),
+		{ assignments: { session: { roles: { architect: { thinking: "off" } } } } },
+		2,
+	);
+	const draft = await press(...singleKeys, enter, down, enter);
+	expect(visibleText(draft)).toContain("Thinking Pi default");
+	expect(draft).not.toContain("Incompatible Thinking");
+	const forecast = await press(end, enter);
+	expect(forecast).toContain("Exceptions · Model 0 · Thinking 1");
+	expect(forecast).toContain("off");
+	expect(forecast).toContain("› Confirm");
+	expect(read()).toEqual(active);
+	await press(enter);
+	expect(read().permanent).toEqual({
+		kind: "forceAllModel",
+		model: "demo/plain",
+	});
+});
+
+test.each([{}, sample.catalog])(
+	"one model keeps inherited rejection without a verified agent forecast: %j",
+	async (catalog) => {
+		const { press, defaults } = await setup(
+			"en",
+			undefined,
+			{ catalog, assignments: {} },
+			2,
+		);
+		defaults.model = "demo/plain";
+		const draft = await press(...singleKeys, enter, down, enter, end);
+		expect(draft).toContain("demo/plain · low");
+		expect(draft).toContain("Incompatible Thinking");
+		expect(await press(enter)).toEqual(draft);
+	},
+);
+
+test("one model still blocks an explicit unsupported level masked by session Thinking", async () => {
+	const { press, read } = await setup(
+		"en",
+		JSON.stringify(active),
+		{ assignments: { session: { roles: { architect: { thinking: "off" } } } } },
+		2,
+	);
+	await press(...singleKeys, enter, enter, down, enter, end, enter);
+	const draft = await press(up, enter, down, enter, end);
+	expect(draft).toContain("demo/plain · high");
+	expect(draft).toContain("Incompatible Thinking");
+	expect(await press(enter)).toEqual(draft);
+	expect(read()).toEqual(active);
+});
+
+test("one model refreshes explicit Thinking on Esc from a revised forecast", async () => {
+	const { press, defaults, read } = await setup(
+		"en",
+		JSON.stringify(active),
+		{},
+		2,
+	);
+	defaults.plainLevels = ["off", "low", "high"];
+	await press(...singleKeys, enter, down, enter, down, enter, end, enter);
+	expect(await press(end, enter)).toContain("› Confirm");
+	defaults.plainLevels = ["off", "low", "medium"];
+	const revised = await press(enter);
+	expect(revised).toContain("Settings changed. Review the draft.");
+	expect(revised).not.toContain("Enter Confirm");
+	const draft = await press(esc);
+	expect(draft).toMatch(/Thinking +high/);
+	expect(draft).toContain("architect · demo/plain · high");
+	expect(draft).toContain("Choose a supported level: off, low, medium");
+	expect(draft).not.toContain("Enter");
+	expect(await press(enter)).toEqual(draft);
+	const picker = await press(up, enter);
+	expect(picker).not.toContain("high");
+	expect(picker).toContain("medium");
+	expect(await press(end, enter)).toMatch(/Thinking +medium/);
+	expect(await press(end, enter)).toContain("› Confirm");
+	expect(read()).toEqual(active);
+});
+
+test.each(["ru", "en"] as const)(
+	"%s one model distinguishes missing child evidence, inherited off and explicit off",
+	async (lang) => {
+		const { press, defaults, read } = await setup(
+			lang,
+			JSON.stringify(active),
+			{},
+			2,
+		);
+		const pi = lang === "ru" ? "По умолчанию в Pi" : "Pi default";
+		defaults.offline = true;
+		expect(visibleText(await press(...singleKeys))).toContain(`Thinking ${pi}`);
+		const unknown = visibleText(await press(enter, enter));
+		expect(unknown).toContain(`Thinking ${pi}`);
+		expect(unknown).not.toContain(
+			lang === "ru" ? "Несовместимый Thinking" : "Incompatible Thinking",
+		);
+		defaults.offline = false;
+		defaults.thinking = "off";
+		expect(visibleText(await press(enter, down, enter))).toContain(
+			`Thinking off ${pi}`,
+		);
+		expect(visibleText(await press(down, enter))).toContain(`› ✓ ${pi}`);
+		const explicit = await press(down, enter);
+		expect(explicit).toMatch(/› Thinking +off/);
+		expect(explicit).not.toContain(pi);
+		defaults.thinking = "high";
+		expect(visibleText(await press(up, enter, up, enter))).toContain(
+			"Thinking off",
+		);
+		expect(visibleText(await press(down, enter, home, enter))).toContain(
+			`Thinking high ${pi}`,
+		);
+		await press(end, enter);
+		defaults.thinking = "invalid";
+		expect(visibleText(await press(esc))).toContain(`Thinking ${pi}`);
+		defaults.thinking = "low";
+		await press(end, enter, enter);
+		expect(read().permanent).toEqual({
+			kind: "forceAllModel",
+			model: "demo/alpha",
+		});
+	},
+);
+
+test.each(["ru", "en"] as const)(
+	"%s single model and library qualify personal activation under pause and temporary selection",
+	async (lang) => {
+		const ru = lang === "ru";
+		const effect = ru
+			? "Во всех ваших сессиях проекта без перекрытия"
+			: "All your project sessions without overrides";
+		for (const pause of [true, false]) {
+			const data = pause
+				? active
+				: {
+						...active,
+						presets: {
+							b: {
+								name: "Beacon",
+								groups: { strong: { model: "demo/plain", thinking: "off" } },
+								roles: {},
+							},
+							...active.presets,
+						},
+					};
+			const { press, size, read } = await setup(
+				lang,
+				JSON.stringify(data),
+				{},
+				2,
+			);
+			const agents = await press(
+				...library,
+				...(pause ? [down] : temporaryV2),
+				enter,
+				enter,
+				esc,
+			);
+			if (!pause) expect(agents).toContain("Beacon");
+			size.w = 38;
+			size.h = 16;
+			expect.soft(visibleText(await press(...library))).toContain(effect);
+			const models = await press(esc, ...singleKeys, enter);
+			expect.soft(visibleText(models)).toContain(effect);
+			const card = await press(enter);
+			expect.soft(visibleText(card)).toContain(effect);
+			Object.assign(size, { w: 83, h: 27 });
+			expect.soft(visibleText(await press(down, enter))).toContain(effect);
+			const masked = visibleText(await press(esc));
+			expect(masked).toContain(effect);
+			expect(masked).not.toContain(
+				ru ? "После отключения" : "Turning this off",
+			);
+			const summary = visibleText(await press(end, enter));
+			expect(summary).toContain(
+				pause
+					? ru
+						? "Снова использовать постоянные пресеты"
+						: "Resume permanent presets"
+					: ru
+						? "Отключить временный набор"
+						: "Disable temporary preset",
+			);
+			expect(summary).toContain("0/1");
+			const temporaryCard = await press(
+				esc,
+				home,
+				enter,
+				down,
+				enter,
+				down,
+				enter,
+			);
+			expect(temporaryCard).toContain(
+				ru ? "Только эта сессия" : "This session only",
+			);
+			expect(visibleText(temporaryCard)).not.toContain(effect);
+			expect(visibleText(temporaryCard)).toContain(
+				pause
+					? ru
+						? "После отключения постоянные пресеты снова будут приостановлены."
+						: "Turning this off will pause persistent presets again."
+					: ru
+						? "После отключения вернётся пресет «Atlas»."
+						: "Turning this off will restore the “Atlas” preset.",
+			);
+			if (!pause) {
+				expect(temporaryCard).not.toContain("Beacon");
+				const enabled = await press(down, enter, enter, end, enter, enter);
+				expect(enabled).toContain(
+					ru
+						? "Отключить режим «Одна модель для всех»"
+						: "Turn off single model",
+				);
+				expect(await press(home, enter)).toContain("Atlas");
+				const restored = await press(enter);
+				expect(restored).toContain("Atlas");
+				expect(restored).not.toContain("Beacon");
+				expect(restored).toMatch(/architect +demo\/alpha +high/);
+			}
+			expect(read()).toEqual(data);
+		}
+	},
+);
+
+test("one model language switch saves only the profile and restores the draft focus", async () => {
+	const { press, languageFile, read } = await setup(
+		"en",
+		JSON.stringify(active),
+		{},
+		2,
+	);
+	const review = await press(
+		...singleKeys,
+		enter,
+		enter,
+		down,
+		"\t",
+		enter,
+		end,
+	);
+	expect(review).toContain("Personal preference across projects.");
+	expect(review).toContain("Auto — English → Русский");
+	const draft = await press(enter);
+	expect(draft).toContain("Язык профиля сохранён: Русский");
+	expect(draft).toContain("Черновик");
+	expect(draft).toContain("demo/alpha");
+	expect(draft).toContain("› Thinking");
+	expect(read()).toEqual(active);
+	expect(JSON.parse(readFileSync(languageFile, "utf8"))).toEqual({
+		version: 1,
+		language: "ru",
+	});
+});
+
+test.each(["en", "ru"] as const)(
+	"single model receipts follow language changes on Agents starting in %s",
+	async (lang) => {
+		const { press, read } = await setup(lang, JSON.stringify(active), {}, 2);
+		const other = lang === "en" ? "ru" : "en";
+		const switchTo = async (target: Language) => {
+			const before = read();
+			const choice = target === "ru" ? [end] : [home, down];
+			const list = await press("\t", end, enter, ...choice, enter);
+			expect(read()).toEqual(before);
+			expect
+				.soft(list)
+				.not.toContain(target === "ru" ? "Saved ·" : "Сохранено ·");
+			return visibleText(list);
+		};
+		const enabled = {
+			en: "Saved · Activate · One model for all · demo/alpha · Pi default · My settings One model for all · demo/alpha · Pi default · My settings",
+			ru: "Сохранено · Включить · Одна модель для всех · demo/alpha · По умолчанию в Pi · Мои настройки Одна модель для всех · demo/alpha · По умолчанию в Pi · Мои настройки",
+		};
+		const disabled = {
+			en: "Saved · Turn off single model · My settings Ordinary assignments",
+			ru: "Сохранено · Отключить режим «Одна модель для всех» · Мои настройки Обычные назначения",
+		};
+		const saved = await press(...singleKeys, enter, enter, end, enter, enter);
+		expect(visibleText(saved)).toContain(enabled[lang]);
+		const list = await switchTo(other);
+		expect.soft(list).toContain(enabled[other]);
+		expect(list).toContain(
+			other === "ru"
+				? "Home · Отключить режим «Одна модель для всех»"
+				: "Home · Turn off single model",
+		);
+		const result = await press(home, enter, enter);
+		expect(visibleText(result)).toContain(disabled[other]);
+		expect(await switchTo(lang)).toContain(disabled[lang]);
+	},
+);
+
 test("single model search and navigation accept batched Pi input before redraw", async () => {
 	const { press, panel, frame } = await setup(
 		"en",
@@ -539,7 +1467,8 @@ test("single model search and navigation accept batched Pi input before redraw",
 	expect(frame()).not.toContain("demo/alpha");
 	await press(enter);
 	await Promise.all([down, down].map((key) => panel.handleInput(key)));
-	expect(frame()).toContain("› Where to save");
+	expect(frame()).toContain("› Save changes");
+	expect(await press(home)).toContain("› Save to");
 });
 test.each([38, 83])(
 	"single model policy warning stays above filtered agents and empty results at %i",
@@ -811,7 +1740,7 @@ test("temporary preset role exceptions remain visible when group Thinking change
 	size.w = 104;
 	size.h = 36;
 	await press(...library, ...temporaryV2, enter, enter);
-	expect(await press(...editV2)).toContain("› Edit");
+	expect(await press(down)).toContain("› Edit");
 	const summary = await press(
 		enter,
 		enter,
@@ -821,6 +1750,7 @@ test("temporary preset role exceptions remain visible when group Thinking change
 		enter,
 		...apply,
 		home,
+		enter,
 	);
 	expect(summary).toContain("architect: Thinking");
 });
@@ -835,7 +1765,8 @@ test("temporary selection is identified in edit and masked permanent activation 
 	const receipt = await press(...library, ...temporaryV2, enter, enter);
 	expect(receipt).toContain("This session only");
 	expect(read().permanent).toBeNull();
-	const edit = await press(...editV2, enter);
+	expect(receipt).toContain("› Disable temporary preset");
+	const edit = await press(down, enter);
 	expect(edit).toContain("Active in: This session only");
 	const summary = await press(esc, up, up, enter);
 	expect(summary).toContain("Disable temporary preset");
@@ -856,7 +1787,14 @@ test.each(["ru", "en"] as const)(
 		const { size, press } = await setup(lang);
 		size.w = 38;
 		size.h = 16;
-		const summary = await press(...startEmpty, enter, "Atlas", enter, down);
+		const summary = await press(
+			...startEmpty,
+			enter,
+			"Atlas",
+			enter,
+			down,
+			enter,
+		);
 		expect(summary).toContain(
 			lang === "ru" ? "Enter Сохранить изменения" : "Enter Save changes",
 		);
@@ -1013,7 +1951,18 @@ test("a transient proof failure at confirmation permits rechecking but requires 
 		"en",
 		JSON.stringify(active),
 	);
-	await press(...edit, down, enter, down, enter, home, enter, ...apply, home);
+	await press(
+		...edit,
+		down,
+		enter,
+		down,
+		enter,
+		home,
+		enter,
+		...apply,
+		home,
+		enter,
+	);
 	defaults.offline = true;
 	expect(await press(enter)).toContain("Launch not verified");
 	expect(frame()).toContain("Enter Recheck");
@@ -1034,7 +1983,9 @@ test("a damaged shared layer leaves missing forecast sources unknown, not Pi", a
 	writeFileSync(join(cwd, ".pi/agent-models.json"), "{");
 	size.w = 160;
 	size.h = 49;
-	const forecast = (await press(...startEmpty, enter, "Atlas", enter, down))
+	const forecast = (
+		await press(...startEmpty, enter, "Atlas", enter, down, enter)
+	)
 		.split("architect")
 		.at(-1);
 	expect(forecast).toContain("Pi default · Role");
@@ -1066,6 +2017,7 @@ test("only session fields masking the edited preset choice belong in summary and
 		enter,
 		...apply,
 		home,
+		enter,
 	);
 	expect(summary).toContain("architect: Thinking");
 	expect(summary).not.toContain("architect: Model");
@@ -1090,6 +2042,7 @@ test("unrelated session assignments cannot crowd the save action out of the smal
 		enter,
 		...apply,
 		home,
+		enter,
 	);
 	expect(summary).toContain("Enter Save changes");
 	expect(summary).not.toContain("This session only");
@@ -1108,6 +2061,7 @@ test("rename does not report any session masks", async () => {
 		enter,
 		down,
 		enter,
+		enter,
 	);
 	expect(receipt).toContain("Saved");
 	expect(receipt).not.toContain("Session wins");
@@ -1116,7 +2070,7 @@ test("rename does not report any session masks", async () => {
 test("a successful library reread keeps the receipt in the newly selected language", async () => {
 	const { press } = await setup();
 	expect(
-		await press(...startEmpty, enter, "Atlas", enter, down, enter),
+		await press(...startEmpty, enter, "Atlas", enter, down, enter, enter),
 	).toContain("Saved · My settings");
 	const translated = await press("\t", down, enter, end, enter);
 	expect(translated).toContain("Сохранено · Мои настройки");
@@ -1126,7 +2080,7 @@ test("a successful library reread keeps the receipt in the newly selected langua
 test("successful publication remains visible after a failed reread and is translated on language change", async () => {
 	const { storage } = await import("../src/infrastructure/index.js");
 	const { press, file, read } = await setup();
-	await press(...startEmpty, enter, "Atlas", enter, down);
+	await press(...startEmpty, enter, "Atlas", enter, down, enter);
 	const replace = storage.replace;
 	const get = storage.read;
 	vi.spyOn(storage, "replace").mockImplementationOnce(async (...args) => {
@@ -1174,10 +2128,13 @@ test.each(["ru", "en"] as const)(
 		);
 		expect(await press(home, enter, down, enter)).toContain("✓");
 		expect(await press(end, enter, ...apply)).toContain("high ◆");
-		expect(await press("arch", home, down)).toContain(
+		const filtered = await press("arch", home, down);
+		expect(await press(enter)).toContain(
 			ru ? "Весь пресет · список сокращён" : "Entire preset · filtered list",
 		);
 		const summary = frame();
+		expect(await press(esc)).toBe(filtered);
+		expect(await press(enter)).toBe(summary);
 		expect(await press(pgDown)).not.toBe(summary);
 		await panel.handleInput(enter);
 		await panel.handleInput(enter);
@@ -1217,7 +2174,7 @@ test("From another preset and Make a copy open independent editable drafts; Rena
 	expect(await press(down, enter, down, enter, end, enter, ...apply)).toContain(
 		"high",
 	);
-	expect(await press(home, down)).toContain("Active in: Atlas");
+	expect(await press(home, down, enter)).toContain("Active in: Atlas");
 	await press(enter);
 	const after = read();
 	expect(after.permanent).toEqual(active.permanent);
@@ -1240,7 +2197,7 @@ test("From another preset and Make a copy open independent editable drafts; Rena
 	expect(await press(esc)).toContain("Atlas");
 	size.w = 38;
 	size.h = 16;
-	const summary = await press(enter, "Новый", enter, down);
+	const summary = await press(enter, "Новый", enter, down, enter);
 	expect(summary).toContain("Atlas → Новый");
 	expect(summary).toContain("Only the name changes");
 	await press(enter);
@@ -1249,6 +2206,55 @@ test("From another preset and Make a copy open independent editable drafts; Rena
 		presets: { ...after.presets, p: { ...original, name: "Новый" } },
 	});
 });
+
+test.each(["ru", "en"] as const)(
+	"%s disabled preset Save stays next to Cancel with pageable reasons for every blocked member",
+	async (lang) => {
+		const catalog = {
+			architect: "strong",
+			reviewer: "strong",
+			writer: "strong",
+		};
+		const { press, read, size } = await setup(
+			lang,
+			JSON.stringify(active),
+			{ catalog },
+			2,
+		);
+		Object.assign(size, { w: 38, h: 16 });
+		const ru = lang === "ru";
+		const save = ru ? "Сохранить изменения" : "Save changes";
+		const cancel = ru ? "Отмена" : "Cancel";
+		const issue = ru ? "Несовместимый Thinking" : "Incompatible Thinking";
+		const supported = ru
+			? "Выберите доступный уровень"
+			: "Choose a supported level";
+		expect(await press(...library, ...editV2, enter)).toContain("› ▾ strong");
+		await press(enter, enter, end, enter, ...apply);
+		const cancelled = await press(home, down);
+		expect(cancelled).toContain(`› ${cancel}`);
+		expect(visibleText(cancelled)).toContain(`${save} ${issue} › ${cancel}`);
+		const locked = await press(up);
+		expect(locked).toContain(`› ${save}`);
+		expect(withoutFocus(locked)).toEqual(withoutFocus(cancelled));
+		expect(locked).not.toContain("Enter");
+		expect(await press(enter)).toBe(locked);
+		expect(await press(down)).toBe(cancelled);
+		expect(await press(up)).toBe(locked);
+		// PgDn overlaps one row; omit it when joining the diagnostic paragraphs.
+		const rows = locked.split("\n").slice(4, -2);
+		for (let i = 0; i < 2; i++)
+			rows.push(...(await press(pgDown)).split("\n").slice(5, -2));
+		const details = visibleText(rows.join("\n"));
+		for (const role of Object.keys(catalog))
+			expect(details).toContain(
+				`${role} · demo/plain · high ${issue} ${supported}: off ${ru ? "Модель" : "Model"} / Thinking`,
+			);
+		expect(await press(enter)).toBe(locked);
+		expect(await press(enter)).toBe(locked);
+		expect(read()).toEqual(active);
+	},
+);
 
 test.each(["model", "thinking"] as const)(
 	"an incompatible inherited pair blocks the save until %s is repaired on the same draft",
@@ -1279,7 +2285,7 @@ test.each(["model", "thinking"] as const)(
 			expect(await press(enter)).toBe(unavailable);
 			await press(end, enter, ...apply);
 		}
-		const fixed = await press(home);
+		const fixed = await press(home, enter);
 		expect(fixed).toContain("Active in: Atlas");
 		expect(fixed).not.toContain("Incompatible");
 		expect(await press(enter)).toContain("Saved");
@@ -1407,7 +2413,7 @@ test("an unreadable library never looks empty; a stale selection or edited file 
 	writeFileSync(file, JSON.stringify(active) + " ");
 	expect(await press(down, enter)).toContain("Settings changed");
 	expect(
-		await press(enter, end, enter, enter, enter, "Nova", enter, down),
+		await press(enter, end, enter, enter, enter, "Nova", enter, down, enter),
 	).toContain("Only the name changes");
 	writeFileSync(file, JSON.stringify(active) + "  ");
 	const changed = await press(enter);
@@ -1458,7 +2464,7 @@ test("preset names from disk cannot inject terminal commands; oversized confirma
 	expect(await press(enter, enter, long)).toContain("尾▏");
 	expect(await press(enter, down, enter)).toContain("Увеличьте");
 	expect(readFileSync(file, "utf8")).toBe(raw);
-	expect(await press(up, enter)).toContain("尾▏");
+	expect(await press(esc, up, enter)).toContain("尾▏");
 });
 
 test("preview separates per-field session Pi, fixed equal values and the stored preset on both sides", async () => {
@@ -1483,6 +2489,8 @@ test("preview separates per-field session Pi, fixed equal values and the stored 
 		"Pair",
 		enter,
 		down,
+		enter,
+		f2,
 	);
 	expect(frame).toContain("Pi default · Agent in preset");
 	expect(frame).toContain("Agent in preset");
@@ -1501,7 +2509,7 @@ test("preview separates per-field session Pi, fixed equal values and the stored 
 
 test("a changed launch forecast must be shown again before confirming a preset", async () => {
 	const { press, panel, defaults, file, read } = await setup();
-	await press(...startEmpty, enter, "Atlas", enter, down);
+	await press(...startEmpty, enter, "Atlas", enter, down, enter);
 	defaults.model = "demo/plain";
 	defaults.thinking = "off";
 	await panel.handleInput(enter);
@@ -1557,7 +2565,7 @@ test("unsaved name, copy base, no matches, group folds and language restore thei
 	expect(await press(home, enter, down, down, enter, down, enter)).toContain(
 		"Enter a preset name.",
 	);
-	expect(await press("Untitled", esc)).not.toContain("Untitled");
+	expect(await press(up, enter, "Untitled", esc)).not.toContain("Untitled");
 	expect(await press("/", "xyz")).toContain("› Clear search");
 	expect(await press(enter, end, up, enter)).toContain("› ▸ Ungrouped");
 	expect(await press(enter)).toContain("› ▾ Ungrouped");
@@ -1742,14 +2750,62 @@ test("external target change on single-model confirmation keeps the draft and as
 	expect(conflict).toContain("Conflicting edit. Reopen to review.");
 	expect(conflict).not.toContain("Retry");
 	expect(conflict).not.toContain("Enter");
-	expect(conflict).toContain("Model: demo/alpha");
-	expect(conflict).toContain("Thinking: off");
-	expect(conflict).toContain("Where to save: My settings");
-	expect(conflict).toContain("› After saving");
+	expect(conflict).toMatch(/Model +demo\/alpha/);
+	expect(conflict).toMatch(/Thinking +off/);
+	expect(conflict).toMatch(/Save to +My settings/);
+	expect(conflict).toContain("› Save changes");
 	expect(await press(enter)).toEqual(conflict);
 	expect(await press(esc)).toContain("› Stay and keep editing");
 	expect(readFileSync(file, "utf8")).toBe(external);
 });
+
+test.each(panelSizes)(
+	"stale single model at %i×%i translates the warning and cannot switch scope before reopening",
+	async (w, h) => {
+		const { size, press, file } = await setup(
+			"en",
+			JSON.stringify(active),
+			{},
+			2,
+		);
+		Object.assign(size, { w, h });
+		await press(
+			...singleKeys,
+			enter,
+			enter,
+			down,
+			enter,
+			down,
+			enter,
+			end,
+			enter,
+		);
+		const external = JSON.stringify({ ...active, permanent: null });
+		writeFileSync(file, external);
+		expect(visibleText(await press(enter))).toContain(
+			"Conflicting edit. Reopen to review.",
+		);
+		const translated = await press("\t", enter, end, enter);
+		expect
+			.soft(visibleText(translated))
+			.toContain("Конфликт правок. Откройте заново.");
+		expect.soft(translated).not.toContain("Conflicting edit");
+		const target = await press("\t", down, enter, down);
+		expect(target).toContain("› Только эта сессия");
+		expect
+			.soft(visibleText(target))
+			.toContain("Конфликт правок. Откройте заново.");
+		expect.soft(target).not.toContain("Enter");
+		expect(await press(enter)).toEqual(target);
+		const draft = await press(esc, enter);
+		expect(draft).toContain("› Сохранить изменения");
+		expect(draft).toMatch(/Модель +demo\/alpha/);
+		expect(draft).toMatch(/Thinking +off/);
+		expect(await press(home)).toContain("Мои настройки");
+		expect(await press(enter, down, enter)).toEqual(target);
+		expect(readFileSync(file, "utf8")).toBe(external);
+	},
+);
 
 test("a changed single-model forecast still allows confirmation after review", async () => {
 	const { press, defaults, read } = await setup(
@@ -1793,7 +2849,8 @@ test("new policy on single-model confirmation keeps the same draft, but locks th
 	const stale = await press(enter);
 	expect(stale).toContain("🔒 Project blocks this model");
 	expect(stale).not.toContain("Enter Confirm");
-	const locked = await press(esc, home, enter);
+	expect(stale).not.toContain("↑↓");
+	const locked = await press(esc, home, down, enter);
 	expect(locked).toContain("› ✓ demo/plain");
 	expect(locked).toContain("🔒 Project blocks this model");
 	expect(await press(enter)).toEqual(locked);

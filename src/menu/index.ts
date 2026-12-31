@@ -53,6 +53,7 @@ import {
 } from "./terminal.js";
 
 const { pad, ellipsize, wrapNotice } = editorText;
+const f2 = "\x1bOQ";
 
 // Normalize legacy, application-cursor, Kitty and modifyOtherKeys sequences
 // once. Modified keys and release events must not trigger plain actions.
@@ -60,8 +61,9 @@ function decodeKey(data: string) {
 	if (data === "\n" || data === "\x1bOM") return "\r";
 	if (data === "\x1b" || !data.startsWith("\x1b")) return data;
 	const sequence = data.slice(1);
+	if (sequence === "[[B" || sequence === "[12~") return f2;
 	const page = /^\[\[?([145678])(?:;(\d+)(?::[12])?)?~$/.exec(sequence);
-	const arrow = /^(?:O|\[(?:1(?:;(\d+)(?::[12])?)?)?)([ABCDFH])$/.exec(
+	const arrow = /^(?:O|\[(?:1(?:;(\d+)(?::[12])?)?)?)([ABCDFHQ])$/.exec(
 		sequence,
 	);
 	const kitty = /^\[(\d+)(?::\d*){0,2}(?:;(\d+)(?::[12])?)?u$/.exec(sequence);
@@ -76,6 +78,8 @@ function decodeKey(data: string) {
 	const n = Number(kitty?.[1] ?? other?.[2]);
 	if (modifiers === 4 && n === 117) return "\x15";
 	if (modifiers) return;
+	if (n === 57365 || arrow?.[2] === "Q")
+		return /:2[Qu]$/.test(sequence) ? undefined : f2;
 	if (page)
 		return page[1] === "5"
 			? pgUp
@@ -203,6 +207,7 @@ function listWindow(
 	} else if (requested) {
 		const first = Math.min(requested.record, last);
 		if (!requested.keepFocus || showsFocus(first)) start = first;
+		else if (focus < first) start = focus;
 	}
 	const anchor = (index: number): ListAnchor | undefined =>
 		index === start
@@ -219,6 +224,7 @@ function listWindow(
 			? start
 			: Math.min(last, row(end + 1) - row(end - 1) <= room ? end - 1 : end);
 	return {
+		start,
 		offset: row(start),
 		end: row(end),
 		up: anchor(up),
@@ -396,6 +402,17 @@ const differs = (item: Editor["members"][number]) =>
 			b = item.proposed[key];
 		return a.scope !== b.scope || a.source !== b.source || a.value !== b.value;
 	});
+const unchangedDetail = (member: Editor["members"][number]) =>
+	!differs(member) &&
+	!member.current.reason &&
+	!member.proposed.reason &&
+	!member.current.restriction &&
+	!member.proposed.restriction &&
+	fields.every(
+		(k) =>
+			member.before[k] === member.assignment[k] &&
+			member.current[k].preset === member.proposed[k].preset,
+	);
 const removed = (item: Editor["members"][number]) =>
 	fields.some(
 		(k) => item.before[k] !== undefined && item.assignment[k] === undefined,
@@ -711,13 +728,13 @@ export function bindMenu(operations: Operations) {
 			}
 			type MemberFocus = { member: string; field: Field };
 			let affected: string[] = [];
+			// A nested editor can return only to a clean snapshot, never to a second draft.
 			let editor: Editor | undefined,
 				focus: Action = "m",
 				lastEdit: Action = "m",
 				memberField: Field = "model",
-				// A nested editor can return only to a clean snapshot, never to a second draft.
 				groupBase: Editor | undefined,
-				parent: (MemberFocus & { query: string }) | undefined,
+				parent: (MemberFocus & { query: string; top: number }) | undefined,
 				switchTo: string | undefined;
 			let dialog:
 				| "save"
@@ -748,6 +765,8 @@ export function bindMenu(operations: Operations) {
 			let lastWidth = 38,
 				size = "",
 				lastHeight = 0,
+				cardTop = 0,
+				dialogTop = 0,
 				confirmed = false,
 				hidden = false,
 				page = 0,
@@ -850,9 +869,9 @@ export function bindMenu(operations: Operations) {
 				);
 				return presets.load();
 			}
-			async function leavePresets(message?: string[]) {
+			async function leavePresets(message?: (text: typeof t) => string[]) {
 				const restoreDisable = disableFocused && !message;
-				status = message ? () => message : undefined;
+				status = message ? () => message(t) : undefined;
 				presets = undefined;
 				await reload();
 				disableFocused = restoreDisable && !!singleActive();
@@ -885,10 +904,17 @@ export function bindMenu(operations: Operations) {
 					setting = move(
 						key,
 						setting,
-						languageIndex() + 1 + Number(retryRules()),
+						presets?.singleScope
+							? 2
+							: languageIndex() + 1 + Number(retryRules()),
 					);
 					if (key !== enter) return;
-					if (!setting && !editor) {
+					if (setting && presets?.singleScope) {
+						settings = undefined;
+						presets.openScope();
+						return;
+					}
+					if (!setting && !editor && !presets?.singleScope) {
 						settings = undefined;
 						if (presets) return leavePresets();
 						return;
@@ -899,6 +925,7 @@ export function bindMenu(operations: Operations) {
 						return openPresets(setting === 2 ? "single" : undefined);
 					}
 					if (setting && editor) {
+						dialogTop = 0;
 						settings = undefined;
 						dialog = "scope";
 						choice = scopes.indexOf(editor.scope);
@@ -917,9 +944,7 @@ export function bindMenu(operations: Operations) {
 					return;
 				}
 				if (!settings) return;
-				const next = move(key, languageChoice, 3);
-				if (next !== languageChoice) languageNotice = "";
-				languageChoice = next;
+				languageChoice = move(key, languageChoice, 3);
 				if (key !== enter || !visible || !profile.save) return;
 				const result = profile.save(modes[languageChoice] ?? "auto");
 				return result.then((r) => {
@@ -977,7 +1002,9 @@ export function bindMenu(operations: Operations) {
 						member: target.role,
 						query: modelQuery,
 						field: memberField,
+						top: cardTop,
 					};
+				cardTop = dialogTop = 0;
 				if ("group" in target) groupBase = card;
 				forecast = undefined;
 				focus = editor && !nested ? "p" : "m";
@@ -1025,6 +1052,9 @@ export function bindMenu(operations: Operations) {
 							...values,
 						];
 			}
+			// These outcomes belong to the option, not the cursor. Only the current
+			// generation's focused forecast can be applied to the draft.
+			const pickerOutcomes = new Map<string, Editor["proposed"]>();
 			function pickerIssue(
 				card: Editor,
 				value: string | undefined,
@@ -1071,6 +1101,8 @@ export function bindMenu(operations: Operations) {
 					if (generation !== id) return;
 					forecast = next;
 					if (value === undefined) inherited = next;
+					else if (value === "pi" || value === "off")
+						pickerOutcomes.set(value, next.proposed);
 				}
 			}
 			async function pick(card: Editor, field: Field) {
@@ -1083,17 +1115,42 @@ export function bindMenu(operations: Operations) {
 					modelQuery = "";
 				choice = options(card, field).indexOf(card.assignment[field]);
 				inherited = undefined;
+				pickerOutcomes.clear();
 				const pending = predict(card);
+				const id = generation;
 				if (card.assignment[field] !== undefined) {
-					const id = generation;
 					const from = await card.edit({ field });
 					if (id === generation) inherited = from;
 				}
 				await pending;
+				const source = card.proposed[field];
+				if (
+					(source.scope || card.activePreset) &&
+					source.scope !== card.scope &&
+					(v2 || !card.activePreset)
+				) {
+					const methods =
+						field === "thinking" && card.levels.includes("off")
+							? ["pi", "off"]
+							: ["pi"];
+					await Promise.all(
+						methods.map(async (value) => {
+							if (
+								pickerOutcomes.has(value) ||
+								(field === "model" && card.modelIssues.has(value))
+							)
+								return;
+							const outcome = await card.edit({ field, value });
+							if (id === generation)
+								pickerOutcomes.set(value, outcome.proposed);
+						}),
+					);
+				}
 			}
 			async function leave() {
 				if (parent && groupBase) {
 					const { member, query, field } = parent;
+					cardTop = parent.top;
 					parent = undefined;
 					// The discarded member's conflict does not belong to the clean group.
 					stale = undefined;
@@ -1263,9 +1320,14 @@ export function bindMenu(operations: Operations) {
 					: choice === 3
 						? card.modelIssues.get("pi")
 						: undefined;
+			// A fresh refusal can be longer than either initial restriction. Keep
+			// its space on movement, not its authority over other methods.
+			let defaultNotice: ReturnType<typeof defaultIssue>;
+			let showUnchanged = false;
 			function startSave() {
 				// Keep the refusal on the card until the user asks for a fresh summary.
 				if (status === shownStatus) status = undefined;
+				showUnchanged = false;
 				dialog = "save";
 			}
 			function change(card: Editor, key: string, visible: boolean) {
@@ -1312,6 +1374,7 @@ export function bindMenu(operations: Operations) {
 									: search(modelQuery, key);
 							if (next !== modelQuery) {
 								modelQuery = next;
+								dialogTop = 0;
 								choice = Math.max(
 									0,
 									options(card, previous).indexOf(card.assignment.model),
@@ -1382,7 +1445,8 @@ export function bindMenu(operations: Operations) {
 										: { field },
 							)
 							.then((next) => {
-								if (defaultIssue(next)) {
+								defaultNotice = defaultIssue(next);
+								if (defaultNotice) {
 									forecast = next;
 									return;
 								}
@@ -1429,6 +1493,7 @@ export function bindMenu(operations: Operations) {
 					if (previous === "exit") return leave();
 					return open(subject(card), nextScope);
 				}
+				dialogTop = 0;
 				const stops = actions(card);
 				if (moving) {
 					focus = stops[move(key, stops.indexOf(focus), stops.length)] ?? "m";
@@ -1477,6 +1542,7 @@ export function bindMenu(operations: Operations) {
 				}
 				if (focus === "defaults") {
 					dialog = "defaults";
+					defaultNotice = undefined;
 					forecast = undefined;
 					choice = 0;
 					return;
@@ -1527,8 +1593,11 @@ export function bindMenu(operations: Operations) {
 				hidden = false;
 				listHeight = H;
 				const { view, range } = layout(width, H);
-				if (range && !busy && listStart && "record" in listStart)
-					listStart.keepFocus = !range.hidden;
+				if (range && !busy && (!listStart || "record" in listStart))
+					listStart =
+						range.start || range.hidden
+							? { record: range.start, keepFocus: !range.hidden }
+							: undefined;
 				return paint(view, width, H, !!theme, undefined, layoutText());
 			}
 			function layoutText() {
@@ -1613,6 +1682,12 @@ export function bindMenu(operations: Operations) {
 					cut(width >= 128 && H >= 46 ? t.limit : t.enlarge),
 				];
 				const pager = "PgUp/PgDn";
+				const moveHint = wide ? `↑↓ ${t.move}  ` : "↑↓ ";
+				const reviewMove =
+					restoring ||
+					(dialog === "member" && editor && editor.members.length > 1)
+						? moveHint
+						: "";
 				const bar = "─".repeat(w);
 				function queryBar(value: string, placeholder: string) {
 					if (!value) return pair(`⌕ ${ellipsize(placeholder, w - 5)}`, "/", w);
@@ -1645,15 +1720,25 @@ export function bindMenu(operations: Operations) {
 					memberKeys?: string,
 					focusEnd = index + 1,
 				) {
-					const room = Math.max(1, h - head.length - 1 - Number(!!memberKeys));
-					let cursor =
-						index < room - 2
-							? 0
-							: Math.min(
-									Math.max(0, index - Math.floor(room / 2)),
-									Math.max(0, body.length - room),
-								);
-					cursor = Math.max(cursor, Math.min(index, focusEnd - room));
+					const room = Math.max(
+						1,
+						h - head.length - 1 - Number(memberKeys !== undefined),
+					);
+					// Keep the previous window until the action or its explanation crosses an edge.
+					const card = editor && !dialog && !settings;
+					const previous = card ? cardTop : dialogTop;
+					const cursor = Math.max(
+						0,
+						Math.min(
+							index,
+							body.length - room,
+							Math.max(previous, focusEnd - room),
+						),
+					);
+					if (!page) {
+						if (card) cardTop = cursor;
+						else dialogTop = cursor;
+					}
 					const top = page
 						? Math.min((page - 1) * room, Math.max(0, body.length - room))
 						: cursor;
@@ -1680,7 +1765,10 @@ export function bindMenu(operations: Operations) {
 						index < top ||
 						index >= top + room ||
 						head.length >= h - 1;
-					return footer(rows, memberKeys ? [memberKeys, hint] : [hint]);
+					return footer(
+						rows,
+						memberKeys !== undefined ? [memberKeys, hint] : [hint],
+					);
 				}
 				// Only a single complete frame can authorize its action. Detail pages are optional.
 				function decision(summary: string[], hint: string) {
@@ -1693,15 +1781,26 @@ export function bindMenu(operations: Operations) {
 					confirmed = true;
 					return footer(summary, [hint]);
 				}
-				function review(summary: string[], sections: Section[], fits = true) {
+				function review(
+					summary: string[],
+					sections: Section[],
+					fits = true,
+					unchanged?: { start: number; count: number },
+				) {
 					const pages: string[][] = [];
-					const capacity = h - 1;
+					const disclosure = unchanged?.count
+						? [
+								`F2 ${showUnchanged ? "▾" : "▸"} ${t.unchanged} · ${unchanged.count}`,
+							]
+						: [];
+					const capacity = h - 1 - disclosure.length;
 
 					let valid = true,
 						separate = false;
-					for (const { label, value, diagnostic } of sections) {
+					for (const [index, section] of sections.entries()) {
+						const { label, value, diagnostic } = section;
+						// An unreadable diagnostic path must not suppress the cause on a blocked frame.
 						const title = exactRows(...label.split("\n")),
-							// An unreadable diagnostic path must not suppress the cause on a blocked frame.
 							text =
 								exactRows(value) ??
 								(diagnostic && !fits ? lines(value) : undefined);
@@ -1709,6 +1808,9 @@ export function bindMenu(operations: Operations) {
 							valid = false;
 							break;
 						}
+						// Validate even folded rows before authorizing a summary.
+						if (unchanged?.count && !showUnchanged && index >= unchanged.start)
+							continue;
 						const step = capacity - title.length;
 						if (text.length > step) {
 							separate = true;
@@ -1734,6 +1836,7 @@ export function bindMenu(operations: Operations) {
 						page = Math.min(page, total);
 						hidden = true;
 						return footer(pages[page - 1] ?? [], [
+							...disclosure,
 							`Enter ${t.summary}  ${t.back}  ${pager} ${page}/${total}`.replace(
 								`  ${t.back}  `,
 								w < 40 ? "  " : `  ${t.back}  `,
@@ -1746,7 +1849,7 @@ export function bindMenu(operations: Operations) {
 						if (dialog === "save") shownStatus = status;
 						return footer([...enlarge(), ...summary], [pager]);
 					}
-					const action = `Enter ${intent}`;
+					const action = `${reviewMove}Enter ${intent}`;
 					const hint =
 						measure(`${action}  ${t.back} ${pager}`) <= w
 							? `${action}  ${t.back}`
@@ -1889,7 +1992,15 @@ export function bindMenu(operations: Operations) {
 							label: `${ellipsize(name, 22)} · ${t.forecast} · ${fieldName(f.key)}`,
 							value: `${f.label} · ${f.source}`,
 						});
-					const roster = card.members.map((m, i) => {
+					const changed: typeof card.members = [],
+						stable: typeof card.members = [];
+					for (const member of card.members) {
+						if (unchangedDetail(member)) stable.push(member);
+						else changed.push(member);
+					}
+					const unchanged = { start: 0, count: stable.length };
+					const roster = [...changed, ...stable].map((m, i) => {
+						if (i === changed.length) unchanged.start = sections.length;
 						const id = `${t.card} ${i + 1}/${card.members.length}`;
 						const { byField, overrides } = memberData(card, m);
 						sections.push({ label: id, value: m.role });
@@ -1976,7 +2087,7 @@ export function bindMenu(operations: Operations) {
 					);
 					if (!resultRows) return enlarge();
 					const full = [...header, ...resultRows, ...members, command];
-					if (full.length < h) return review(full, sections);
+					if (full.length < h) return review(full, sections, true, unchanged);
 					const compactHeading = exactRows(
 						`${card.name}${count ? ` · ${wide ? "" : t.launchImpact + " "}${count}` : ""}`,
 						...(v2 && card.activePreset ? [permanent(card.activePreset)] : []),
@@ -2030,7 +2141,7 @@ export function bindMenu(operations: Operations) {
 						...compactMembers,
 						command,
 					];
-					if (brief.length < h) return review(brief, sections);
+					if (brief.length < h) return review(brief, sections, true, unchanged);
 					if (v2 && card.activePreset) return enlarge();
 					const short = [
 						...core,
@@ -2046,7 +2157,12 @@ export function bindMenu(operations: Operations) {
 					const label = removed(m) ? t.undo : t.resetField;
 					const title = `› ${label} · ${m.role}`;
 					if (retryRefresh)
-						return viewport([cut(title)], lines(...diagnostics), 0, t.back);
+						return viewport(
+							[cut(title)],
+							lines(...diagnostics),
+							0,
+							`${reviewMove}${t.back}`,
+						);
 					if (!next)
 						return [
 							cut(identity(card)),
@@ -2061,7 +2177,7 @@ export function bindMenu(operations: Operations) {
 								...labels(next.proposed, card.name),
 							),
 							0,
-							t.back,
+							`${reviewMove}${t.back}`,
 						);
 					if (!v2 && card.activePreset) {
 						const rows = exactRows(
@@ -2072,7 +2188,9 @@ export function bindMenu(operations: Operations) {
 								(k) => `${fieldName(k)}: ${display(next.assignment[k])}`,
 							),
 						);
-						return rows ? decision(rows, selectHint) : enlarge();
+						return rows
+							? decision(rows, `${reviewMove}Enter ${t.select}  ${t.back}`)
+							: enlarge();
 					}
 					const after = next.proposed;
 					const id = `${t.card} ${choice + 1}/${card.members.length}`;
@@ -2125,22 +2243,30 @@ export function bindMenu(operations: Operations) {
 					if (guard) {
 						return decision(lines(...head, ...body), hint);
 					}
-					return viewport(head.slice(0, Math.max(0, h - 2)), body, at, hint);
+					// Keep all commands together; oversized diagnostics continue on detail pages.
+					const pinned = head.slice(0, h - body.length - 1);
+					return viewport(
+						pinned,
+						body.concat(head.slice(pinned.length)),
+						at,
+						hint,
+					);
 				}
 				const selectHint = wide
-					? `↑↓ ${t.move}  Enter ${t.select}  ${t.back}`
+					? `${moveHint}Enter ${t.select}  ${t.back}`
 					: t.pick;
 				function configureView() {
 					const settingsTitle = t.settings.slice(4);
 					const hint = selectHint;
 					if (settings === "menu") {
-						if (editor)
+						const scope = editor?.scope ?? presets?.singleScope;
+						if (scope)
 							return viewport(
 								[settingsTitle, bar],
 								[
 									option("Language / Язык", setting === 0),
 									option(t.whereTitle, setting === 1),
-									`  ${scopeName(editor.scope)}`,
+									`  ${scopeName(scope)}`,
 								],
 								setting,
 								hint,
@@ -2219,8 +2345,8 @@ export function bindMenu(operations: Operations) {
 							? [cut(`${t.levels} ${card.proposed.model.value ?? t.unknown}`)]
 							: []),
 						...wrapNotice(audience(card.scope), w),
-						...receipt,
 					];
+					const receiptStart = head.length;
 					if (!model && card.proposed.reason === errors.incompatible[0]) {
 						const conflict = fieldLabels(card.proposed, card.group)[1];
 						head.push(
@@ -2248,8 +2374,14 @@ export function bindMenu(operations: Operations) {
 					const body: string[] = [];
 					let index = 0;
 					let focusEnd: number | undefined;
+					let required = 1;
 					values.forEach((v, i) => {
-						if (i === choice) index = body.length;
+						const start = body.length;
+						if (i === choice) index = start;
+						const keepVisible = () => {
+							required = Math.max(required, body.length - start);
+							if (i === choice) focusEnd = body.length;
+						};
 						const problem = model ? pickerIssue(card, v, i) : undefined;
 						const missing = i === 0 && unavailable(card, field, v);
 						const placeholder =
@@ -2279,6 +2411,8 @@ export function bindMenu(operations: Operations) {
 							);
 						else body.push(...lines(label));
 						if (placeholder && v && v !== "pi") body.push(...lines(`  ${v}`));
+						// Keep the full label in view unless the ID itself needs paging.
+						if (body.length - start <= h - head.length - 2) keepVisible();
 						if (problem) {
 							const message =
 								card.members.length &&
@@ -2294,7 +2428,7 @@ export function bindMenu(operations: Operations) {
 							];
 							body.push(...lines(`  ${f.label} · ${f.source}`));
 						}
-						if (problem && i === choice) focusEnd = body.length;
+						if (problem || v === undefined) keepVisible();
 						if (missing || problem) return;
 						if (v === "pi" || v === "off")
 							body.push(
@@ -2302,23 +2436,20 @@ export function bindMenu(operations: Operations) {
 									(text) => `  ${text}`,
 								),
 							);
+						if (v === "pi" || v === "off") keepVisible();
+						const outcome = v && pickerOutcomes.get(v);
 						if (
-							(v === "pi" || v === "off") &&
-							choice === i &&
-							forecast &&
+							outcome &&
 							(v2 || !card.activePreset) &&
-							forecast.proposed[field].scope !== card.scope
+							outcome[field].scope !== card.scope
 						) {
-							const f = fieldLabels(forecast.proposed, card.group)[
-								model ? 0 : 1
-							];
+							const f = fieldLabels(outcome, card.group)[model ? 0 : 1];
 							const result = wrapNotice(`${f.label} · ${f.source}`, w - 2);
 							// Only the selected option, not preceding options or a receipt,
 							// competes with the outcome for space above the keyboard hint.
-							const room =
-								h - (head.length - receipt.length) - (body.length - index) - 2;
+							const room = h - head.length - (body.length - start) - 2;
 							if (result.length > room) {
-								const suffix = forecast.proposed[field].source.endsWith("-pi")
+								const suffix = outcome[field].source.endsWith("-pi")
 									? " · Pi"
 									: "";
 								const owner = f.source.slice(
@@ -2327,30 +2458,24 @@ export function bindMenu(operations: Operations) {
 								);
 								if (v === "off") body.push(`  ${f.label}`);
 								body.push(`  ${ellipsize(owner, w - 2, suffix)}`);
-								focusEnd = body.length;
+								keepVisible();
 							}
 							body.push(...result.map((text) => `  ${text}`));
-							focusEnd ??= body.length;
+							if (result.length <= room) keepVisible();
 						}
 					});
 					if (!values.length) body.push(t.noMatch, `› ${t.clearSearch}`);
-					// Receipts can scroll, but not the selected method and its source.
-					if (
-						receipt.length &&
-						focusEnd &&
-						head.length + focusEnd - index + 2 > h
-					) {
-						head.splice(head.length - receipt.length);
-						body.unshift(...receipt);
-						index += receipt.length;
-						focusEnd += receipt.length;
-					}
-					const header = head.slice(
-						0,
-						Math.max(1, h - Math.max(3, (focusEnd ?? index + 1) - index + 2)),
-					);
+					// Use one header size for the whole picker. Move receipts and long
+					// diagnostics to the pageable body before sacrificing search or scope.
+					const overflow = head.splice(h - 3);
+					if (head.length + receipt.length + required + 2 <= h)
+						head.splice(receiptStart, 0, ...receipt);
+					else overflow.push(...receipt);
+					body.unshift(...overflow);
+					index += overflow.length;
+					if (focusEnd !== undefined) focusEnd += overflow.length;
 					return viewport(
-						[...header, bar],
+						[...head, bar],
 						body,
 						index,
 						foot,
@@ -2411,7 +2536,7 @@ export function bindMenu(operations: Operations) {
 							explanation = [...wrap(pair, w, true), ...explanation];
 						}
 						const blockedChoice = choice === 1 && disabled;
-						let hint = blockedChoice ? t.back : selectHint;
+						let hint = blockedChoice ? `${moveHint}${t.back}` : selectHint;
 						if (
 							disabled &&
 							lines(scope, ...prompt, ...items.map((s) => `  ${s}`)).length +
@@ -2427,9 +2552,9 @@ export function bindMenu(operations: Operations) {
 									`Enter ${t.focus}  ${pager} ${page}/${total}`,
 								]);
 							}
-							explanation = blockedChoice
-								? lines(stale ? t[stale] : (warning(reason, false)[0] ?? ""))
-								: [];
+							explanation = lines(
+								stale ? t[stale] : (warning(reason, false)[0] ?? ""),
+							);
 							hint = pair(ellipsize(hint, w - measure(pager) - 1), pager, w);
 						}
 						return choices(
@@ -2463,23 +2588,36 @@ export function bindMenu(operations: Operations) {
 					}
 					if (dialog === "defaults") {
 						const denied = defaultIssue(forecast ?? card);
+						const restriction = (issue: typeof denied) =>
+							issue?.restriction
+								? wrapNotice(restrictionLabel(t, issue.restriction, true), w)
+								: [];
+						const reason = restriction(denied);
+						const items = [
+							`${t.resetField} · ${t.model}`,
+							`${t.resetField} · Thinking`,
+							t.resetBoth,
+							`${t.follow} · ${t.model}`,
+							`${t.follow} · Thinking`,
+							...(card.members.length ? [t.member] : []),
+						];
+						const slots = Math.min(
+							h - 3 - items.length,
+							Math.max(
+								restriction(card.modelIssues.get(undefined)).length,
+								restriction(card.modelIssues.get("pi")).length,
+								restriction(defaultNotice).length,
+							),
+						);
+						while (reason.length < slots) reason.push("");
 						return choices(
 							[
 								cut(title),
 								t.defaults,
-								...(denied?.restriction
-									? wrapNotice(restrictionLabel(t, denied.restriction, true), w)
-									: []),
+								...reason,
 								...(retryRefresh ? lines(...diagnostics) : []),
 							],
-							[
-								`${t.resetField} · ${t.model}`,
-								`${t.resetField} · Thinking`,
-								t.resetBoth,
-								`${t.follow} · ${t.model}`,
-								`${t.follow} · Thinking`,
-								...(card.members.length ? [t.member] : []),
-							],
+							items,
 							choice,
 							denied || (retryRefresh && choice !== 5) ? t.back : selectHint,
 						);
@@ -2488,24 +2626,15 @@ export function bindMenu(operations: Operations) {
 					if (dialog === "save") return saveView(card);
 
 					if (dialog) return pickerView(card, dialog);
-					let body: string[] = [];
+					const body: string[] = [];
 					let at = 0;
 					let focusEnd: number | undefined;
 					const add = (action: Action, text: string) => {
 						if (focus === action) at = body.length;
 						body.push(...lines(option(text, focus === action)));
 					};
-					const resetIssue =
-						typeof focus === "string" &&
-						focus.startsWith("reset:") &&
-						resetDenied(card, Number(focus.slice(6)));
-					const resetBlocked =
-						retryRefresh &&
-						typeof focus === "string" &&
-						focus.startsWith("reset:");
-					const notices = resetBlocked
-						? []
-						: lines(...ordinaryNotice(card), ...diagnostics);
+					let resetBlocked = false;
+					const notices = lines(...ordinaryNotice(card), ...diagnostics);
 					const badge = card.changed
 						? wide
 							? `${t.draft}   ${t.settings}`
@@ -2636,8 +2765,8 @@ export function bindMenu(operations: Operations) {
 					const problem = card.assignmentIssue ?? card.proposed;
 					const blocked = card.members.find((m) => m.proposed.reason);
 					const reason = blocked?.proposed ?? problem;
-					const inlineRows = new Set<number>();
 					let explanation: string[] = [];
+					let inlineReason: number | undefined;
 					const addIssue = (
 						issue: Editor["proposed"] | NonNullable<Editor["assignmentIssue"]>,
 					) => {
@@ -2668,9 +2797,10 @@ export function bindMenu(operations: Operations) {
 									: [x],
 							),
 						);
-						if (issue === reason) explanation = message;
-						if (issue.reason && issue.reason === reason.reason)
-							for (const i of message.keys()) inlineRows.add(body.length + i);
+						if (issue === reason) {
+							inlineReason = body.length;
+							explanation = message;
+						}
 						body.push(...message);
 					};
 					if (!retryRefresh) addIssue(problem);
@@ -2713,23 +2843,24 @@ export function bindMenu(operations: Operations) {
 						if (hasOverride(m)) {
 							const label = `${removed(m) ? t.undo : t.removeIndividual} · ${m.role}`;
 							add(`reset:${i}`, retryRefresh ? ellipsize(label, w - 2) : label);
-						}
-						if (resetIssue && focus === `reset:${i}`) {
-							body.push(
-								...wrapNotice(restrictionLabel(t, resetIssue, true), w),
-							);
-							focusEnd = body.length;
-						}
-						if (resetBlocked && focus === `reset:${i}`) {
-							body.push(...lines(...diagnostics));
-							focusEnd = body.length;
+							const issue = retryRefresh ? undefined : resetDenied(card, i);
+							if (retryRefresh && notices.length <= 2) body.push(...notices);
+							else if (issue)
+								body.push(...wrapNotice(restrictionLabel(t, issue, true), w));
+							if (focus === `reset:${i}` && (issue || retryRefresh)) {
+								resetBlocked = true;
+								focusEnd = body.length;
+							}
 						}
 					});
 					add("defaults", t.defaults);
 					if (retryRefresh && busy) {
 						if (focus === "s") at = body.length;
 					} else add("s", retryRefresh && !stale ? t.retryRead : t.save);
-					if (!card.changed && !retryRefresh) body.push(t.noChanges);
+					if (!card.changed && !retryRefresh) {
+						body.push(t.noChanges);
+						if (focus === "s") focusEnd = body.length;
+					}
 					add("back", t.return);
 					if (card.scope === "project") body.push(...lines(sharedFile(card)));
 					// Keep a refusal next to the actions even when the affected member
@@ -2739,9 +2870,13 @@ export function bindMenu(operations: Operations) {
 					if (
 						disabled &&
 						!retryRefresh &&
-						(focus === "s" || focus === "back") &&
+						(stale || reason.reason) &&
 						!page &&
-						body.length + head.length + notices.length >= h
+						body.length +
+							head.length +
+							notices.length +
+							Number(!!card.members.length) >=
+							h
 					) {
 						pinned.push(scope);
 						const proposed = stale
@@ -2762,34 +2897,44 @@ export function bindMenu(operations: Operations) {
 										cut(`${fieldName(k)}: ${display(card.assignment[k])}`),
 									),
 							);
-						else if (reason.restriction) pinned.push(...explanation);
-						else if (inlineRows.size) {
-							// Only the action view moves the warning. Detail pages keep every row.
-							body = body.filter((_, i) => !inlineRows.has(i));
-							at -= inlineRows.size;
-							if (!notices.includes(explanation[0] ?? ""))
-								pinned.push(...explanation);
-						}
+						else if (!notices.includes(explanation[0] ?? ""))
+							pinned.push(...explanation);
 					}
 					const room = Math.max(0, h - head.length - 4);
+					// A fully pinned refusal replaces its own inline copy for every action.
+					// On detail pages the complete original body is available in order.
+					if (
+						inlineReason !== undefined &&
+						!stale &&
+						pinned.length &&
+						pinned.length <= room
+					) {
+						body.splice(inlineReason, explanation.length);
+						if (at > inlineReason) {
+							at -= explanation.length;
+							if (focusEnd !== undefined) focusEnd -= explanation.length;
+						}
+					}
 					const intro = [...head, ...pinned.slice(0, room)];
 					const count = Math.max(0, room - pinned.length);
 					intro.push(...notices.slice(0, count));
 					if (notices.length > count) {
 						body.unshift(...notices.slice(count));
 						at += notices.length - count;
+						if (focusEnd !== undefined) focusEnd += notices.length - count;
 					}
 					const memberKeys =
 						typeof focus === "number" && !page
 							? `← →  ${memberField === "model" ? `[${t.model}]  Thinking` : `${t.model}  [Thinking]`}`
-							: undefined;
+							: card.members.length && !page
+								? ""
+								: undefined;
 					const view = viewport(
 						intro,
 						body,
 						at,
 						(focus === "s" && disabled) ||
 							resetBlocked ||
-							resetIssue ||
 							(stale === "collision" && typeof focus === "number") ||
 							(retryRefresh && (focus === "m" || focus === "t"))
 							? t.back
@@ -3311,6 +3456,11 @@ export function bindMenu(operations: Operations) {
 							]),
 						);
 					const headerStart = head.length;
+					// An active single model already needs three pinned rows above the search.
+					const compactTabs =
+						!wide && v2 && hasLibrary() && (!disable || h >= 16);
+					if (compactTabs)
+						head.push(line([part(`${t.presets} · ${t.allModel}`, "ink")]));
 					if (disable) {
 						const scope =
 							disable.scope === "personal" ? t.permanent : t.listSession;
@@ -3592,12 +3742,19 @@ export function bindMenu(operations: Operations) {
 						const labels = d && fieldLabels(d, team, marks, true);
 						// Initial combining marks can join the indent or separator. Measure
 						// the assembled row once, with the minimum one-cell gap.
-						const gap =
+						let gap =
 							!wide && labels
 								? w +
 									1 -
 									measure("  " + labels.map((f) => f.value + f.mark).join(" "))
 								: 0;
+						// With six rows for the group and two roles, drop padding before splitting a pair.
+						const tight = compactTabs && bodyRoom <= 6 && gap <= 0;
+						if (tight && labels)
+							gap =
+								w +
+								1 -
+								measure(labels.map((f) => f.value + f.mark.trim()).join(" "));
 						if (own || !d) {
 							const names = wide
 								? wrap(fullTitle.slice(2), w - 2).map(
@@ -3628,8 +3785,6 @@ export function bindMenu(operations: Operations) {
 						}
 						if (labels) {
 							const [m, l] = labels;
-							const model = m.value + m.mark,
-								level = l.value + l.mark;
 							const value = (text: string, tone: Tone, mark: string) =>
 								valueParts(text, tone, mark, selected);
 							if (wide) {
@@ -3703,14 +3858,16 @@ export function bindMenu(operations: Operations) {
 								for (let i = 0; i < Math.max(from.length, to.length); i++)
 									emit(part(columns("", from[i] ?? "", to[i] ?? ""), "sub"));
 							} else {
-								if (gap > 0)
+								const modelMark = tight ? m.mark.trim() : m.mark;
+								const levelMark = tight ? l.mark.trim() : l.mark;
+								if (gap > 0) {
 									emit(
-										part("  "),
-										...value(model, "ink", m.mark),
+										part(tight ? "" : "  "),
+										...value(m.value + modelMark, "ink", modelMark),
 										part(" ".repeat(gap)),
-										...value(level, "violet", l.mark),
+										...value(l.value + levelMark, "violet", levelMark),
 									);
-								else {
+								} else {
 									for (const f of [m, l]) {
 										const parts = markedLines(f.value, w - 2, f.mark);
 										const remaining =
@@ -4014,6 +4171,10 @@ export function bindMenu(operations: Operations) {
 					response.kind === "denied" && response.reason === errors.editorBusy[0]
 				);
 			}
+			function followListFocus() {
+				if (listStart && ("section" in listStart || !listStart.keepFocus))
+					listStart = undefined;
+			}
 			function navigate(key: string) {
 				if (
 					singleActive() &&
@@ -4038,7 +4199,7 @@ export function bindMenu(operations: Operations) {
 				}
 				searching = false;
 				if (rows.length && (direction(key) || key === home || key === end))
-					listStart = undefined;
+					followListFocus();
 				const row = rows[cursor];
 				if (key === home || key === end) {
 					cursor = move(key, cursor, rows.length);
@@ -4127,6 +4288,18 @@ export function bindMenu(operations: Operations) {
 					redraw();
 					return;
 				}
+				if (key === f2 && (!presets || settings)) {
+					if (
+						dialog === "save" &&
+						page &&
+						editor?.members.some(unchangedDetail)
+					) {
+						showUnchanged = !showUnchanged;
+						confirmed = false;
+						redraw();
+					}
+					return;
+				}
 				if (dialog === "save" && key !== enter && key !== esc) return;
 				if (page && key === enter) {
 					page = 0;
@@ -4165,11 +4338,11 @@ export function bindMenu(operations: Operations) {
 					key === "\t" &&
 					!dialog &&
 					profile &&
-					(!presets || presets.listing)
+					(!presets || presets.listing || presets.singleScope)
 				) {
 					resetView();
 					settings = "menu";
-					setting = presets ? 1 : 0;
+					setting = presets?.listing ? 1 : 0;
 					languageNotice = "";
 				} else if (presets) task = presets.input(key, visible);
 				else if (editor) task = change(editor, key, visible);
@@ -4198,7 +4371,7 @@ export function bindMenu(operations: Operations) {
 						progress = "rules";
 						task = retryFiles();
 					} else if (direction(key) || key === home || key === end) {
-						listStart = undefined;
+						followListFocus();
 						retryIndex = move(
 							key,
 							retryIndex,
@@ -4206,6 +4379,7 @@ export function bindMenu(operations: Operations) {
 								Number(!!rows.length || !!singleActive() || !!fileNotice),
 						);
 						if (!recovery[retryIndex]) {
+							listStart = undefined;
 							if (!rows.length) navigate(home);
 							else if (key === end) navigate(end);
 						}

@@ -335,13 +335,14 @@ def resize(width, height):
     os.kill(main.pid, signal.SIGWINCH)
 
 
-enter, esc, up, down, end, pgdn = (
+enter, esc, up, down, end, pgdn, f2 = (
     b"\r",
     b"\x1b",
     b"\x1bOA",
     b"\x1bOB",
     b"\x1b[F",
     b"\x1b[6~",
+    b"\x1bOQ",
 )
 
 
@@ -906,6 +907,9 @@ def verify_shared():
         if not ru:
             key(None, "architect", "code-reviewer", "of 2")
         summary = text()
+        assert "↑↓" not in summary
+        if not ru:
+            assert summary.index("→ code-reviewer") < summary.index("= architect")
         ignored_keys(
             up, down, b"\x1b[D", b"\x1b[C", b"\x1b[H", end, b"\t",
             b"s", b"m", b"t", b"p", b"r", b"u", then=(pgdn, "PgUp/PgDn 1/"),
@@ -913,6 +917,15 @@ def verify_shared():
         ignored_keys(b"u", b"r", then=(b"\x1b[5~", confirm))
         assert text() == summary
         key(pgdn, "PgUp/PgDn 1/")
+        if not ru and wide:
+            # The summary keeps the exception; F2 shows its unchanged details.
+            key(None, "F2 ▸ Unchanged", "code-reviewer")
+            folded = text()
+            assert "architect" not in folded
+            key(f2, "F2 ▾ Unchanged", "architect", "high")
+            assert text().index("code-reviewer") < text().index("architect")
+            key(f2, "F2 ▸ Unchanged")
+            assert text() == folded
         key(enter, confirm)
         assert text() == summary
         assert (path.read_bytes() if path.exists() else None) == previous
@@ -1208,12 +1221,12 @@ def verify_recovery():
             key(None, retry)
             action = 'Восстановить из резервной копии' if ru else 'Restore from backup'
             key(down, '› ' + action)
-            key(enter, '› Отмена' if ru else '› Cancel', 'demo/alpha')
+            key(enter, '› Отмена' if ru else '› Cancel', 'demo/alpha', '↑↓')
             capture('personal-confirmation')
             assert personal.read_text() == '{'
             key(esc, '› ' + action)
             key(enter, 'Отмена' if ru else 'Cancel')
-            key(down, '› ' + action)
+            key(down, '› ' + action, '↑↓')
             key(enter, 'architect', 'demo/alpha')
             assert personal.read_text() == original == backup.read_text()
             close()
@@ -1382,6 +1395,7 @@ def verify_presets():
     data = {k: v for k, v in request.items() if k != "role"}
     (home / "view.json").write_text(json.dumps({"request": data, "edit": True}))
     first = b"\x1b[H"
+    left, right = b"\x1b[D", b"\x1b[C"
     before = starts()
     for language in ("en", "ru"):
         set_language(language)
@@ -1396,6 +1410,11 @@ def verify_presets():
         cancel = "Отмена" if ru else "Cancel"
         rename = "Переименовать" if ru else "Rename"
         copy = "Создать копию" if ru else "Make a copy"
+        blank = "Укажите имя пресета." if ru else "Enter a preset name."
+        example = "Например, Проверка проекта" if ru else "For example, Project review"
+        search = "Найти агента в пресете" if ru else "Find an agent in this preset"
+        legend = "◆ Отличается от группы" if ru else "◆ Differs from group"
+        confirm_save = "Enter " + save[2:]
         for w, h in sizes:
             path.unlink(missing_ok=True)
             resize(w, h)
@@ -1409,12 +1428,59 @@ def verify_presets():
                     print("Preset frame:", json.dumps(dict(mode=mode, language=language,
                           width=cols, height=rows, step=step, lines=lines), ensure_ascii=False))
 
+            single = "Одна модель для всех" if ru else "One model for all"
+            agents = "Агенты 1" if ru else "Agents 1"
+            tabs = f"{agents} · {single}" if w == 38 else f"{agents}    [ {presets} ]    {single}"
+            if w == 38:
+                narrow = json.loads(json.dumps(data))
+                narrow["catalog"]["code-reviewer"] = "strong"
+                narrow["assignments"]["project"]["roles"]["code-reviewer"] = {
+                    "model": "demo/long-model-for-testing", "thinking": "high"}
+                view = home / "view.json"
+                view.write_text(json.dumps({"request": dict(narrow, protocolVersion=2), "edit": True}))
+                command("agent-models")
+                key(None, f"{presets} · {single}", "›   architect", "code-reviewer",
+                    "demo/long-model-for-testing◆ high◆", "Thinking", "Esc")
+                capture("compact-sections")
+                close()
+                view.write_text(json.dumps({"request": data, "edit": True}))
+
             def library():
                 command("agent-models")
                 key(None, "›   architect", "demo/alpha", "high")
                 key(b"\t", "› Агенты" if ru else "› Agents")
                 key(down, "› " + presets)
                 key(enter, create)
+
+            def preset_bytes():
+                return path.read_bytes() if path.exists() else None
+
+            def focus_save(disabled=False):
+                previous = preset_bytes()
+                editor = frame(terminal)[0]
+                key(down, save)
+                focused = frame(terminal)[0]
+                assert confirm_save not in text() and inactive not in text()
+                assert preset_bytes() == previous
+                # A short viewport may have to scroll to expose Save and its reason.
+                if w >= 83 or (any(save[2:] in line for line in editor) and
+                               (not disabled or any(blank in line for line in editor))):
+                    for label in (search, name, save[2:], cancel, legend, "▾ strong"):
+                        before = [i for i, line in enumerate(editor) if label in line]
+                        after = [i for i, line in enumerate(focused) if label in line]
+                        assert before == after, (language, w, label, before, after)
+
+            def review_save(*expected):
+                previous = preset_bytes()
+                editor = frame(terminal)[0]
+                key(enter, save, confirm_save, *expected)
+                assert "↑↓" not in text()
+                review = frame(terminal)[0]
+                assert preset_bytes() == previous
+                key(esc, save, "↑↓")
+                assert frame(terminal)[0] == editor and preset_bytes() == previous
+                key(enter, save, confirm_save, *expected)
+                assert frame(terminal)[0] == review and preset_bytes() == previous
 
             library()
             key(None, "Пресетов пока нет." if ru else "No presets yet.")
@@ -1425,18 +1491,45 @@ def verify_presets():
             capture("start")
             key(down, "Пока нет доступных пресетов." if ru else "No presets are available yet.")
             key(up, "› Из текущих настроек" if ru else "› From current settings")
-            key(enter, name, mine)
+            key(enter, name, mine, "› " + example)
+            unnamed = frame(terminal)[0]
+            if w >= 83:
+                key(None, search, save[2:], cancel, legend, "▾ strong")
+            focus_save(disabled=True)
+            key(None, search, blank, "↑↓")
+            assert not any("Enter" in line and "Esc" in line for line in screen(terminal))
+            capture("disabled-save")
+            ignored_keys(enter, then=(up, name, "› " + example, "↑↓"))
+            if w >= 83:
+                assert frame(terminal)[0] == unnamed
+            assert not path.exists()
             key(enter, "Enter Готово" if ru else "Enter Done")
-            key(enter, "Укажите имя пресета." if ru else "Enter a preset name.")
+            key(enter, blank)
             capture("blank")
             key(b"Atlas", "Atlas▏")
             key(enter, name, "Atlas", "↑↓")
             key(end, "›   architect", "demo/alpha", "high")
             capture("snapshot")
             key(first, name, "› Atlas")
-            key(down, mine, save, "Atlas", inactive, "Enter " + save[2:])
+            focus_save()
+            key(None, search, "↑↓")
+            assert blank not in text() and not path.exists()
+            capture("focused-save")
+            review_save(mine, "Atlas", inactive)
             capture("summary")
             check_palette()
+            if w >= 104:
+                # Saving this inactive snapshot changes no launches. Only the
+                # forecast folds; the preset's own grid still lists architect.
+                same = "Без изменений" if ru else "Unchanged"
+                key(None, "F2", "▸ " + same)
+                folded = frame(terminal)[0]
+                assert text().count("architect") == 1
+                key(f2, "▾ " + same, save, confirm_save, "Thinking")
+                assert text().count("architect") == 2 and not path.exists()
+                capture("summary-expanded")
+                key(f2, "▸ " + same, save, confirm_save)
+                assert frame(terminal)[0] == folded
             if w == 38:
                 for small in ((37, 16), (38, 15)):
                     resize(*small)
@@ -1465,7 +1558,8 @@ def verify_presets():
             key(enter, "Orion", "↑↓")
             key(esc, "› Остаться" if ru else "› Stay")
             key(esc, "Orion", "↑↓")
-            key(down, save, "Orion", inactive, "Enter " + save[2:])
+            focus_save()
+            review_save("Orion", inactive)
             key(enter, saved, "Orion")
             assert len(json.loads(path.read_text())["presets"]) == 2
             key(esc, "›   architect")
@@ -1482,7 +1576,8 @@ def verify_presets():
             key(b"\x15", "Enter Готово" if ru else "Enter Done")
             key(b"Nova", "Nova▏")
             key(enter, "Nova", "↑↓")
-            key(down, save, "Orion → Nova", mine, "Enter " + save[2:])
+            focus_save()
+            review_save("Orion → Nova", mine)
             capture("rename")
             key(enter, saved, "Nova")
             key(first, "› " + create)
@@ -1519,7 +1614,8 @@ def verify_presets():
             key(enter, "›   architect", "high ◆", "demo/beta")
             capture("staged")
             key(first, "› Delta")
-            key(down, save, "Delta", inactive, "Enter " + save[2:])
+            focus_save()
+            review_save("Delta", inactive)
             assert len(json.loads(path.read_text())["presets"]) == 2
             key(enter, saved, "Delta")
             final = json.loads(path.read_text())
@@ -1538,6 +1634,8 @@ def verify_presets():
             library()
             activate = "Включить" if ru else "Activate"
             temporary = "Включить только в этой сессии" if ru else "Activate for this session only"
+            disable = "Отключить постоянный набор" if ru else "Disable permanent preset"
+            disable_temporary = "Отключить временный набор" if ru else "Disable temporary preset"
             edit = "Изменить" if ru else "Edit"
             more = "▸ Другие действия" if ru else "▸ More actions"
             pause = "Без постоянных пресетов в этой сессии" if ru else "Skip persistent presets this session"
@@ -1549,7 +1647,10 @@ def verify_presets():
                 cells = [line.split("│")[2].rstrip() for line in frame(terminal)[0] if line.count("│") == 4]
                 assert [cell for cell in cells if cell.startswith("›")] == ["› " + label], cells
 
-            key(None, "› " + create)
+            key(None, "› " + create, tabs)
+            intro = ("«Включить» — для всех ваших сессий проекта. Временный выбор не меняет постоянный." if ru
+                     else "Activate applies to all your sessions in this project. A temporary choice keeps your permanent selection intact.")
+            assert intro + " › " + create in " ".join(text().split())
             key(down, "› " + pause)
             listing = " ".join(text().split())
             assert listing.index(create) < listing.index(pause) < listing.index("╭─ Atlas"), listing
@@ -1558,11 +1659,17 @@ def verify_presets():
             capture("permanent-command")
             confirm = "› Подтвердить" if ru else "› Confirm"
             key(enter, confirm, "Atlas", mine, "Thinking")
+            assert "↑↓" not in text()
+            if w >= 83:
+                # Values match the snapshot, but their sources change.
+                key(None, "architect", "demo/alpha", "high")
+                assert "F2" not in text()
             capture("activate")
             card_key(esc, activate)
             card_key(down, temporary)
             capture("temporary-command")
             key(enter, confirm, "Atlas", "Только эта сессия" if ru else "This session only", "Thinking")
+            assert "↑↓" not in text()
             capture("activate-temporary")
             card_key(esc, temporary)
             card_key(down, edit)
@@ -1572,6 +1679,7 @@ def verify_presets():
             card_key(down, more)
             capture("more-command")
             card_key(enter, "  " + rename)
+            key(None, tabs, "Atlas", copy, "Удалить" if ru else "Delete")
             capture("expanded-commands")
             card_key(esc, more)
             card_key(up, edit)
@@ -1579,22 +1687,34 @@ def verify_presets():
             card_key(up, activate)
             assert json.loads(path.read_text()) == final
             key(enter, confirm)
-            key(enter, saved)
+            card_key(enter, disable)
+            key(None, saved, "Atlas")
+            capture("activated-permanent")
             final["permanent"] = dict(kind="named", id=next(iter(final["presets"])))
             assert json.loads(path.read_text()) == final
+            key(up, "› " + pause)
             key(first, "› " + create)
             key(down, "› " + pause)
             capture("pause-command")
             key(enter, confirm, pause, "Thinking")
             capture("pause")
             key(esc, "› " + pause)
-            card_key(down, "Отключить постоянный набор" if ru else "Disable permanent preset")
+            card_key(down, disable)
             key(up, "› " + pause)
             key(enter, confirm, pause)
             key(enter, saved)
             key(end, "› " + reset)
             key(up, "› " + resume)
             card_key(up, more)
+            card_key(up, edit)
+            card_key(up, temporary)
+            key(enter, confirm, "Delta", "Thinking")
+            card_key(enter, disable_temporary)
+            key(None, saved, "Delta")
+            capture("activated-temporary")
+            assert json.loads(path.read_text()) == final
+            card_key(down, edit)
+            card_key(down, more)
             key(down, "› " + resume)
             key(down, "› " + reset)
             capture("reset-command")
@@ -1605,14 +1725,96 @@ def verify_presets():
             key(enter, saved)
             assert json.loads(path.read_text()) == final
             key(esc, "Atlas")
-            single = "Одна модель для всех" if ru else "One model for all"
             key(b"\t", "› Агенты" if ru else "› Agents")
             key(down, "› " + presets)
             key(down, "› " + single)
-            key(enter, "Thinking")
+            settings = "Tab Настройки" if ru else "Tab Settings"
+            where = "Куда сохранять" if ru else "Where to save"
+            draft = "Черновик" if ru else "Draft"
+            model = "› Модель" if ru else "› Model"
+            hint = ("После сохранения одна модель будет действовать для новых запусков дочерних агентов." if ru
+                    else "After saving, one model will apply to new child agent launches.")
+            restore = ("После отключения снова будут действовать обычные настройки агентов и групп." if ru
+                       else "Turning this off will restore regular agent and group settings.")
+            pi_default = "По умолчанию в Pi" if ru else "Pi default"
+            inherited = "Thinking low " + pi_default
+            def check_single_card():
+                body = " ".join(text().split())
+                assert personal_context in body and inherited + " " + hint in body, body
+                if w != 38:
+                    assert f"{hint} {restore} {save[2:]}" in body, body
+                key(down, "› Thinking", "low")
+                key(down, save)
+                assert f"{inherited} {hint} {restore} {save}" in " ".join(text().split()), text()
+                key(up, "› Thinking")
+                key(up, model)
+                assert " ".join(text().split()) == body
+            session = "Только эта сессия" if ru else "This session only"
+            personal_context = mine + " " + (
+                "Только для вас в этом проекте. Действуют во всех ваших сессиях. Файлы проекта не изменятся." if ru
+                else "Only for you in this project. Applies across your sessions. No project files change.")
+            session_context = session + " " + (
+                "Только для новых запусков в текущей сессии. В новой сессии эти настройки не действуют." if ru
+                else "Only for new launches in this session. These settings do not carry over to a new session.")
+            key(enter, settings, model, mine, "Thinking")
+            assert draft not in text()
+            check_single_card()
+            capture("single-clean")
+            key(b"\t", "› Language / Язык", where, mine)
+            key(enter, "Auto —", "Русский", "English")
+            key(esc, "› Language / Язык")
+            key(esc, model, settings)
+            key(b"\t", "› Language / Язык")
+            key(down, "› " + where)
+            key(enter, "✓ " + mine)
+            key(down, "› " + session)
+            key(enter, session, settings)
+            assert session_context in " ".join(text().split())
+            key(down, model)
+            key(enter, "› demo/alpha", session)
+            key(b"extended", "› demo/extended", session)
+            assert session_context in " ".join(text().split())
+            key(enter, model, "demo/extended", draft)
+            assert f"Thinking minimal {pi_default}" in " ".join(text().split()), text()
+            key(down, "› Thinking")
+            key(enter, "max", session)
+            assert session_context in " ".join(text().split())
+            key(end, "› max")
+            key(enter, "› Thinking", "max", draft)
+            assert pi_default not in text()
+            key(up, model)
+            key(enter, "› ✓ demo/extended")
+            key(first, "› demo/alpha")
+            key(enter, model, "architect · demo/alpha · max")
+            key(end, save, "Несовместимый Thinking" if ru else "Incompatible Thinking")
+            assert "Enter" not in text()
+            capture("single-incompatible")
+            key(b"\t", "› Language / Язык", session)
+            key(down, "› " + where)
+            key(enter, "✓ " + session)
+            key(up, "› " + mine)
+            key(enter, "› Остаться" if ru else "› Stay")
+            key(down, "› Отменить правки" if ru else "› Discard changes")
+            key(enter, settings, mine)
+            assert draft not in text() and "max" not in text()
+            key(down, model)
             key(enter, "demo/alpha")
-            key(enter, "demo/alpha", "Thinking")
-            key(end, "› После сохранения" if ru else "› After saving")
+            assert personal_context in " ".join(text().split())
+            key(enter, model, "demo/alpha", "Thinking", draft, "Tab")
+            check_single_card()
+            capture("single-draft")
+            key(b"\t", "› Language / Язык", where, mine)
+            capture("single-settings")
+            key(down, "› " + where)
+            key(enter, "✓ " + mine)
+            key(down, "› Только эта сессия" if ru else "› This session only")
+            scope_hints = ("✓ Мои настройки Для вас в этом проекте, между сессиями. › Только эта сессия Только для новых запусков в этой сессии." if ru
+                           else "✓ My settings For you in this project, across sessions. › This session only Only for new launches in this session.")
+            assert scope_hints in " ".join(text().split())
+            key(enter, "› Остаться" if ru else "› Stay", "Отменить правки" if ru else "Discard changes")
+            capture("single-switch-warning")
+            key(esc, model, "demo/alpha", draft, mine)
+            key(end, save)
             key(enter, confirm, "demo/alpha", "Atlas")
             capture("replace-with-single")
             assert json.loads(path.read_text()) == final
@@ -1637,7 +1839,7 @@ def verify_presets():
             key(down, "› " + presets)
             key(enter, create)
             key(down, "› " + pause)
-            card_key(down, "Отключить постоянный набор" if ru else "Disable permanent preset")
+            card_key(down, disable)
             capture("disable-command")
             card_key(down, temporary)
             card_key(down, edit)
@@ -1650,9 +1852,15 @@ def verify_presets():
             capture("delete-command")
             key(enter, "Atlas", proceed, "› " + cancel)
             capture("delete-warning")
+            key(right, "› " + proceed, "↑↓ ←→")
+            key(left, "› " + cancel)
             key(down, "› " + proceed)
             key(enter, "Atlas", "› " + cancel, "постоянно" if ru else "selected")
             capture("delete-scopes")
+            key(right, "› " + remove, "↑↓ ←→")
+            key(left, "› " + cancel)
+            key(right, "› " + remove)
+            assert json.loads(path.read_text()) == final
             key(esc, "›   " + remove)
             assert json.loads(path.read_text()) == final
             key(enter, proceed)

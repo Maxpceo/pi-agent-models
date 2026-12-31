@@ -1,6 +1,40 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
+
+- After turning **One model for all** on or off, switching languages on
+  **Agents** now updates both the save confirmation and the next launch
+  result without reopening the menu.
+
+- Use ←/→ as well as ↑/↓ to select an action when deleting a preset.
+  Each step still defaults to **Cancel** and requires Enter to proceed.
+
+- Keep focus on the matching disable command after activating a named
+  preset permanently or for this session. Show ↑/↓ for backup choices,
+  not for a single confirmation action. Group and preset forecasts show
+  changed assignments first. Press F2 to show or hide unchanged details;
+  warnings, exceptions and source changes stay visible.
+
+- Keep menu rows in place when ↑/↓ move focus. Scroll only as needed to
+  show the selected item and its context. In the preset editor, focusing
+  **Save changes** no longer opens the summary. Press Enter to review, then
+  Enter to save or Esc to return to the draft. When saving is unavailable,
+  the editor explains why and Enter does nothing.
+
+- Show all three sections and explain how preset activation works. In
+  **One model for all**, Tab opens language and scope settings. The card
+  shows the scope first, marks only unsaved edits as a draft and asks
+  before discarding them on a scope change. It shows the verified child
+  Thinking level above **Pi default** when known and explains what
+  happens when you turn the preset off. If a new model does not
+  support an explicitly selected Thinking level, the card keeps the
+  draft and lists supported levels. Correct the choice to open the
+  forecast with **Save changes**. A conflicting edit requires reopening
+  the card.
+
+- Rehearse a Git package without publishing. Check a fresh build, scan the
+  unpacked files and try both README examples, including a personal model
+  change, reset and targeted update. Print a draft of included pull requests.
 
 - Verify a targeted Pi update between local Git tags in one of two projects.
   Both READMEs show how to retain the tag for verification, check saved

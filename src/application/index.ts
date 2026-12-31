@@ -427,7 +427,12 @@ export type PresetLibrary = {
 	pause: boolean;
 	singleOptions: () => Promise<{
 		models: PresetEditor["models"];
-		levelsFor: (model: string) => Promise<string[]>;
+		afterSession: ActivePreset;
+		thinkingFor: (model: string) => Promise<{
+			inherited: string | null;
+			rejected: string | null;
+			levels: string[];
+		}>;
 	}>;
 	plan: (change: ActivationChange) => Promise<Activation | Denied>;
 	kind: "library";
@@ -2333,20 +2338,31 @@ export function createOperations(
 								id,
 								issue: restriction(snapshot, id),
 							})),
-							async levelsFor(model) {
+							afterSession: libraryState({
+								personal: snapshot.personal,
+								switches: { ...snapshot.switches, temporary: null },
+							}).activePreset,
+							async thinkingFor(model) {
 								const levels: string[] = [];
-								await describeEditor(
+								const { thinking, reason } = await describeEditor(
 									snapshot,
 									null,
 									presetSelection(
 										{},
-										{ kind: "forceAllModel", model },
+										model ? { kind: "forceAllModel", model } : null,
 										null,
 										null,
 									),
 									levels,
 								);
-								return thinkingLevels.filter((l) => levels.includes(l));
+								return {
+									inherited: reason ? null : thinking.value,
+									rejected:
+										reason === errors.incompatible[0] ? thinking.value : null,
+									levels: model
+										? thinkingLevels.filter((l) => levels.includes(l))
+										: [],
+								};
 							},
 						};
 					},

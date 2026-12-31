@@ -2815,6 +2815,8 @@ test("incompatible exception blocks the whole group until the affected pair is e
 		"Save changes before editing settings for architect?",
 	);
 	expect(disabled).toContain("› Save and switch");
+	expect(disabled).toContain("↑↓ Move");
+	expect(disabled).not.toContain("Enter Select");
 	expect(disabled).toContain("code-reviewer · demo/beta · max");
 	expect(disabled).toContain("Choose a supported level: off, low, high");
 	expect(await edit(enter)).toEqual(disabled);
@@ -4138,6 +4140,10 @@ test("language selection and refusal must be rendered after movement and remain 
 	expect(show()).toContain("› Русский");
 	await panel.handleInput("\r");
 	expect(show().replaceAll("\n", " ")).toContain(externalChange.en);
+	const failure = show();
+	panel.handleInput(up);
+	expect(rowOf(show(), "› English")).toBe(rowOf(failure, "  English"));
+	panel.handleInput(down);
 	expect(show()).toContain("› Русский");
 	height = 3;
 	await panel.handleInput("\r");
@@ -4892,6 +4898,270 @@ function terminal(
 	};
 	return { panel, press, frame, size, close };
 }
+function rowOf(frame: string, text: string) {
+	const row = content(frame.split("\n")).findIndex((line) =>
+		line.includes(text),
+	);
+	expect(row, text).toBeGreaterThanOrEqual(0);
+	return row;
+}
+test.each(["en", "ru"] as const)(
+	"%s backup confirmation advertises both choices and still defaults to Cancel",
+	async (lang) => {
+		const { app, file, backup } = editing();
+		writeFileSync(file, "{");
+		writeFileSync(backup, JSON.stringify(emptyPersonal));
+		const { role: _, ...list } = strong;
+		const { press, size, frame } = terminal(await app.menu(list, lang), 66, 20);
+		const summary = await press(down, enter);
+		expect(summary).toContain(lang === "ru" ? "› Отмена" : "› Cancel");
+		expect(summary).toContain(lang === "ru" ? "↑↓ Выбор" : "↑↓ Move");
+		expect(await press(pgDown)).not.toContain("↑↓");
+		expect(await press(enter)).toEqual(summary);
+		Object.assign(size, { width: 38, height: 24 });
+		expect(frame()).toContain("↑↓ Enter");
+		const restore = await press(down);
+		expect(restore).toContain(
+			lang === "ru"
+				? "› Восстановить из резервной копии"
+				: "› Restore from backup",
+		);
+		expect(restore).toContain("↑↓ Enter");
+		expect(restore).toContain("PgUp/PgDn");
+		await press(up, enter);
+		expect(readFileSync(file, "utf8")).toBe("{");
+	},
+);
+test.each(["en", "ru"] as const)(
+	"%s member reset shows arrows only when a different member can be selected",
+	async (lang) => {
+		const { app } = editing();
+		const single = terminal(await app.menu(input, lang), 38, 24);
+		expect(await single.press("g", "u")).not.toContain("↑↓");
+		single.panel.dispose();
+		const { press } = terminal(await app.menu(strong, lang), 38, 24);
+		expect(await press("g", "u")).toContain("↑↓ Enter");
+		expect(await press(down)).toContain("code-reviewer");
+		expect(await press(esc, ...selectBeta, "s", enter)).not.toContain("↑↓");
+	},
+);
+test.each(["en", "ru"] as const)(
+	"%s group review keeps exceptions in the summary and folds only duplicate unchanged details",
+	async (lang) => {
+		const { app, file } = editing();
+		const { press, panel } = terminal(
+			await app.menu(
+				{
+					...strong,
+					assignments: {
+						project: { groups: { strong: { model: "demo/beta" } } },
+						personal: { roles: { architect: pair } },
+					},
+				},
+				lang,
+			),
+			104,
+			36,
+		);
+		const ru = lang === "ru";
+		const draft = await press("g", ...selectBeta, "s");
+		expect(rowOf(draft, "architect")).toBeLessThan(
+			rowOf(draft, "code-reviewer"),
+		);
+		const summary = await press(enter);
+		expect(summary).toContain(ru ? "1 из 2" : "1 of 2");
+		expect(summary).toContain("demo/alpha");
+		expect(rowOf(summary, "→ code-reviewer")).toBeLessThan(
+			rowOf(summary, "= architect"),
+		);
+		const details = await press(pgDown);
+		expect(details).toContain("code-reviewer");
+		expect(details).toContain(ru ? "Проект" : "Project");
+		expect(details).toContain(ru ? "Мои настройки" : "Personal");
+		expect(details).not.toContain("architect");
+		expect(details).toContain(
+			ru ? "F2 ▸ Без изменений · 1" : "F2 ▸ Unchanged · 1",
+		);
+		for (const ignored of [
+			"\x1b[1;2Q",
+			"\x1b[1;1:3Q",
+			"\x1b[57365;1:3u",
+			"\x1b[57365;5u",
+		])
+			expect(await press(ignored)).toEqual(details);
+		for (const key of [
+			"\x1bOQ",
+			"\x1b[12~",
+			"\x1b[[B",
+			"\x1b[1;1Q",
+			"\x1b[57365u",
+		]) {
+			const expanded = await press(key);
+			expect(expanded).toContain(
+				ru ? "F2 ▾ Без изменений · 1" : "F2 ▾ Unchanged · 1",
+			);
+			expect(rowOf(expanded, "code-reviewer")).toBeLessThan(
+				rowOf(expanded, "architect"),
+			);
+			expect(expanded).toContain("demo/alpha");
+			expect(await press(key)).toEqual(details);
+		}
+		await panel.handleInput("\x1bOQ");
+		await panel.handleInput(enter);
+		await panel.handleInput(enter);
+		expect(existsSync(file)).toBe(false);
+		expect(await press()).toEqual(summary);
+		expect(await press(esc, enter, pgDown)).toEqual(details);
+		expect(await press(enter, esc)).toEqual(draft);
+	},
+);
+test.each(["ru", "en"] as const)(
+	"%s arrows keep visible agents and filtered model choices in place until the viewport edge",
+	async (lang) => {
+		const { file } = editing();
+		const { role: _, ...list } = input;
+		const ids = Array.from({ length: 30 }, (_, i) => `demo/item${i}`);
+		const app = wire(mockFacts(pair), async () => ids);
+		const { press } = terminal(
+			await app.menu({ ...list, catalog: roster(30) }, lang),
+			66,
+			20,
+		);
+		const range = (s: string) => s.match(/\d+–\d+\/\d+/)?.[0];
+		const last = await press("agent", endKey);
+		expect(last).toContain("agent28");
+		const previous = await press(up);
+		expect(previous).toContain("›   agent28");
+		expect(range(previous)).toBe(range(last));
+		const start = await press(enter, enter, "item", homeKey);
+		const room = Number(range(start)?.match(/^1–(\d+)\/30$/)?.[1]);
+		expect(room).toBeGreaterThan(3);
+		for (let i = 1; i < room; i++) {
+			const view = await press(down);
+			expect(view).toContain(`› demo/item${i}`);
+			expect(range(view)).toBe(range(start));
+		}
+		const next = await press(down);
+		expect(range(next)).toBe(`2–${room + 1}/30`);
+		expect(range(await press(up))).toBe(range(next));
+		expect(await press(esc, esc, esc)).toBe(previous);
+		expect(existsSync(file)).toBe(false);
+	},
+);
+test.each(["ru", "en"] as const)(
+	"%s filtered picker scrolls just enough to distinguish wrapped model IDs",
+	async (lang) => {
+		const { file } = editing();
+		const { role: _, ...list } = input;
+		const prefix = `demo/item${"x".repeat(23)}`;
+		const ids = [
+			...Array.from({ length: 5 }, (_, i) => `demo/item${i}`),
+			`${prefix}-first`,
+			`${prefix}-second`,
+		];
+		const app = wire(mockFacts(pair), async () => ids);
+		const { press } = terminal(await app.menu(list, lang));
+		const lastShort = await press(enter, enter, "item", down, down, down, down);
+		expect(lastShort).toContain("› demo/item4");
+		expect(lastShort).toContain("1–6/9");
+		expect(lastShort).toContain(prefix);
+		expect(lastShort).not.toContain("-first");
+		const first = await press(down);
+		expect(first).toContain(`› ${prefix}`);
+		expect(first).toContain("-first");
+		expect(first).toContain("2–7/9");
+		const second = await press(down);
+		expect(second).toContain(`› ${prefix}`);
+		expect(second).toContain("-second");
+		expect(second).toContain("4–9/9");
+		expect(rowOf(second, "-second")).toBe(rowOf(second, `› ${prefix}`) + 1);
+		const back = await press(up);
+		expect(back).toContain("4–9/9");
+		expect(rowOf(back, "-first")).toBe(rowOf(back, `› ${prefix}`) + 1);
+		expect(existsSync(file)).toBe(false);
+	},
+);
+test.each(["ru", "en"] as const)(
+	"%s unchanged group keeps its actions and no-changes explanation stationary",
+	async (lang) => {
+		const { app, file } = editing();
+		const { role: _, ...list } = input;
+		const { press } = terminal(
+			await app.menu({ ...list, catalog: roster(20) }, lang),
+		);
+		const actions = (s: string) =>
+			content(s.split("\n"))
+				.slice(0, -1)
+				.map((text) => text.replace(/^› /, "  "));
+		const thinking = await press(up, enter, down);
+		const member = await press(down);
+		expect(member).toContain("› agent0");
+		expect(member).toContain("← →");
+		expect(rowOf(member, "agent0")).toBe(rowOf(thinking, "agent0"));
+		expect(await press(up)).toEqual(thinking);
+		const last = await press(endKey);
+		const save = await press(up);
+		expect(save).toContain(
+			lang === "ru" ? "› Сохранить изменения" : "› Save changes",
+		);
+		expect(save).toContain(lang === "ru" ? "Нет изменений" : "No changes");
+		expect(await press(enter)).toBe(save);
+		expect(actions(save)).toEqual(actions(last));
+		expect(actions(await press(up))).toEqual(actions(last));
+		expect(await press(down)).toBe(save);
+		expect(existsSync(file)).toBe(false);
+	},
+);
+test.each(["ru", "en"] as const)(
+	"%s masked Thinking outcomes leave the other picker choices on the same rows",
+	async (lang) => {
+		const { app } = editing();
+		const { press, panel, frame } = terminal(
+			await app.menu(
+				{
+					...input,
+					assignments: {
+						session: { roles: { architect: { thinking: "high" } } },
+					},
+				},
+				lang,
+			),
+			83,
+			27,
+		);
+		const row = (text: string) =>
+			content(text.split("\n")).findIndex((line) => line.trim() === "low");
+		const inherit = await press(enter, "t");
+		expect(row(inherit)).toBeGreaterThan(0);
+		for (const key of [up, down, down]) {
+			const pending = panel.handleInput(key);
+			expect(row(frame())).toBe(row(inherit));
+			await pending;
+			expect(row(frame())).toBe(row(inherit));
+		}
+		expect(frame()).toContain("› off");
+		expect(frame()).toContain("Thinking: high");
+	},
+);
+test("recovery keeps the preceding visible command in place on Up", async () => {
+	const { app, data } = restrictedRoster();
+	const path = join(cwd, ".pi/agent-models.json");
+	writeFileSync(path, "{");
+	writeFileSync(policyFile, "{}");
+	try {
+		const { press } = terminal(await app.menu(data, "en"), 38, 19);
+		const second = await press(down);
+		expect(second.match(/Retry reading the file/g)).toHaveLength(2);
+		expect(second).not.toContain("PgUp/PgDn 1–");
+		expect((await press(up)).replace("› ", "  ")).toBe(
+			second.replace("› ", "  "),
+		);
+	} finally {
+		rmSync(path);
+		rmSync(policyFile);
+	}
+});
+
 test("End selection survives a stalled card open and resize; save grows without a stale Enter hint", async () => {
 	const { app, file } = editing();
 	const { storage } = await import("../src/infrastructure/index.js");
@@ -5539,6 +5809,10 @@ test("a long incompatible member cannot hide the decision or the full diagnosis"
 	);
 	const draft = await press("g", ...selectBeta, homeKey, down, down, down);
 	const stay = await press(enter);
+	expect(rowOf(await press(down), "Save and switch")).toBe(
+		rowOf(stay, "Save and switch"),
+	);
+	expect(await press(up)).toEqual(stay);
 	expect(stay).toContain("› Stay and keep editing");
 	expect(stay).toContain("architect?");
 	expect(await press(enter)).toEqual(draft);
@@ -11077,6 +11351,9 @@ test.each(["model", "both", "Pi", "r"])(
 				const denied = await press(enter);
 				expect(denied).toContain("🔒 Project blocks this model · other/b");
 				expect(denied).not.toContain("Enter Select");
+				expect(rowOf(await press(down), "Remove override · Model")).toBe(
+					rowOf(denied, "Remove override · Model"),
+				);
 				const kept = await press(esc);
 				expect(kept).toContain("Draft");
 				expect(kept).toContain("demo/beta-plus");
@@ -11260,10 +11537,18 @@ test.each(["inline", "dialog"])(
 			expect(blocked).toMatch(
 				/› Remove (individual settings|override) · writer/,
 			);
+			if (path === "inline") {
+				const member = await press(up);
+				expect(rowOf(member, "Reset and Pi defaults")).toBe(
+					rowOf(blocked, "Reset and Pi defaults"),
+				);
+				expect(await press(down)).toBe(blocked);
+			}
 			expect(blocked.slice(blocked.indexOf("› Remove"))).toContain(
 				"Project blocks provider other",
 			);
 			expect(blocked).not.toContain("Enter Select");
+			if (path === "dialog") expect(blocked).toContain("↑↓ Move");
 			expect(await press(enter)).toEqual(blocked);
 			panel.dispose();
 			policy([], ["demo/beta-plus"]);
@@ -11333,6 +11618,31 @@ test.each([true, false])(
 	},
 );
 
+test("an oversized blocked method keeps search and scope visible and its full reason pageable", async () => {
+	const { app, data, file } = restrictedRoster();
+	const model = `other/${"x".repeat(420)}-last`;
+	data.assignments.project.groups.strong.model = model;
+	policy([], [model]);
+	try {
+		const { press } = terminal(await app.menu(data, "en"));
+		const models = await press(enter, "m");
+		expect(models).toContain("⌕");
+		expect(models).toContain("My settings");
+		const defaults = await press(esc, endKey, up, up, enter);
+		expect(defaults).toContain("› Remove override · Model");
+		expect(defaults).toContain("Project blocks this model");
+		expect(await press(enter)).toEqual(defaults);
+		const page = await press(pgDown, pgDown, pgDown, pgDown);
+		expect(page).toContain("-last");
+		expect(await press(enter)).toEqual(defaults);
+		expect(rowOf(await press(down), "Remove override · Thinking")).toBe(
+			rowOf(defaults, "Remove override · Thinking"),
+		);
+		expect(existsSync(file)).toBe(false);
+	} finally {
+		rmSync(policyFile);
+	}
+});
 test("group warnings use the member forecasts, and disabled methods cannot be applied through Reset", async () => {
 	const { app, data, file } = restrictedRoster();
 	policy(["other"], ["demo/beta"]);
@@ -11350,6 +11660,11 @@ test("group warnings use the member forecasts, and disabled methods cannot be ap
 		expect(await press("r")).toEqual(allowed);
 		const defaults = await press(endKey, up, up, enter);
 		expect(defaults).toContain("🔒 Project blocks provider other");
+		const thinking = await press(down);
+		expect(rowOf(thinking, "Remove override · Thinking")).toBe(
+			rowOf(defaults, "Remove override · Thinking"),
+		);
+		expect(await press(up)).toBe(defaults);
 		expect(defaults).not.toContain("Enter Select");
 		expect(await press(enter)).toEqual(defaults);
 		expect(existsSync(file)).toBe(false);

@@ -54,6 +54,38 @@ Enter opens details, Esc returns and Esc again closes the menu. These versions d
 setup, not a support matrix. For the full checks, including Git hooks, follow
 [Contributing](CONTRIBUTING.md). See [architecture and integration boundaries](CONTRIBUTING.md#architecture).
 
+## Rehearse the Git package
+
+The `v0.1.0` candidate targets Pi 1.10.0 and Node.js 24 on macOS and Linux.
+Verification is pending. The release is not published.
+
+From a clean full clone of a trusted revision, after `npm ci`, use the tools
+in [Contributing](CONTRIBUTING.md), including Gitleaks 8.30.1:
+
+```sh
+npm run rehearse:release
+```
+
+This runs both README examples with real Pi in disposable projects. It uses
+the Git files and a fresh build, not your local `dist` or Pi profile. For a
+candidate, the build must match the `dist` committed to Git. With `Unreleased`
+and no tracked build it tests a **local fixture only**, not an installable commit.
+It prints an unpublished draft or verifies an existing local tag. It never
+publishes a release or establishes a support range.
+Local rehearsal environment: Pi 1.10.0, Node.js 24.24.0, macOS 26.7.4 arm64.
+
+The [terminal test](tests/install-terminal.py) sends the keys automatically.
+For the role below, the project supplies `demo/alpha` from `strong` and
+`high` from `architect`. In the [test adapter](tests/extension.mjs) the test
+types `arch`, presses Enter twice, types `beta` and presses Enter. Under
+**My settings** it sends `s`, Enter and checks the next launch forecast
+before confirming with Enter. The test child runs `demo/beta` with `high`.
+The test reopens the role, sends `r`, `s`, Enter and checks the forecast
+before confirming the reset. Both forecast and child return to `demo/alpha`
+and `high`. No keyboard input is needed.
+The ordinary installed menu is read-only without child verification; the
+example supplies synthetic settings only in its isolated editor and launchers.
+
 ## Test a local Git release
 
 No public release exists yet. Run `npm test -- tests/installation.test.ts` to
@@ -63,18 +95,18 @@ temporary Pi profile, not yours. Do not point the installer at a live project.
 
 In that fixture, `RELEASE` is the absolute path to the verified tag checkout
 with `dist` already included. With Pi on PATH and persistent trust in the
-main worktree, run **one command at the project root**:
+main worktree, the test runs **one command at the project root**:
 
 ```sh
 node "$RELEASE/dist/startup/install.js"
 ```
 
-Type `yes` to pin the Git package in `.pi/settings.json` and add a loader
+The test answers `yes` to pin the Git package in `.pi/settings.json` and add a loader
 under `extensions/agent-models` in the Pi profile. Any other answer cancels
 before Pi starts. This creates no assignments or rules. The profile contains
 no fallback core. The project package supplies the menu, ESM export and bin.
 
-Start `pi` normally and open `/agent-models` from the root or a subdirectory.
+The test starts `pi` normally and opens `/agent-models` from roots and subdirectories.
 Linked worktrees need persistent trust too and the same declaration as the
 main worktree. The loader checks active and saved trust, the project package
 path, local Git tag, checkout and version. If verification fails, check those
@@ -239,7 +271,7 @@ From Agents or Presets, press Tab for **Sections · Settings**, then use ↓
 and Enter on **Language / Язык**. If the rules check failed, **Recheck project
 rules** is the last action, just below the language setting. It rereads both
 personal and shared assignments as well as the rules.
-From an agent or group card use Tab, Enter. Choose a mode
+From an agent, group or **One model for all** card, press Tab, Enter. Choose a mode
 with ↑/↓ and review the current → future mode and profile scope. Enter applies it
 immediately, without another dialog. Esc backs out one level. Changing language
 never saves the assignment draft. Tab leaves a model or Thinking picker alone.
@@ -274,7 +306,9 @@ If the selection is off screen, Enter brings it back without opening it.
 In a single-agent preview, ↓ then Enter opens its named group (`g`).
 
 The card opens on **Model**. Press ↑ for the destination or ↓ for **Thinking**.
-Use Home/End for the first/last action, ↑/↓ to move and Enter to open.
+Use Home/End for the first/last action and Enter to open it. Throughout the
+menu, ↑/↓ only move focus. Rows stay in place unless the panel needs to
+scroll to show the selection and its context.
 PgUp/PgDn scroll details without changing focus. The narrow list pins both
 sources below the selected record; wide lists put sources under the values.
 
@@ -297,8 +331,8 @@ sources below the selected record; wide lists put sources under the values.
   in the selected scope; Enter applies it to the group draft. Repeat to undo.
 - Compare **Now** and **After saving**. The arrows and `s` only move focus:
   **Back** does not leave the card until you press Enter. On **Save changes**,
-  press Enter to review the summary without writing. Only PgUp/PgDn, Esc and
-  Enter work here. PgUp/PgDn scroll the details. Esc keeps the draft and
+  press Enter to review the summary without writing. PgUp/PgDn scroll the
+  details. A single confirmation action has no ↑/↓ hint. Esc keeps the draft and
   returns to **Save changes** on the card, or to the selected group member
   if you used **Save and switch**. In details, Enter just brings the summary
   back. Press Enter on the complete, current summary to save.
@@ -308,6 +342,12 @@ sources below the selected record; wide lists put sources under the values.
   offers **Stay and keep editing** or **Discard and leave**. Discard requires the full
   warning and both choices to be visible. It does not write assignments.
   Reading a valid shared file refreshes its private copy (see below).
+
+Forecasts for groups, presets and **One model for all** show changed
+assignments first. You can still see warnings, exceptions and changes of
+source even when the values stay the same. When the menu shows **Unchanged**
+with F2, press F2 to show or hide unchanged details. This does not change
+your selection or what gets saved.
 
 Only one editor can be open per project, including linked worktrees and
 subdirectories. A member card uses the same editor. If the editor is busy,
@@ -344,7 +384,8 @@ need this layer. There is no automatic recovery.
 
 For damaged personal settings, retry reading after a manual repair, or choose
 **Restore from backup** when available. Check the date, selection and details
-(PgDn). Cancel is selected by default. Confirm only if you want to replace
+(PgDn). **Cancel** is selected by default. Use ↑/↓ to switch between
+**Cancel** and **Restore from backup**. Confirm only if you want to replace
 all personal settings for this project. A changed file or backup stops the
 replacement. End Pi sessions using temporary named presets (including this
 one if necessary), then reopen the menu to retry.
@@ -370,20 +411,26 @@ Choose **Create preset**:
 - **From scratch** starts with no group or agent assignments.
 
 Press Enter on the name field, type a unique, nonblank name and press Enter.
-For each group or agent you change, choose **Apply to draft**. Move to
-**Save changes** to compare the draft with the next-launch forecast. If a
-newly incompatible pair blocks saving, change the model or Thinking here.
-Press Enter on the visible summary to save the entire preset, even when
-filtered. Esc lets you discard the draft. After a write error, fix the cause
-and retry the same draft. If verification was interrupted, choose **Recheck**,
-then review the new summary before saving. Conflicting edits are not merged.
+For each group or agent you change, choose **Apply to draft**.
+If **Save changes** is unavailable, the editor explains why and Enter does
+nothing. Fill in a missing name. If the model doesn’t support the selected
+Thinking level, change either setting.
+
+On **Save changes**, press Enter to compare the draft with the next-launch
+forecast. Esc returns to **Save changes** with the draft intact. Press Enter
+on the complete summary to save the entire preset, even when filtered.
+Back in the editor, Esc lets you discard the draft. After a write error, fix
+the cause and retry the same draft. If verification was interrupted, choose
+**Recheck**, then review the new summary before saving. Conflicting edits
+are not merged.
 
 Use **Edit** to change a saved preset. **More actions** offers **Rename**,
 **Make a copy** and **Delete**. Saving does not activate a preset.
 
 You can delete even the last or active preset. Check the name and next launch.
 If selected permanently (even if paused or hidden) or temporarily here, confirm
-once more. **Cancel** or Esc at either step leaves everything intact.
+once more. Each step starts on **Cancel**. Use ←/→ or ↑/↓ to select an action
+and Enter to perform it. **Cancel** or Esc at either step leaves everything intact.
 Other sessions may use the preset. On the next launch or retry they use the
 remaining selection or ordinary assignments. Running agents are unaffected.
 
@@ -391,17 +438,25 @@ With protocol 2, the preset card lists the permanent and temporary choices
 in that order, before **Edit** and **More actions**. Choose **Activate** for
 all your project sessions or **Activate for this session only**. Check the
 affected count and per-field sources (PgDn for details). Enter confirms the
-visible summary; Esc cancels. Disable either selection separately.
+visible summary; Esc cancels. After activation, focus stays on the same
+card, on **Disable permanent preset** or **Disable temporary preset**.
+You can disable each selection separately.
 
 In the library, **Skip persistent presets this session** appears between
 **Create preset** and the first card. It keeps your session assignments.
 Resume uses the latest permanent selection. **Clear all session settings**
 clears temporary assignments, selection and pause.
 
-With protocol 2, open **Tab → One model for all**, choose a model, optional
-Thinking and scope (Tab), then review **After saving**. Counts and per-agent
-details include filtered and collapsed rows. This replaces the preset in
-that scope. Unspecified Thinking follows Pi unless a session assignment
+With protocol 2, open **Tab → One model for all**. Use **Save to** or
+Tab → **Where to save** to choose the scope before editing. Switching scope
+with unsaved changes asks whether to stay or discard them. Choose a model
+and optional Thinking. With **Pi default**, the card shows the child’s
+verified level if known. This does not pin the level. The card also
+explains what happens when you turn the preset off.
+
+Open **Save changes** to review the forecast before confirming. Counts and
+per-agent details include filtered and collapsed rows. This replaces the
+preset in that scope. Unspecified Thinking follows Pi unless a session assignment
 overrides the permanent choice. In Agents, press Home then Enter to preview
 turning it off. Esc cancels; Enter confirms. Disabling never restores the
 replaced preset. Removing a temporary choice can reveal a permanent one.
