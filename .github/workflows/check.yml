@@ -33,7 +33,7 @@ jobs:
           ./scanner/gitleaks git "${flags[@]}" --log-opts='--root --full-history -m --no-renames HEAD' "$GITHUB_WORKSPACE"
           git -C "$GITHUB_WORKSPACE" log --format=%B HEAD -- | ./scanner/gitleaks stdin "${flags[@]}"
       - &node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '24'
       - name: Check public lockfile metadata before installation
